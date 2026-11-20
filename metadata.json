@@ -1,0 +1,6 @@
+{
+  "name": "Patrimoine & Indivision — Plateforme de Facilitation",
+  "description": "Infrastructure numérique de préparation, d'analyse documentaire IA et de facilitation des dossiers d'indivision et de succession, opérée par M432Hz avec Maître Jean-Marie.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

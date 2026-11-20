@@ -1,0 +1,267 @@
+export type UserRole = 'user' | 'facilitator' | 'admin' | 'professional';
+
+export type CaseTypeCode = 'indivision' | 'succession' | 'vente' | 'transmission' | 'patrimoine';
+
+export type TerritoryCode = 'Guadeloupe' | 'Martinique' | 'France métropolitaine' | 'Autre';
+
+export type TransmissionStatus =
+  | 'PRÉPARATION'
+  | 'PRÊT'
+  | 'TRANSMIS'
+  | 'REÇU'
+  | 'EN TRAITEMENT'
+  | 'DEMANDE COMPLÉMENTAIRE'
+  | 'ÉVOLUTION DU DOSSIER'
+  | 'VENTE RÉALISÉE';
+
+export type DocumentRequirementStatus =
+  | 'MISSING'
+  | 'UPLOADED'
+  | 'AI_PROPOSED'
+  | 'EXCEPTION_REVIEW'
+  | 'HUMAN_VALIDATED'
+  | 'REJECTED';
+
+export type ValidationActor = 'MAITRE_JEAN_MARIE' | 'M432HZ_SUPPORT';
+
+export type SaleProofType =
+  | 'ATTESTATION_NOTARIALE'
+  | 'ACTE_AUTHENTIQUE_REF'
+  | 'COMPROMIS_SIGNE_REITERATION'
+  | 'RELEVE_SPF';
+
+export type SaleValidationState = 'NONE' | 'DECLARED' | 'JUSTIFIED' | 'VALIDATED';
+
+export type RgpdRequestType = 'ACCESS' | 'EXPORT' | 'RECTIFICATION' | 'ERASURE';
+
+export type FeatureTruthStatus =
+  | 'FUNCTIONNEL'
+  | 'PRÉPARÉ POUR EXTENSION'
+  | 'À DÉVELOPPER'
+  | 'À VALIDER';
+
+export interface UserSession {
+  id: string;
+  email: string;
+  fullName: string;
+  role: UserRole;
+  territory?: TerritoryCode;
+  token: string;
+}
+
+export interface DiagnosticInput {
+  title: string;
+  caseType: CaseTypeCode;
+  territory: TerritoryCode;
+  commune: string;
+  hasRealEstate: boolean;
+  hasDeceasedOwner: boolean;
+  heirCount: number;
+  estimatedValueEur?: number;
+  summary: string;
+}
+
+export interface RequirementTemplate {
+  code: string;
+  title: string;
+  category: 'identite' | 'etat_civil' | 'propriete' | 'patrimoine' | 'succession';
+  why: string;
+  howToObtain: string;
+  required: boolean;
+}
+
+export interface CaseRequirement extends RequirementTemplate {
+  id: string;
+  caseId: string;
+  status: DocumentRequirementStatus;
+  linkedDocumentId?: string | null;
+  facilitatorNote?: string | null;
+}
+
+export interface DocumentAnalysis {
+  id: string;
+  documentId: string;
+  labelBadge: 'PROPOSITION IA';
+  proposedDocType: string;
+  confidence: number;
+  extractedPeople: string[];
+  extractedDates: string[];
+  extractedAddresses: string[];
+  extractedReferences: string[];
+  extractedParcels: string[];
+  summary: string;
+  ocrText: string;
+  hasException: boolean;
+  exceptionReason?: string | null;
+  promptInjectionDetected: boolean;
+  createdAt: string;
+}
+
+export interface CaseDocument {
+  id: string;
+  caseId: string;
+  requirementId?: string | null;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  version: number;
+  antivirusStatus: 'CLEAN' | 'QUARANTINED' | 'INFECTED';
+  scanEngine?: string | null;
+  scannedAt?: string | null;
+  encryptionAlg?: string | null;
+  storageBackend?: string | null;
+  validationState: 'PENDING_AI' | 'AI_PROPOSED' | 'EXCEPTION_REVIEW' | 'HUMAN_VALIDATED' | 'REJECTED';
+  validatedBy?: ValidationActor | null;
+  validatedAt?: string | null;
+  uploadedAt: string;
+  analysis?: DocumentAnalysis | null;
+}
+
+export interface CasePerson {
+  id: string;
+  caseId: string;
+  fullName: string;
+  roleInCase: string;
+  sharePercent?: number | null;
+  identityVerified: boolean;
+}
+
+export interface CaseProperty {
+  id: string;
+  caseId: string;
+  label: string;
+  territory: TerritoryCode;
+  commune: string;
+  cadastralRef: string;
+  estimatedValueEur?: number | null;
+}
+
+export interface CaseMessage {
+  id: string;
+  caseId: string;
+  senderRole: UserRole | 'system';
+  senderName: string;
+  body: string;
+  isReminder: boolean;
+  createdAt: string;
+}
+
+export interface TransmissionRecord {
+  id: string;
+  caseId: string;
+  recipientName: string;
+  recipientType: 'Notaire' | 'Professionnel du patrimoine' | 'Autre professionnel compétent';
+  recipientEmail?: string | null;
+  status: TransmissionStatus;
+  saleVerifiedBy?: string | null;
+  saleProofType?: SaleProofType | null;
+  saleProofReference?: string | null;
+  saleProofDocumentId?: string | null;
+  saleValidationState?: SaleValidationState;
+  packageSummary: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaseSummary {
+  id: string;
+  reference: string;
+  ownerUserId: string;
+  ownerName: string;
+  ownerEmail: string;
+  title: string;
+  caseType: CaseTypeCode;
+  territory: TerritoryCode;
+  commune: string;
+  hasRealEstate: boolean;
+  hasDeceasedOwner: boolean;
+  heirCount: number;
+  workflowStage:
+    | 'IDENTIFICATION'
+    | 'COLLECTE'
+    | 'ANALYSE_IA'
+    | 'A_COMPLETER'
+    | 'VALIDATION_HUMAINE'
+    | 'DOSSIER_PRET'
+    | 'TRANSMIS'
+    | 'SUIVI';
+  completenessScore: number;
+  missingCount: number;
+  exceptionCount: number;
+  humanValidatedCount: number;
+  isBlocked: boolean;
+  blockedReason?: string | null;
+  facilitatorNotes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CaseDetail extends CaseSummary {
+  requirements: CaseRequirement[];
+  documents: CaseDocument[];
+  people: CasePerson[];
+  properties: CaseProperty[];
+  messages: CaseMessage[];
+  transmissions: TransmissionRecord[];
+}
+
+export interface TransmissionReadiness {
+  ready: boolean;
+  reasons: string[];
+  requiredTotal: number;
+  requiredValidated: number;
+  missingOrUnvalidatedTitles: string[];
+}
+
+export interface MediaArticle {
+  id: string;
+  slug: string;
+  title: string;
+  category: 'Actualités' | 'Interviews' | 'Cas concrets' | 'Guides' | 'Questions fréquentes';
+  excerpt: string;
+  body: string;
+  territoryFocus: string;
+  readTimeMinutes: number;
+  imageUrl: string;
+  seoKeywords: string[];
+  publishedAt: string;
+}
+
+export interface MediaVideo {
+  id: string;
+  title: string;
+  series: string;
+  durationLabel: string;
+  thumbnailUrl: string;
+  chapters: { time: string; label: string }[];
+  transcript: string;
+  summary: string;
+  publishedAt: string;
+}
+
+export interface ChatSource {
+  sourceType: 'FAQ' | 'ARTICLE' | 'VIDEO_TRANSCRIPT' | 'DOSSIER' | 'PROCEDURE';
+  title: string;
+  excerpt: string;
+}
+
+export interface ChatResponsePayload {
+  answer: string;
+  sources: ChatSource[];
+  requiresHumanEscalation: boolean;
+  guardTriggered: boolean;
+}
+
+export interface ScaleSimulationRow {
+  dossierVolume: number;
+  infraCostEur: number;
+  storageCostEur: number;
+  aiCostEur: number;
+  supportCostEur: number;
+  totalCostEur: number;
+  costPerDossierEur: number;
+  hypotheticalRevenueEur: number;
+  marginEur: number;
+  marginPercent: number;
+}
+

@@ -1,0 +1,141 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createDbAdapter, type DbAdapter } from '../server/db';
+import { runMigrationsUp } from '../server/migrations';
+
+export const TABLE_COPY_ORDER = [
+  'case_types',
+  'users',
+  'profiles',
+  'facilitators',
+  'organizations',
+  'professional_accounts',
+  'consent_records',
+  'cases',
+  'tasks',
+  'case_people',
+  'case_properties',
+  'document_requirements',
+  'documents',
+  'document_versions',
+  'document_analysis',
+  'validations',
+  'transmissions',
+  'chatbot_conversations',
+  'chatbot_messages',
+  'media_articles',
+  'media_videos',
+  'partnerships',
+  'remuneration_config',
+  'financial_events',
+  'revenue_allocations',
+  'audit_logs',
+  'analytics_events',
+  'ai_usage_logs',
+  'rgpd_requests',
+  'orphan_file_candidates',
+  'transmission_attempts',
+  'sale_proof_history',
+];
+
+export interface SqliteToPgSummaryRow {
+  sourceCount: number;
+  inserted: number;
+  targetCount: number;
+}
+
+export async function migrateSqliteToPostgres(params: {
+  sourceDb: DbAdapter;
+  targetDb: DbAdapter;
+  dryRun?: boolean;
+}): Promise<Record<string, SqliteToPgSummaryRow>> {
+  const { sourceDb, targetDb, dryRun = false } = params;
+  await runMigrationsUp(sourceDb);
+  await runMigrationsUp(targetDb);
+
+  const summary: Record<string, SqliteToPgSummaryRow> = {};
+
+  if (dryRun) {
+    for (const table of TABLE_COPY_ORDER) {
+      const srcCount = await sourceDb.queryOne<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM ${table}`);
+      const dstCount = await targetDb.queryOne<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM ${table}`);
+      summary[table] = {
+        sourceCount: Number(srcCount?.cnt ?? 0),
+        inserted: 0,
+        targetCount: Number(dstCount?.cnt ?? 0),
+      };
+    }
+    return summary;
+  }
+
+  await targetDb.transaction(async (tx) => {
+    for (const table of TABLE_COPY_ORDER) {
+      const rows = await sourceDb.queryAll<Record<string, unknown>>(`SELECT * FROM ${table}`);
+      let inserted = 0;
+
+      for (const row of rows) {
+        const cols = Object.keys(row);
+        const placeholders = cols.map(() => '?').join(', ');
+        const values = cols.map((c) => row[c]);
+        const res = await tx.execute(
+          `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
+          values
+        );
+        inserted += res.rowCount;
+      }
+
+      const dstCount = await tx.queryOne<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM ${table}`);
+      summary[table] = {
+        sourceCount: rows.length,
+        inserted,
+        targetCount: Number(dstCount?.cnt ?? 0),
+      };
+      if (summary[table].targetCount < summary[table].sourceCount) {
+        throw new Error(
+          `Échec vérification intégrité table ${table} : source=${summary[table].sourceCount}, cible=${summary[table].targetCount}.`
+        );
+      }
+    }
+  });
+
+  return summary;
+}
+
+async function main() {
+  const dryRun = process.argv.includes('--dry-run');
+  const sourcePathArg = process.argv.find((a) => a.startsWith('--sqlite='))?.split('=')[1];
+  const sqlitePath = path.resolve(sourcePathArg || process.env.SQLITE_SOURCE_PATH || path.join(process.cwd(), 'data', 'platform.db'));
+  const pgUrl =
+    process.env.MIGRATION_DATABASE_URL?.trim() ||
+    process.env.TARGET_DATABASE_URL?.trim() ||
+    process.env.DATABASE_URL?.trim();
+
+  if (!fs.existsSync(sqlitePath)) {
+    throw new Error(`Base SQLite source introuvable : ${sqlitePath}`);
+  }
+  if (!pgUrl || !/^postgres(ql)?:\/\//i.test(pgUrl)) {
+    throw new Error('DATABASE_URL / MIGRATION_DATABASE_URL PostgreSQL valide requis pour la migration.');
+  }
+
+  const sourceDb = createDbAdapter({ dialect: 'sqlite', sqlitePath });
+  const targetDb = createDbAdapter({ dialect: 'postgres', connectionString: pgUrl });
+
+  try {
+    const summary = await migrateSqliteToPostgres({ sourceDb, targetDb, dryRun });
+    console.log(
+      JSON.stringify({ dryRun, status: dryRun ? 'DRY_RUN' : 'MIGRATION_VERIFIED', sqlitePath, summary }, null, 2)
+    );
+  } finally {
+    await sourceDb.close();
+    await targetDb.close();
+  }
+}
+
+const isCli = process.argv[1]?.includes('migrate-sqlite-to-pg');
+if (isCli) {
+  main().catch((err) => {
+    console.error('SQLite -> PostgreSQL migration failed:', err);
+    process.exit(1);
+  });
+}

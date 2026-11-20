@@ -1,0 +1,32 @@
+-- Rollback Migration 002 (SQLite)
+
+DROP INDEX IF EXISTS idx_sale_proof_history_trans;
+DROP INDEX IF EXISTS idx_transmission_attempts_case;
+DROP INDEX IF EXISTS idx_orphan_candidates_status_grace;
+DROP INDEX IF EXISTS idx_rgpd_requests_user;
+DROP INDEX IF EXISTS idx_ai_usage_ip_created;
+DROP INDEX IF EXISTS idx_ai_usage_user_created;
+DROP INDEX IF EXISTS idx_financial_events_case;
+DROP INDEX IF EXISTS idx_consent_records_user;
+DROP INDEX IF EXISTS idx_analytics_events_case_type;
+DROP INDEX IF EXISTS idx_audit_logs_created_actor;
+DROP INDEX IF EXISTS idx_chatbot_msg_case_created;
+DROP INDEX IF EXISTS idx_chatbot_conv_user_case;
+DROP INDEX IF EXISTS idx_transmissions_case_created;
+DROP INDEX IF EXISTS idx_validations_case_doc;
+DROP INDEX IF EXISTS idx_doc_analysis_doc;
+DROP INDEX IF EXISTS idx_doc_versions_doc;
+DROP INDEX IF EXISTS idx_documents_storage_key;
+DROP INDEX IF EXISTS idx_documents_req;
+DROP INDEX IF EXISTS idx_documents_case_uploaded;
+DROP INDEX IF EXISTS idx_doc_req_case_status;
+DROP INDEX IF EXISTS idx_case_properties_case;
+DROP INDEX IF EXISTS idx_case_people_case;
+DROP INDEX IF EXISTS idx_cases_stage_territory;
+DROP INDEX IF EXISTS idx_cases_owner_updated;
+
+DROP TABLE IF EXISTS sale_proof_history;
+DROP TABLE IF EXISTS transmission_attempts;
+DROP TABLE IF EXISTS orphan_file_candidates;
+DROP TABLE IF EXISTS rgpd_requests;
+DROP TABLE IF EXISTS ai_usage_logs;

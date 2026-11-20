@@ -1,0 +1,1939 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import type { SaleProofType, TerritoryCode, TransmissionStatus, UserRole, ValidationActor } from '../src/shared/types';
+import {
+  canTransitionTransmissionStatus,
+  DEFAULT_ECONOMICS_ASSUMPTIONS,
+  evaluateTransmissionReadiness,
+  simulateScaleEconomics,
+  validateSaleProofInput,
+} from '../src/shared/workflow';
+import { checkAiQuota, recordAiUsage } from './aiQuota';
+import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from './antivirus';
+import { getRgpdRetentionConfig, isDemoAuthEnabled } from './config';
+import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
+import { getDb } from './db';
+import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
+import { runControlledOrphanCleanup } from './orphanCleanup';
+import {
+  createCaseFromDiagnostic,
+  getCaseDetail,
+  getObservatoireStats,
+  listCasesForActor,
+  listMediaArticles,
+  listMediaVideos,
+  recomputeCaseMetrics,
+  retrieveRagSources,
+} from './repository';
+import {
+  attachOptionalAuth,
+  type AuthenticatedRequest,
+  hashPassword,
+  isLoginLocked,
+  rateLimit,
+  recordFailedLoginAttempt,
+  requireAuth,
+  requireRole,
+  resetLoginFailures,
+  sanitizeContentDispositionFilename,
+  signSessionToken,
+  validatePasswordStrength,
+  validateUploadedFileMagic,
+  verifyPasswordWithUpgrade,
+  writeAuditLog,
+} from './security';
+import {
+  buildDocumentStorageKey,
+  checkStorageHealth,
+  deleteStoredObject,
+  generatePresignedDownloadUrl,
+  getEncryptedObject,
+  putEncryptedObject,
+} from './storage';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+export function createApiRouter(): express.Router {
+  const router = express.Router();
+  router.use(express.json({ limit: '2mb' }));
+  router.use(rateLimit(180, 60_000, 'api-global'));
+
+  // Health & Dependency Readiness (no secrets exposed)
+  router.get('/health', async (_req, res) => {
+    const dbOk = await getDb().healthCheck();
+    const [storageHealth, clamavHealth] = await Promise.all([checkStorageHealth(), pingClamav()]);
+    const aiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
+    res.status(dbOk ? 200 : 503).json({
+      ok: dbOk,
+      db: dbOk,
+      dialect: getDb().dialect,
+      storage: storageHealth,
+      clamav: clamavHealth,
+      aiConfigured,
+      demoModeEnabled: isDemoAuthEnabled(),
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 1. AUTH & RGPD (/api/v1/users)
+  // ---------------------------------------------------------------------------
+  router.post('/users/register', rateLimit(15, 60_000, 'auth-register'), async (req, res) => {
+    try {
+      const { email, password, fullName, territory, consentAccepted } = req.body ?? {};
+      if (!email || !password || !fullName) {
+        res.status(400).json({ error: 'Nom complet, email et mot de passe sont obligatoires.' });
+        return;
+      }
+      if (!consentAccepted) {
+        res.status(400).json({ error: 'Le consentement RGPD explicite pour le traitement préparatoire du dossier est requis.' });
+        return;
+      }
+
+      const cleanEmail = String(email).trim().toLowerCase();
+      const cleanName = String(fullName).trim();
+      const pwdCheck = validatePasswordStrength(String(password), cleanEmail, cleanName);
+      if (!pwdCheck.valid) {
+        res.status(400).json({ error: pwdCheck.reason });
+        return;
+      }
+
+      const db = getDb();
+      const existing = await db.queryOne<{ id: string }>('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+      if (existing) {
+        res.status(409).json({ error: 'Un compte existe déjà avec cette adresse email.' });
+        return;
+      }
+
+      const userId = `user-${crypto.randomUUID().slice(0, 8)}`;
+      const now = new Date().toISOString();
+      const cleanTerritory = (territory || 'Guadeloupe') as TerritoryCode;
+      const passwordHash = await hashPassword(String(password));
+
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          'INSERT INTO users (id, email, password_hash, full_name, role, territory, token_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+          [userId, cleanEmail, passwordHash, cleanName, 'user', cleanTerritory, now, now]
+        );
+        await tx.execute(
+          'INSERT INTO profiles (user_id, preferred_territory, updated_at) VALUES (?, ?, ?)',
+          [userId, cleanTerritory, now]
+        );
+        await tx.execute(
+          'INSERT INTO consent_records (id, user_id, purpose, granted, policy_version, recorded_at) VALUES (?, ?, ?, 1, ?, ?)',
+          [`cons-${crypto.randomUUID().slice(0, 8)}`, userId, 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]
+        );
+      });
+
+      await writeAuditLog({
+        actorUserId: userId,
+        actorRole: 'user',
+        action: 'USER_REGISTERED',
+        resourceType: 'user',
+        resourceId: userId,
+        ipAddress: req.ip,
+      });
+
+      const token = signSessionToken({ id: userId, email: cleanEmail, fullName: cleanName, role: 'user', tokenVersion: 1 });
+      res.status(201).json({
+        id: userId,
+        email: cleanEmail,
+        fullName: cleanName,
+        role: 'user',
+        territory: cleanTerritory,
+        token,
+      });
+    } catch (err) {
+      console.error('Register error:', err);
+      res.status(500).json({ error: 'Erreur lors de la création du compte.' });
+    }
+  });
+
+  router.post('/users/login', rateLimit(20, 60_000, 'auth-login'), async (req, res) => {
+    try {
+      const { email, password } = req.body ?? {};
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email et mot de passe requis.' });
+        return;
+      }
+      const cleanEmail = String(email).trim().toLowerCase();
+      const db = getDb();
+      const user = await db.queryOne<Record<string, unknown>>(
+        'SELECT * FROM users WHERE email = ? AND deleted_at IS NULL',
+        [cleanEmail]
+      );
+
+      if (!user) {
+        res.status(401).json({ error: 'Identifiants invalides.' });
+        return;
+      }
+
+      const lockState = isLoginLocked({ locked_until: user.locked_until ? String(user.locked_until) : null });
+      if (lockState.locked) {
+        res.setHeader('Retry-After', String(lockState.retryAfterSec ?? 900));
+        res.status(429).json({
+          error: `Compte temporairement verrouillé suite à plusieurs échecs de connexion. Réessayez dans ${Math.ceil(
+            (lockState.retryAfterSec ?? 900) / 60
+          )} min.`,
+        });
+        return;
+      }
+
+      const authCheck = await verifyPasswordWithUpgrade(String(password), String(user.password_hash));
+      if (!authCheck.valid) {
+        const lockedNow = await recordFailedLoginAttempt(String(user.id), Number(user.failed_login_count ?? 0));
+        await writeAuditLog({
+          actorUserId: String(user.id),
+          actorRole: String(user.role),
+          action: lockedNow ? 'USER_LOGIN_LOCKED' : 'USER_LOGIN_FAILED',
+          resourceType: 'user',
+          resourceId: String(user.id),
+          ipAddress: req.ip,
+        });
+        if (lockedNow) {
+          res.status(429).json({
+            error: 'Trop de tentatives infructueuses. Compte verrouillé pendant 15 minutes.',
+          });
+          return;
+        }
+        res.status(401).json({ error: 'Identifiants invalides.' });
+        return;
+      }
+
+      await resetLoginFailures(String(user.id));
+
+      // Transparent upgrade from legacy scrypt to Argon2id
+      if (authCheck.needsRehash) {
+        const upgradedHash = await hashPassword(String(password));
+        await db.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
+          upgradedHash,
+          new Date().toISOString(),
+          String(user.id),
+        ]);
+        await writeAuditLog({
+          actorUserId: String(user.id),
+          actorRole: String(user.role),
+          action: 'PASSWORD_REHASHED_ARGON2ID',
+          resourceType: 'user',
+          resourceId: String(user.id),
+          ipAddress: req.ip,
+        });
+      }
+
+      const tokenVersion = Number(user.token_version ?? 1);
+      const session = {
+        id: String(user.id),
+        email: String(user.email),
+        fullName: String(user.full_name),
+        role: user.role as UserRole,
+        territory: String(user.territory || 'Guadeloupe'),
+        token: signSessionToken({
+          id: String(user.id),
+          email: String(user.email),
+          fullName: String(user.full_name),
+          role: user.role as UserRole,
+          tokenVersion,
+        }),
+      };
+
+      await writeAuditLog({
+        actorUserId: session.id,
+        actorRole: session.role,
+        action: 'USER_LOGIN',
+        resourceType: 'user',
+        resourceId: session.id,
+        ipAddress: req.ip,
+      });
+
+      res.json(session);
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Erreur lors de la connexion.' });
+    }
+  });
+
+  // Strictly locked in production and off by default unless ENABLE_DEMO_AUTH="true" in non-prod
+  router.post('/users/demo-session', async (req, res) => {
+    if (!isDemoAuthEnabled()) {
+      await writeAuditLog({
+        action: 'DEMO_SESSION_BLOCKED',
+        resourceType: 'auth',
+        ipAddress: req.ip,
+        details: { requestedUserId: String(req.body?.userId || '') },
+      });
+      res.status(403).json({
+        error: 'Les sessions de démonstration sont définitivement verrouillées dans cet environnement.',
+      });
+      return;
+    }
+
+    const { userId } = req.body ?? {};
+    const target = await getDb().queryOne<Record<string, unknown>>(
+      'SELECT * FROM users WHERE id = ? AND deleted_at IS NULL',
+      [String(userId || 'user-nadia')]
+    );
+    if (!target) {
+      res.status(404).json({ error: 'Profil de démonstration introuvable.' });
+      return;
+    }
+
+    const session = {
+      id: String(target.id),
+      email: String(target.email),
+      fullName: String(target.full_name),
+      role: target.role as UserRole,
+      territory: String(target.territory || 'Guadeloupe'),
+      token: signSessionToken({
+        id: String(target.id),
+        email: String(target.email),
+        fullName: String(target.full_name),
+        role: target.role as UserRole,
+        tokenVersion: Number(target.token_version ?? 1),
+      }),
+    };
+
+    await writeAuditLog({
+      actorUserId: session.id,
+      actorRole: session.role,
+      action: 'DEMO_SESSION_ISSUED',
+      resourceType: 'auth',
+      resourceId: session.id,
+      ipAddress: req.ip,
+    });
+    res.json(session);
+  });
+
+  router.post('/users/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await getDb().execute('UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?', [
+      new Date().toISOString(),
+      req.user!.id,
+    ]);
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'USER_LOGOUT_TOKEN_REVOKED',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+      ipAddress: req.ip,
+    });
+    res.json({ ok: true });
+  });
+
+  router.get('/users/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const user = await db.queryOne<Record<string, unknown>>(
+      'SELECT id, email, full_name, role, territory, phone, created_at, updated_at, anonymized_at, retention_until FROM users WHERE id = ?',
+      [req.user!.id]
+    );
+    const profile = await db.queryOne<Record<string, unknown>>('SELECT * FROM profiles WHERE user_id = ?', [req.user!.id]);
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'RGPD_ACCESS_PROFILE',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+      ipAddress: req.ip,
+    });
+    res.json({ user, profile });
+  });
+
+  router.patch('/users/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { fullName, territory, phone, city, notes } = req.body ?? {};
+      const db = getDb();
+      const existing = await db.queryOne<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [
+        req.user!.id,
+      ]);
+      if (!existing) {
+        res.status(404).json({ error: 'Compte introuvable.' });
+        return;
+      }
+
+      const nextName = fullName !== undefined ? String(fullName).trim() : String(existing.full_name);
+      if (!nextName || nextName.length < 2) {
+        res.status(400).json({ error: 'Le nom complet doit contenir au moins 2 caractères.' });
+        return;
+      }
+      const nextTerritory = territory !== undefined ? String(territory).trim() : String(existing.territory || 'Guadeloupe');
+      const nextPhone = phone !== undefined ? (String(phone).trim() || null) : (existing.phone ? String(existing.phone) : null);
+      const now = new Date().toISOString();
+
+      await db.transaction(async (tx) => {
+        await tx.execute('UPDATE users SET full_name = ?, territory = ?, phone = ?, updated_at = ? WHERE id = ?', [
+          nextName,
+          nextTerritory,
+          nextPhone,
+          now,
+          req.user!.id,
+        ]);
+
+        const existingProfile = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM profiles WHERE user_id = ?', [
+          req.user!.id,
+        ]);
+        if (existingProfile) {
+          await tx.execute(
+            'UPDATE profiles SET preferred_territory = ?, city = COALESCE(?, city), notes = COALESCE(?, notes), updated_at = ? WHERE user_id = ?',
+            [
+              nextTerritory,
+              city !== undefined ? String(city).trim() : null,
+              notes !== undefined ? String(notes).trim() : null,
+              now,
+              req.user!.id,
+            ]
+          );
+        } else {
+          await tx.execute(
+            'INSERT INTO profiles (user_id, preferred_territory, city, notes, updated_at) VALUES (?, ?, ?, ?, ?)',
+            [req.user!.id, nextTerritory, city ? String(city).trim() : null, notes ? String(notes).trim() : null, now]
+          );
+        }
+
+        await tx.execute(
+          `INSERT INTO rgpd_requests (id, user_id, request_type, status, details_json, requested_at, processed_at)
+           VALUES (?, ?, 'RECTIFICATION', 'COMPLETED', ?, ?, ?)`,
+          [
+            `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+            req.user!.id,
+            JSON.stringify({ updatedFields: ['fullName', 'territory', 'phone', 'city', 'notes'].filter((k) => req.body?.[k] !== undefined) }),
+            now,
+            now,
+          ]
+        );
+      });
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'RGPD_RECTIFICATION',
+        resourceType: 'user',
+        resourceId: req.user!.id,
+        ipAddress: req.ip,
+      });
+
+      const updatedUser = await db.queryOne<Record<string, unknown>>(
+        'SELECT id, email, full_name, role, territory, phone, updated_at FROM users WHERE id = ?',
+        [req.user!.id]
+      );
+      const updatedProfile = await db.queryOne<Record<string, unknown>>('SELECT * FROM profiles WHERE user_id = ?', [
+        req.user!.id,
+      ]);
+      res.json({
+        user: updatedUser,
+        profile: updatedProfile,
+        sessionUpdate: {
+          fullName: nextName,
+          territory: nextTerritory as TerritoryCode,
+        },
+      });
+    } catch (err) {
+      console.error('RGPD rectification error:', err);
+      res.status(500).json({ error: 'Erreur lors de la mise à jour du profil.' });
+    }
+  });
+
+  router.post('/users/me/password', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { currentPassword, newPassword } = req.body ?? {};
+      if (!currentPassword || !newPassword) {
+        res.status(400).json({ error: 'Mot de passe actuel et nouveau mot de passe requis.' });
+        return;
+      }
+
+      const db = getDb();
+      const user = await db.queryOne<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [
+        req.user!.id,
+      ]);
+      if (!user) {
+        res.status(404).json({ error: 'Compte introuvable.' });
+        return;
+      }
+
+      const currentOk = await verifyPasswordWithUpgrade(String(currentPassword), String(user.password_hash));
+      if (!currentOk.valid) {
+        res.status(401).json({ error: 'Mot de passe actuel incorrect.' });
+        return;
+      }
+
+      const strength = validatePasswordStrength(String(newPassword), String(user.email), String(user.full_name));
+      if (!strength.valid) {
+        res.status(400).json({ error: strength.reason });
+        return;
+      }
+
+      const newHash = await hashPassword(String(newPassword));
+      const nextTv = Number(user.token_version ?? 1) + 1;
+      const now = new Date().toISOString();
+
+      await db.execute('UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?', [
+        newHash,
+        nextTv,
+        now,
+        req.user!.id,
+      ]);
+
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'USER_PASSWORD_CHANGED',
+        resourceType: 'user',
+        resourceId: req.user!.id,
+        ipAddress: req.ip,
+      });
+
+      const freshToken = signSessionToken({
+        id: String(user.id),
+        email: String(user.email),
+        fullName: String(user.full_name),
+        role: user.role as UserRole,
+        tokenVersion: nextTv,
+      });
+      res.json({ ok: true, token: freshToken });
+    } catch (err) {
+      console.error('Password change error:', err);
+      res.status(500).json({ error: 'Erreur lors du changement de mot de passe.' });
+    }
+  });
+
+  router.get('/users/me/rgpd-export', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const user = await db.queryOne<Record<string, unknown>>(
+      'SELECT id, email, full_name, role, territory, phone, created_at, updated_at, anonymized_at, retention_until FROM users WHERE id = ?',
+      [req.user!.id]
+    );
+    const profile = await db.queryOne<Record<string, unknown>>('SELECT * FROM profiles WHERE user_id = ?', [req.user!.id]);
+    const consents = await db.queryAll<Record<string, unknown>>(
+      'SELECT * FROM consent_records WHERE user_id = ? ORDER BY recorded_at DESC',
+      [req.user!.id]
+    );
+    const ownedCases = await db.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [req.user!.id]);
+    const cases: unknown[] = [];
+    for (const c of ownedCases) {
+      const detail = await getCaseDetail(c.id);
+      if (detail) cases.push(detail);
+    }
+
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO rgpd_requests (id, user_id, request_type, status, details_json, requested_at, processed_at)
+       VALUES (?, ?, 'EXPORT', 'COMPLETED', ?, ?, ?)`,
+      [
+        `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+        req.user!.id,
+        JSON.stringify({ casesCount: cases.length }),
+        now,
+        now,
+      ]
+    );
+
+    const rgpdHistory = await db.queryAll<Record<string, unknown>>(
+      'SELECT * FROM rgpd_requests WHERE user_id = ? ORDER BY requested_at DESC',
+      [req.user!.id]
+    );
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'RGPD_EXPORT_REQUESTED',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+      ipAddress: req.ip,
+    });
+
+    const retentionCfg = getRgpdRetentionConfig();
+    res.json({
+      exportedAt: now,
+      legalHoldYears: retentionCfg.legalHoldYears,
+      legalHoldBasis: retentionCfg.legalHoldBasis,
+      retentionPolicy: `Les dossiers non transmis peuvent être effacés immédiatement. Les dossiers déjà transmis à un officier public ou notaire font l’objet d’une conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) avec anonymisation du profil.`,
+      user,
+      profile,
+      consents,
+      cases,
+      rgpdHistory,
+    });
+  });
+
+  async function handleRgpdErasure(req: AuthenticatedRequest, res: express.Response): Promise<void> {
+    try {
+      const db = getDb();
+      const userId = req.user!.id;
+      const now = new Date();
+      const nowIso = now.toISOString();
+
+      const transmittedCases = await db.queryAll<{ id: string; reference: string }>(
+        `SELECT DISTINCT c.id, c.reference
+         FROM cases c
+         JOIN transmissions t ON t.case_id = c.id
+         WHERE c.owner_user_id = ?`,
+        [userId]
+      );
+
+      const transmittedCaseIds = new Set(transmittedCases.map((c) => c.id));
+      const allOwnedCases = await db.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [userId]);
+      const draftCaseIds = allOwnedCases.filter((c) => !transmittedCaseIds.has(c.id)).map((c) => c.id);
+
+      // Gather documents from draft (non-transmitted) cases for physical storage deletion
+      const docsToDelete: { id: string; storage_backend: string; storage_key: string | null; storage_path: string }[] = [];
+      for (const cid of draftCaseIds) {
+        const docs = await db.queryAll<{
+          id: string;
+          storage_backend: string;
+          storage_key: string | null;
+          storage_path: string;
+        }>('SELECT id, storage_backend, storage_key, storage_path FROM documents WHERE case_id = ? AND deleted_at IS NULL', [
+          cid,
+        ]);
+        docsToDelete.push(...docs);
+      }
+
+      const retentionCfg = getRgpdRetentionConfig();
+      const retentionUntilIso = new Date(
+        now.getTime() + retentionCfg.legalHoldYears * 365 * 24 * 3600 * 1000
+      ).toISOString();
+      const anonymizedEmail = `anonymized+${userId.replace(/[^a-zA-Z0-9_-]/g, '')}@rgpd.local`;
+
+      if (transmittedCases.length > 0) {
+        const holdReason = `Conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) : dossier(s) transmis au professionnel (${transmittedCases
+          .map((c) => c.reference)
+          .join(', ')}).`;
+
+        await db.transaction(async (tx) => {
+          await tx.execute(
+            `UPDATE users
+             SET email = ?, full_name = 'Utilisateur anonymisé (RGPD)', phone = NULL,
+                 password_hash = '!ANONYMIZED!', token_version = token_version + 1,
+                 anonymized_at = ?, retention_until = ?, updated_at = ?
+             WHERE id = ?`,
+            [anonymizedEmail, nowIso, retentionUntilIso, nowIso, userId]
+          );
+          await tx.execute('UPDATE profiles SET city = NULL, notes = NULL, updated_at = ? WHERE user_id = ?', [nowIso, userId]);
+          for (const d of docsToDelete) {
+            await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
+          }
+          for (const cid of transmittedCases.map((c) => c.id)) {
+            await tx.execute('UPDATE documents SET retention_until = ? WHERE case_id = ?', [retentionUntilIso, cid]);
+          }
+          await tx.execute(
+            `INSERT INTO rgpd_requests (id, user_id, request_type, status, legal_hold_reason, details_json, requested_at, processed_at)
+             VALUES (?, ?, 'ERASURE', 'PARTIAL_LEGAL_HOLD', ?, ?, ?, ?)`,
+            [
+              `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+              userId,
+              holdReason,
+              JSON.stringify({
+                retainedTransmittedCases: transmittedCases.map((c) => c.reference),
+                deletedDraftDocuments: docsToDelete.length,
+                legalHoldYears: retentionCfg.legalHoldYears,
+                legalHoldBasis: retentionCfg.legalHoldBasis,
+                retentionUntil: retentionUntilIso,
+              }),
+              nowIso,
+              nowIso,
+            ]
+          );
+        });
+
+        for (const d of docsToDelete) {
+          if (d.storage_backend && d.storage_backend !== 'seed') {
+            await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
+              console.error('Draft storage delete failed:', err)
+            );
+          }
+        }
+
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: req.user!.role,
+          action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          details: {
+            retainedCases: transmittedCases.map((c) => c.reference),
+            legalHoldYears: retentionCfg.legalHoldYears,
+            retentionUntil: retentionUntilIso,
+          },
+        });
+
+        res.json({
+          status: 'PARTIAL_LEGAL_HOLD',
+          legalHoldReason: holdReason,
+          legalHoldYears: retentionCfg.legalHoldYears,
+          legalHoldBasis: retentionCfg.legalHoldBasis,
+          retentionUntil: retentionUntilIso,
+          retainedCases: transmittedCases.map((c) => c.reference),
+          deletedDraftDocuments: docsToDelete.length,
+          message:
+            'Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable.',
+        });
+        return;
+      }
+
+      // Full erasure & anonymization when no transmitted dossiers exist
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          `UPDATE users
+           SET email = ?, full_name = 'Compte supprimé (RGPD)', phone = NULL,
+               password_hash = '!DELETED!', token_version = token_version + 1,
+               deleted_at = ?, anonymized_at = ?, updated_at = ?
+           WHERE id = ?`,
+          [anonymizedEmail, nowIso, nowIso, nowIso, userId]
+        );
+        await tx.execute('DELETE FROM profiles WHERE user_id = ?', [userId]);
+        for (const d of docsToDelete) {
+          await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
+        }
+        await tx.execute(
+          `INSERT INTO rgpd_requests (id, user_id, request_type, status, details_json, requested_at, processed_at)
+           VALUES (?, ?, 'ERASURE', 'COMPLETED', ?, ?, ?)`,
+          [
+            `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+            userId,
+            JSON.stringify({ deletedDocuments: docsToDelete.length }),
+            nowIso,
+            nowIso,
+          ]
+        );
+      });
+
+      for (const d of docsToDelete) {
+        if (d.storage_backend && d.storage_backend !== 'seed') {
+          await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
+            console.error('User storage delete failed:', err)
+          );
+        }
+      }
+
+      await writeAuditLog({
+        actorUserId: userId,
+        actorRole: req.user!.role,
+        action: 'RGPD_ERASURE_COMPLETED',
+        resourceType: 'user',
+        resourceId: userId,
+        ipAddress: req.ip,
+        details: { deletedDocuments: docsToDelete.length },
+      });
+
+      res.json({
+        status: 'COMPLETED',
+        deletedDocuments: docsToDelete.length,
+        message: 'Compte supprimé/anonymisé, pièces brouillons effacées du stockage et session révoquée.',
+      });
+    } catch (err) {
+      console.error('RGPD erasure error:', err);
+      res.status(500).json({ error: 'Erreur lors de la demande d’effacement RGPD.' });
+    }
+  }
+
+  router.delete('/users/me', requireAuth, handleRgpdErasure);
+  router.post('/users/me/rgpd-delete', requireAuth, handleRgpdErasure);
+
+  // ---------------------------------------------------------------------------
+  // 2. CASES & DIAGNOSTIC (/api/v1/cases)
+  // ---------------------------------------------------------------------------
+  router.get('/cases', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const cases = await listCasesForActor(req.user!);
+    res.json({ cases });
+  });
+
+  router.post('/cases', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { title, caseType, territory, commune, hasRealEstate, hasDeceasedOwner, heirCount, estimatedValueEur, summary } = req.body ?? {};
+    if (!title || !caseType || !territory) {
+      res.status(400).json({ error: 'Titre, type de dossier et territoire sont obligatoires.' });
+      return;
+    }
+    const created = await createCaseFromDiagnostic(req.user!.id, req.user!.fullName, {
+      title: String(title),
+      caseType,
+      territory,
+      commune: String(commune || territory),
+      hasRealEstate: Boolean(hasRealEstate),
+      hasDeceasedOwner: Boolean(hasDeceasedOwner),
+      heirCount: Number(heirCount || 1),
+      estimatedValueEur: estimatedValueEur ? Number(estimatedValueEur) : undefined,
+      summary: String(summary || ''),
+    });
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'CASE_CREATED',
+      resourceType: 'case',
+      resourceId: created.id,
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ case: created });
+  });
+
+  router.get('/cases/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const detail = await getCaseDetail(String(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
+      res.status(403).json({ error: 'Accès refusé à un dossier tiers.' });
+      return;
+    }
+    res.json({ case: detail });
+  });
+
+  router.get('/cases/:id/transmission-readiness', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const detail = await getCaseDetail(String(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
+      res.status(403).json({ error: 'Accès refusé.' });
+      return;
+    }
+    res.json({ readiness: evaluateTransmissionReadiness(detail) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. REQUIREMENTS, DOCUMENTS, ENCRYPTED STORAGE & ANTIVIRUS
+  // ---------------------------------------------------------------------------
+  router.get('/requirements/:caseId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const detail = await getCaseDetail(String(req.params.caseId));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
+      res.status(403).json({ error: 'Accès refusé.' });
+      return;
+    }
+    res.json({ requirements: detail.requirements });
+  });
+
+  router.post(
+    '/documents/upload',
+    requireAuth,
+    rateLimit(30, 60_000, 'doc-upload'),
+    upload.single('file'),
+    async (req: AuthenticatedRequest, res) => {
+      let storedObject: { backend: string; key: string } | null = null;
+      try {
+        const caseId = String(req.body?.caseId || '');
+        const requirementId = req.body?.requirementId ? String(req.body.requirementId) : null;
+        const file = req.file;
+
+        if (!caseId || !file) {
+          res.status(400).json({ error: 'Identifiant du dossier et fichier PDF requis.' });
+          return;
+        }
+
+        const detail = await getCaseDetail(caseId);
+        if (!detail) {
+          res.status(404).json({ error: 'Dossier introuvable.' });
+          return;
+        }
+        if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
+          res.status(403).json({ error: 'Accès refusé.' });
+          return;
+        }
+
+        const magic = validateUploadedFileMagic(file.buffer, file.mimetype, file.originalname);
+        if (!magic.valid) {
+          res.status(400).json({ error: magic.reason || 'Fichier rejeté par les contrôles de sécurité.' });
+          return;
+        }
+
+        // 1. REAL ANTIVIRUS SCAN (FAIL-CLOSED BEFORE ANY STORAGE OR AI CALL)
+        let scanResult;
+        try {
+          scanResult = await scanBufferWithClamav(file.buffer);
+        } catch (avErr) {
+          if (avErr instanceof AntivirusUnavailableError) {
+            await writeAuditLog({
+              actorUserId: req.user!.id,
+              actorRole: req.user!.role,
+              action: 'DOCUMENT_UPLOAD_BLOCKED_AV_UNAVAILABLE',
+              resourceType: 'document',
+              ipAddress: req.ip,
+              details: { caseId, fileName: file.originalname, reason: avErr.message },
+            });
+            res.status(503).json({ error: avErr.message });
+            return;
+          }
+          throw avErr;
+        }
+
+        if (!scanResult.clean || scanResult.infected) {
+          await writeAuditLog({
+            actorUserId: req.user!.id,
+            actorRole: req.user!.role,
+            action: 'DOCUMENT_QUARANTINED_INFECTED',
+            resourceType: 'document',
+            ipAddress: req.ip,
+            details: { caseId, fileName: file.originalname, signature: scanResult.signature, engine: scanResult.engine },
+          });
+          res.status(422).json({
+            error: `Fichier bloqué par l’antivirus (${scanResult.signature || 'menace détectée'}). Aucun fichier infecté n’est conservé.`,
+          });
+          return;
+        }
+
+        // 2. AI QUOTA CHECK BEFORE CALLING GEMINI
+        const quota = await checkAiQuota({
+          userId: req.user!.id,
+          ip: req.ip,
+          endpoint: '/documents/upload',
+        });
+        if (!quota.allowed) {
+          if (quota.retryAfterSeconds) {
+            res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+          }
+          res.status(429).json({ error: quota.reason });
+          return;
+        }
+
+        // 3. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE
+        const docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
+        const storageKey = buildDocumentStorageKey(caseId, docId, file.originalname);
+        const envelope = encryptDocumentBuffer(file.buffer, { caseId, documentId: docId });
+        storedObject = await putEncryptedObject(storageKey, envelope.ciphertext, {
+          caseId,
+          documentId: docId,
+          sha256: envelope.sha256,
+          keyId: envelope.keyId,
+        });
+
+        // 4. AI ANALYSIS
+        const existingDocNames = detail.documents.map((d) => d.fileName);
+        const aiResult = await analyzeUploadedDocument({
+          fileBuffer: file.buffer,
+          mimeType: file.mimetype,
+          fileName: file.originalname,
+          existingDocNames,
+        });
+
+        await recordAiUsage({
+          userId: req.user!.id,
+          ip: req.ip,
+          caseId,
+          endpoint: '/documents/upload',
+          model: aiResult.aiEngineUsed,
+          promptTokens: aiResult.usageMetadata.promptTokens,
+          outputTokens: aiResult.usageMetadata.outputTokens,
+          totalTokens: aiResult.usageMetadata.totalTokens,
+          status: 'ALLOWED',
+        });
+
+        const validationState = aiResult.hasException ? 'EXCEPTION_REVIEW' : 'AI_PROPOSED';
+        const now = new Date().toISOString();
+
+        const db = getDb();
+        await db.transaction(async (tx) => {
+          await tx.execute(
+            `INSERT INTO documents (
+               id, case_id, requirement_id, file_name, storage_path, storage_backend, storage_key,
+               sha256_hash, encryption_alg, encryption_key_id, encrypted_dek, encryption_iv, encryption_auth_tag,
+               mime_type, size_bytes, version, antivirus_status, scan_engine, scan_result, scanned_at,
+               validation_state, uploaded_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'CLEAN', ?, ?, ?, ?, ?)`,
+            [
+              docId,
+              caseId,
+              requirementId,
+              file.originalname,
+              storedObject!.key,
+              storedObject!.backend,
+              storedObject!.key,
+              envelope.sha256,
+              envelope.alg,
+              envelope.keyId,
+              envelope.encryptedDek,
+              envelope.iv,
+              envelope.authTag,
+              file.mimetype,
+              file.size,
+              scanResult.engine,
+              scanResult.rawResponse,
+              scanResult.scannedAt,
+              validationState,
+              now,
+            ]
+          );
+
+          await tx.execute(
+            `INSERT INTO document_versions (
+               id, document_id, version_number, storage_path, storage_backend, storage_key, sha256_hash, encryption_key_id, size_bytes, created_at
+             ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `ver-${crypto.randomUUID().slice(0, 8)}`,
+              docId,
+              storedObject!.key,
+              storedObject!.backend,
+              storedObject!.key,
+              envelope.sha256,
+              envelope.keyId,
+              file.size,
+              now,
+            ]
+          );
+
+          await tx.execute(
+            `INSERT INTO document_analysis (
+               id, document_id, label_badge, proposed_doc_type, confidence,
+               extracted_people, extracted_dates, extracted_addresses, extracted_references, extracted_parcels,
+               summary, ocr_text, has_exception, exception_reason, prompt_injection_detected, created_at
+             ) VALUES (?, ?, 'PROPOSITION IA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              `ana-${crypto.randomUUID().slice(0, 8)}`,
+              docId,
+              aiResult.proposedDocType,
+              aiResult.confidence,
+              JSON.stringify(aiResult.extractedPeople),
+              JSON.stringify(aiResult.extractedDates),
+              JSON.stringify(aiResult.extractedAddresses),
+              JSON.stringify(aiResult.extractedReferences),
+              JSON.stringify(aiResult.extractedParcels),
+              aiResult.summary,
+              aiResult.ocrText,
+              aiResult.hasException ? 1 : 0,
+              aiResult.exceptionReason,
+              aiResult.promptInjectionDetected ? 1 : 0,
+              now,
+            ]
+          );
+
+          let matchedReqId = requirementId;
+          if (!matchedReqId) {
+            const lowerType = aiResult.proposedDocType.toLowerCase();
+            const candidate = detail.requirements.find(
+              (r) =>
+                r.status === 'MISSING' &&
+                (r.title.toLowerCase().includes(lowerType) ||
+                  (lowerType.includes('propriété') && r.code === 'titre_propriete') ||
+                  (lowerType.includes('décès') && r.code === 'acte_deces') ||
+                  (lowerType.includes('identité') && r.code.includes('identite')) ||
+                  (lowerType.includes('cadastr') && r.code === 'extrait_cadastral') ||
+                  (lowerType.includes('notoriété') && r.code === 'acte_notoriete'))
+            );
+            if (candidate) matchedReqId = candidate.id;
+          }
+
+          if (matchedReqId) {
+            await tx.execute('UPDATE document_requirements SET status = ?, linked_document_id = ? WHERE id = ?', [
+              validationState,
+              docId,
+              matchedReqId,
+            ]);
+            await tx.execute('UPDATE documents SET requirement_id = ? WHERE id = ?', [matchedReqId, docId]);
+          }
+
+          await tx.execute(
+            'INSERT INTO analytics_events (id, event_type, actor_user_id, case_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            [
+              `ev-${crypto.randomUUID().slice(0, 8)}`,
+              'DOCUMENT_UPLOADED',
+              req.user!.id,
+              caseId,
+              JSON.stringify({ proposedDocType: aiResult.proposedDocType, hasException: aiResult.hasException }),
+              now,
+            ]
+          );
+
+          await recomputeCaseMetrics(caseId, tx);
+        });
+
+        const updatedCase = await getCaseDetail(caseId);
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
+          resourceType: 'document',
+          resourceId: docId,
+          ipAddress: req.ip,
+          details: {
+            aiEngineUsed: aiResult.aiEngineUsed,
+            hasException: aiResult.hasException,
+            storageBackend: storedObject.backend,
+            scanEngine: scanResult.engine,
+            encryptionKeyId: envelope.keyId,
+          },
+        });
+
+        res.status(201).json({
+          case: updatedCase,
+          documentId: docId,
+          aiEngineUsed: aiResult.aiEngineUsed,
+          storageBackend: storedObject.backend,
+          scanEngine: scanResult.engine,
+        });
+      } catch (err) {
+        if (storedObject) {
+          await deleteStoredObject(storedObject.backend, storedObject.key).catch(() => undefined);
+        }
+        console.error('Upload error:', err);
+        res.status(500).json({ error: err instanceof Error ? err.message : "Erreur lors de l'analyse du document." });
+      }
+    }
+  );
+
+  router.get('/documents/:id/preview', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const db = getDb();
+      const doc = await db.queryOne<Record<string, unknown>>(
+        'SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL',
+        [String(req.params.id)]
+      );
+      if (!doc) {
+        res.status(404).json({ error: 'Document introuvable.' });
+        return;
+      }
+
+      const c = await getCaseDetail(String(doc.case_id));
+      if (!c || (req.user!.role === 'user' && c.ownerUserId !== req.user!.id)) {
+        res.status(403).json({ error: 'Accès refusé.' });
+        return;
+      }
+
+      if (doc.antivirus_status !== 'CLEAN') {
+        res.status(403).json({ error: 'Accès bloqué : ce document n’a pas validé le contrôle antivirus.' });
+        return;
+      }
+
+      const backend = String(doc.storage_backend || 'local');
+      const storageKey = doc.storage_key ? String(doc.storage_key) : String(doc.storage_path);
+      const safeDownloadName = sanitizeContentDispositionFilename(String(doc.file_name));
+
+      if (backend === 's3' && req.query.mode === 'presigned') {
+        const presignedUrl = await generatePresignedDownloadUrl(storageKey, 120);
+        if (presignedUrl) {
+          res.json({ presignedUrl, expiresInSeconds: 120, encryptedAtRest: Boolean(doc.encryption_alg) });
+          return;
+        }
+      }
+
+      if (backend === 's3' || backend === 'local-encrypted') {
+        const ciphertext = await getEncryptedObject(backend, storageKey);
+        const plaintext =
+          doc.encryption_alg === 'aes-256-gcm' && doc.encrypted_dek && doc.encryption_iv && doc.encryption_auth_tag
+            ? decryptDocumentBuffer(ciphertext, {
+                caseId: String(doc.case_id),
+                documentId: String(doc.id),
+                keyId: String(doc.encryption_key_id),
+                encryptedDek: String(doc.encrypted_dek),
+                iv: String(doc.encryption_iv),
+                authTag: String(doc.encryption_auth_tag),
+              })
+            : ciphertext;
+
+        res.setHeader('Content-Type', String(doc.mime_type));
+        res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(plaintext);
+        return;
+      }
+
+      // Legacy pre-migration unencrypted file on local disk (if present)
+      const legacyPath = String(doc.storage_path);
+      if (backend === 'local' && fs.existsSync(legacyPath)) {
+        res.setHeader('Content-Type', String(doc.mime_type));
+        res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        fs.createReadStream(legacyPath).pipe(res);
+        return;
+      }
+
+      // Seeded reference document preview
+      const ana = await db.queryOne<Record<string, unknown>>(
+        'SELECT ocr_text, summary FROM document_analysis WHERE document_id = ?',
+        [String(doc.id)]
+      );
+      res.json({
+        fileName: doc.file_name,
+        previewText: ana ? `${ana.summary}\n\n${ana.ocr_text}` : 'Document archivé.',
+      });
+    } catch (err) {
+      console.error('Preview error:', err);
+      res.status(500).json({ error: 'Impossible de lire ou déchiffrer le document demandé.' });
+    }
+  });
+
+  router.get('/analysis/exceptions', requireRole('facilitator', 'admin'), async (_req, res) => {
+    const rows = await getDb().queryAll<Record<string, unknown>>(`
+      SELECT d.id as document_id, d.case_id, d.file_name, d.uploaded_at,
+             c.reference as case_reference, c.title as case_title, c.territory,
+             a.proposed_doc_type, a.confidence, a.exception_reason, a.prompt_injection_detected, a.summary
+      FROM documents d
+      JOIN cases c ON c.id = d.case_id
+      JOIN document_analysis a ON a.document_id = d.id
+      WHERE d.deleted_at IS NULL AND (d.validation_state = 'EXCEPTION_REVIEW' OR a.has_exception = 1)
+      ORDER BY d.uploaded_at DESC
+    `);
+    res.json({ exceptions: rows });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4. FACILITATION (Maître Jean-Marie & M432Hz Multi-Actor Validation)
+  // ---------------------------------------------------------------------------
+  router.post('/facilitation/validate-document', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const { documentId, decision, notes } = req.body ?? {};
+    if (!documentId || !['HUMAN_VALIDATED', 'REJECTED'].includes(String(decision))) {
+      res.status(400).json({ error: 'documentId et decision (HUMAN_VALIDATED ou REJECTED) requis.' });
+      return;
+    }
+
+    const db = getDb();
+    const doc = await db.queryOne<Record<string, unknown>>(
+      'SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL',
+      [String(documentId)]
+    );
+    if (!doc) {
+      res.status(404).json({ error: 'Document introuvable.' });
+      return;
+    }
+    if (decision === 'HUMAN_VALIDATED' && doc.antivirus_status !== 'CLEAN') {
+      res.status(422).json({ error: 'Impossible de valider un document dont le contrôle antivirus n’est pas sain.' });
+      return;
+    }
+
+    const actorType: ValidationActor = req.user!.role === 'admin' ? 'M432HZ_SUPPORT' : 'MAITRE_JEAN_MARIE';
+    const now = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      await tx.execute('UPDATE documents SET validation_state = ?, validated_by = ?, validated_at = ? WHERE id = ?', [
+        decision,
+        actorType,
+        now,
+        documentId,
+      ]);
+
+      if (decision === 'HUMAN_VALIDATED') {
+        await tx.execute('UPDATE document_analysis SET has_exception = 0, exception_reason = NULL WHERE document_id = ?', [
+          documentId,
+        ]);
+      }
+
+      if (doc.requirement_id) {
+        await tx.execute('UPDATE document_requirements SET status = ?, facilitator_note = ? WHERE id = ?', [
+          decision,
+          notes ? String(notes) : null,
+          String(doc.requirement_id),
+        ]);
+      }
+
+      await tx.execute(
+        'INSERT INTO validations (id, case_id, document_id, actor_type, actor_name, decision, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          `val-${crypto.randomUUID().slice(0, 8)}`,
+          String(doc.case_id),
+          String(documentId),
+          actorType,
+          req.user!.fullName,
+          String(decision),
+          notes ? String(notes) : null,
+          now,
+        ]
+      );
+
+      await recomputeCaseMetrics(String(doc.case_id), tx);
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: `DOCUMENT_${decision}`,
+      resourceType: 'document',
+      resourceId: String(documentId),
+      ipAddress: req.ip,
+    });
+
+    res.json({ case: await getCaseDetail(String(doc.case_id)) });
+  });
+
+  router.post('/facilitation/messages', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { caseId, body, isReminder } = req.body ?? {};
+    if (!caseId || !body) {
+      res.status(400).json({ error: 'caseId et message requis.' });
+      return;
+    }
+    const detail = await getCaseDetail(String(caseId));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
+      res.status(403).json({ error: 'Accès refusé.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    let conv = await db.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
+      String(caseId),
+    ]);
+    if (!conv) {
+      const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
+      await db.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
+        convId,
+        detail.ownerUserId,
+        String(caseId),
+        now,
+      ]);
+      conv = { id: convId };
+    }
+
+    await db.execute(
+      'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        `msg-${crypto.randomUUID().slice(0, 8)}`,
+        conv.id,
+        String(caseId),
+        req.user!.role,
+        req.user!.fullName,
+        String(body).trim(),
+        isReminder ? 1 : 0,
+        now,
+      ]
+    );
+
+    res.status(201).json({ case: await getCaseDetail(String(caseId)) });
+  });
+
+  router.post('/facilitation/send-reminder', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const { caseId } = req.body ?? {};
+    const detail = await getCaseDetail(String(caseId));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    const missingTitles = detail.requirements
+      .filter((r) => r.status === 'MISSING' || r.status === 'REJECTED')
+      .map((r) => r.title);
+    const reminderText =
+      missingTitles.length > 0
+        ? `Relance automatique : Votre dossier est actuellement complet à ${detail.completenessScore} %. Il manque encore ${missingTitles.length} document(s) : ${missingTitles.join(', ')}.`
+        : `Relance automatique : Votre dossier est complet à ${detail.completenessScore} % et en cours de contrôle final par Maître Jean-Marie.`;
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    let conv = await db.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
+      detail.id,
+    ]);
+    if (!conv) {
+      const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
+      await db.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
+        convId,
+        detail.ownerUserId,
+        detail.id,
+        now,
+      ]);
+      conv = { id: convId };
+    }
+
+    await db.execute(
+      'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+      [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
+    );
+
+    res.json({ case: await getCaseDetail(detail.id), reminderText });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. TRANSMISSIONS (BLOCKING ENFORCEMENT) & VENTE RÉALISÉE PROOF LIFECYCLE
+  // ---------------------------------------------------------------------------
+  router.post('/transmissions', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const { caseId, recipientName, recipientType, recipientEmail, facilitatorNotes } = req.body ?? {};
+    if (!caseId || !recipientName || !recipientType) {
+      res.status(400).json({ error: 'Dossier, nom et type de professionnel destinataire requis.' });
+      return;
+    }
+    const detail = await getCaseDetail(String(caseId));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const readiness = evaluateTransmissionReadiness(detail);
+
+    await db.execute(
+      `INSERT INTO transmission_attempts (id, case_id, actor_user_id, allowed, rejection_reasons_json, completeness_score, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        `tat-${crypto.randomUUID().slice(0, 8)}`,
+        detail.id,
+        req.user!.id,
+        readiness.ready ? 1 : 0,
+        readiness.ready ? null : JSON.stringify(readiness.reasons),
+        detail.completenessScore,
+        now,
+      ]
+    );
+
+    if (!readiness.ready) {
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'TRANSMISSION_BLOCKED_INCOMPLETE',
+        resourceType: 'case',
+        resourceId: detail.id,
+        ipAddress: req.ip,
+        details: { reasons: readiness.reasons, completenessScore: detail.completenessScore },
+      });
+      res.status(422).json({
+        error: `Transmission refusée : le dossier est incomplet ou non validé (${readiness.reasons[0]})`,
+        reasons: readiness.reasons,
+        readiness,
+      });
+      return;
+    }
+
+    const transId = `trans-${crypto.randomUUID().slice(0, 8)}`;
+    const structuredPackage = {
+      exportedAt: now,
+      facilitator: 'Maître Jean-Marie — Facilitateur Patrimonial',
+      technicalOperator: 'M432Hz',
+      disclaimer:
+        'Dossier structuré préparatoire. La transmission ne vaut pas acceptation automatique par le notaire ni validation juridique définitive.',
+      case: {
+        reference: detail.reference,
+        title: detail.title,
+        caseType: detail.caseType,
+        territory: detail.territory,
+        commune: detail.commune,
+        completenessScore: detail.completenessScore,
+      },
+      people: detail.people,
+      properties: detail.properties,
+      checklist: detail.requirements.map((r) => ({ title: r.title, status: r.status, required: r.required })),
+      documents: detail.documents.map((d) => ({
+        fileName: d.fileName,
+        validationState: d.validationState,
+        validatedBy: d.validatedBy,
+        aiSummary: d.analysis?.summary,
+      })),
+      missingElements: [],
+      facilitatorNotes: facilitatorNotes || detail.facilitatorNotes || '',
+    };
+
+    const summary = `Dossier ${detail.reference} (${detail.completenessScore} % complet, 100 % validé) transmis à ${recipientName} (${recipientType}). ${detail.documents.length} document(s) joint(s).`;
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `INSERT INTO transmissions (
+           id, case_id, recipient_name, recipient_type, recipient_email, status, sale_validation_state,
+           package_summary, package_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'TRANSMIS', 'NONE', ?, ?, ?, ?)`,
+        [
+          transId,
+          detail.id,
+          String(recipientName),
+          String(recipientType),
+          recipientEmail ? String(recipientEmail) : null,
+          summary,
+          JSON.stringify(structuredPackage),
+          now,
+          now,
+        ]
+      );
+
+      if (facilitatorNotes) {
+        await tx.execute('UPDATE cases SET facilitator_notes = ? WHERE id = ?', [String(facilitatorNotes), detail.id]);
+      }
+      await recomputeCaseMetrics(detail.id, tx);
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'CASE_TRANSMITTED',
+      resourceType: 'transmission',
+      resourceId: transId,
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ case: await getCaseDetail(detail.id), structuredPackage });
+  });
+
+  // Step 1 of Sale Proof lifecycle: User or Facilitator can declare / attach structured proof without prematurely marking VENTE RÉALISÉE
+  router.post('/transmissions/:id/sale-declaration', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { proofType, proofReference, proofDocumentId, notes } = req.body ?? {};
+    const db = getDb();
+    const trans = await db.queryOne<Record<string, unknown>>('SELECT * FROM transmissions WHERE id = ?', [
+      String(req.params.id),
+    ]);
+    if (!trans) {
+      res.status(404).json({ error: 'Transmission introuvable.' });
+      return;
+    }
+    const detail = await getCaseDetail(String(trans.case_id));
+    if (!detail || (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id)) {
+      res.status(403).json({ error: 'Accès refusé.' });
+      return;
+    }
+
+    let proofDocValid = false;
+    if (proofDocumentId) {
+      const proofDoc = await db.queryOne<Record<string, unknown>>(
+        'SELECT id, case_id, antivirus_status, validation_state, deleted_at FROM documents WHERE id = ?',
+        [String(proofDocumentId)]
+      );
+      if (!proofDoc || proofDoc.deleted_at || String(proofDoc.case_id) !== String(trans.case_id)) {
+        res.status(400).json({ error: 'Document justificatif introuvable dans ce dossier.' });
+        return;
+      }
+      if (proofDoc.antivirus_status !== 'CLEAN') {
+        res.status(422).json({ error: 'Le document justificatif n’a pas passé le contrôle antivirus.' });
+        return;
+      }
+      proofDocValid = proofDoc.validation_state === 'HUMAN_VALIDATED';
+    }
+
+    const proofCheck = validateSaleProofInput({
+      proofType: proofType ? String(proofType) : null,
+      proofReference: proofReference ? String(proofReference) : null,
+      proofDocumentValid: proofDocValid,
+    });
+
+    const stage = proofCheck.valid ? 'JUSTIFIED' : 'DECLARED';
+    const now = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE transmissions
+         SET sale_proof_type = COALESCE(?, sale_proof_type),
+             sale_proof_reference = COALESCE(?, sale_proof_reference),
+             sale_proof_document_id = COALESCE(?, sale_proof_document_id),
+             sale_declared_at = ?,
+             sale_declared_by = ?,
+             sale_validation_state = CASE WHEN sale_validation_state = 'VALIDATED' THEN 'VALIDATED' ELSE ? END,
+             updated_at = ?
+         WHERE id = ?`,
+        [
+          proofType ? String(proofType) : null,
+          proofReference ? String(proofReference).trim() : null,
+          proofDocumentId ? String(proofDocumentId) : null,
+          now,
+          req.user!.fullName,
+          stage,
+          now,
+          String(req.params.id),
+        ]
+      );
+
+      await tx.execute(
+        `INSERT INTO sale_proof_history (
+           id, transmission_id, stage, actor_user_id, actor_name, proof_type, proof_reference, proof_document_id, notes, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `sph-${crypto.randomUUID().slice(0, 8)}`,
+          String(req.params.id),
+          stage,
+          req.user!.id,
+          req.user!.fullName,
+          proofType ? String(proofType) : null,
+          proofReference ? String(proofReference).trim() : null,
+          proofDocumentId ? String(proofDocumentId) : null,
+          notes ? String(notes) : null,
+          now,
+        ]
+      );
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: `SALE_PROOF_${stage}`,
+      resourceType: 'transmission',
+      resourceId: String(req.params.id),
+      ipAddress: req.ip,
+      details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId) },
+    });
+
+    res.json({
+      case: await getCaseDetail(String(trans.case_id)),
+      saleValidationState: stage,
+    });
+  });
+
+  // Step 2: Facilitator/Admin status transition with mandatory verifiable sale proof for VENTE RÉALISÉE
+  router.patch('/transmissions/:id/status', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const { status, saleVerifiedBy, saleProofType, saleProofReference, saleProofDocumentId, notes } = req.body ?? {};
+    const db = getDb();
+    const trans = await db.queryOne<Record<string, unknown>>('SELECT * FROM transmissions WHERE id = ?', [
+      String(req.params.id),
+    ]);
+    if (!trans) {
+      res.status(404).json({ error: 'Transmission introuvable.' });
+      return;
+    }
+
+    const nextStatus = status as TransmissionStatus;
+    const effectiveProofType = (saleProofType ?? trans.sale_proof_type) as SaleProofType | null;
+    const effectiveProofRef = String(saleProofReference ?? saleVerifiedBy ?? trans.sale_proof_reference ?? '').trim();
+    const effectiveProofDocId = (saleProofDocumentId ?? trans.sale_proof_document_id) as string | null;
+
+    let proofDocValid = false;
+    if (effectiveProofDocId) {
+      const proofDoc = await db.queryOne<Record<string, unknown>>(
+        'SELECT id, case_id, antivirus_status, validation_state, deleted_at FROM documents WHERE id = ?',
+        [String(effectiveProofDocId)]
+      );
+      if (
+        proofDoc &&
+        !proofDoc.deleted_at &&
+        String(proofDoc.case_id) === String(trans.case_id) &&
+        proofDoc.antivirus_status === 'CLEAN' &&
+        proofDoc.validation_state === 'HUMAN_VALIDATED'
+      ) {
+        proofDocValid = true;
+      }
+    }
+
+    let reliableSaleConfirmed = false;
+    let rejectionReason: string | undefined;
+    if (nextStatus === 'VENTE RÉALISÉE') {
+      const checkProof = validateSaleProofInput({
+        proofType: effectiveProofType,
+        proofReference: effectiveProofRef,
+        proofDocumentValid: proofDocValid,
+      });
+      reliableSaleConfirmed = checkProof.valid;
+      rejectionReason = checkProof.reason;
+    }
+
+    const transition = canTransitionTransmissionStatus(trans.status as TransmissionStatus, nextStatus, {
+      hasReliableSaleConfirmation: reliableSaleConfirmed,
+    });
+
+    if (!transition.allowed) {
+      if (nextStatus === 'VENTE RÉALISÉE') {
+        await db.execute(
+          `INSERT INTO sale_proof_history (
+             id, transmission_id, stage, actor_user_id, actor_name, proof_type, proof_reference, proof_document_id, notes, created_at
+           ) VALUES (?, ?, 'REJECTED', ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `sph-${crypto.randomUUID().slice(0, 8)}`,
+            String(req.params.id),
+            req.user!.id,
+            req.user!.fullName,
+            effectiveProofType || null,
+            effectiveProofRef || null,
+            effectiveProofDocId || null,
+            rejectionReason || transition.reason || 'Preuve non recevable.',
+            new Date().toISOString(),
+          ]
+        );
+      }
+      res.status(422).json({ error: rejectionReason || transition.reason });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      if (nextStatus === 'VENTE RÉALISÉE') {
+        await tx.execute(
+          `UPDATE transmissions
+           SET status = ?,
+               sale_verified_by = ?,
+               sale_proof_type = ?,
+               sale_proof_reference = ?,
+               sale_proof_document_id = ?,
+               sale_validation_state = 'VALIDATED',
+               sale_validated_at = ?,
+               sale_validated_by = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          [
+            nextStatus,
+            effectiveProofRef || req.user!.fullName,
+            effectiveProofType,
+            effectiveProofRef || null,
+            effectiveProofDocId || null,
+            now,
+            req.user!.fullName,
+            now,
+            String(req.params.id),
+          ]
+        );
+
+        await tx.execute(
+          `INSERT INTO sale_proof_history (
+             id, transmission_id, stage, actor_user_id, actor_name, proof_type, proof_reference, proof_document_id, notes, created_at
+           ) VALUES (?, ?, 'VALIDATED', ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `sph-${crypto.randomUUID().slice(0, 8)}`,
+            String(req.params.id),
+            req.user!.id,
+            req.user!.fullName,
+            effectiveProofType,
+            effectiveProofRef || null,
+            effectiveProofDocId || null,
+            notes ? String(notes) : 'Vente validée sur justificatif vérifié.',
+            now,
+          ]
+        );
+      } else {
+        await tx.execute('UPDATE transmissions SET status = ?, updated_at = ? WHERE id = ?', [
+          nextStatus,
+          now,
+          String(req.params.id),
+        ]);
+      }
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
+      resourceType: 'transmission',
+      resourceId: String(req.params.id),
+      ipAddress: req.ip,
+      details: {
+        from: trans.status,
+        to: nextStatus,
+        saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
+      },
+    });
+
+    res.json({ case: await getCaseDetail(String(trans.case_id)) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 6. CHATBOT RAG WITH AI QUOTAS (/api/v1/chat)
+  // ---------------------------------------------------------------------------
+  router.post('/chat/ask', attachOptionalAuth, rateLimit(30, 60_000, 'chat-ask'), async (req: AuthenticatedRequest, res) => {
+    try {
+      const { question, caseId } = req.body ?? {};
+      if (!question || !String(question).trim()) {
+        res.status(400).json({ error: 'Veuillez saisir une question.' });
+        return;
+      }
+
+      const quota = await checkAiQuota({
+        userId: req.user?.id ?? null,
+        ip: req.ip,
+        endpoint: '/chat/ask',
+      });
+      if (!quota.allowed) {
+        if (quota.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(quota.retryAfterSeconds));
+        }
+        res.status(429).json({ error: quota.reason });
+        return;
+      }
+
+      const { sources, authorizedCaseSummary } = await retrieveRagSources({
+        query: String(question),
+        actor: req.user ?? null,
+        caseId: caseId ? String(caseId) : null,
+      });
+
+      const result = await answerPatrimonialQuestion({
+        question: String(question),
+        isAuthenticated: Boolean(req.user),
+        userRole: req.user?.role,
+        authorizedCaseSummary,
+        sources,
+      });
+
+      await recordAiUsage({
+        userId: req.user?.id ?? null,
+        ip: req.ip,
+        caseId: caseId ? String(caseId) : null,
+        endpoint: '/chat/ask',
+        model: result.aiEngineUsed,
+        promptTokens: result.usageMetadata.promptTokens,
+        outputTokens: result.usageMetadata.outputTokens,
+        totalTokens: result.usageMetadata.totalTokens,
+        status: 'ALLOWED',
+      });
+
+      res.json({
+        answer: result.answer,
+        sources,
+        requiresHumanEscalation: result.requiresHumanEscalation,
+        guardTriggered: result.guardTriggered,
+      });
+    } catch (err) {
+      console.error('Chatbot error:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur du service assistant IA.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 7. MÉDIA M432Hz (/api/v1/media)
+  // ---------------------------------------------------------------------------
+  router.get('/media', async (_req, res) => {
+    const [articles, videos] = await Promise.all([listMediaArticles(), listMediaVideos()]);
+    res.json({ articles, videos });
+  });
+
+  router.post('/media/articles', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { title, category, excerpt, body, territoryFocus, readTimeMinutes, seoKeywords } = req.body ?? {};
+    if (!title || !category || !body) {
+      res.status(400).json({ error: 'Titre, catégorie et contenu requis.' });
+      return;
+    }
+    const id = `art-${crypto.randomUUID().slice(0, 8)}`;
+    const slug = `${String(title)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .slice(0, 50)}-${id.slice(-4)}`;
+    await getDb().execute(
+      `INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        slug,
+        String(title),
+        String(category),
+        String(excerpt || String(body).slice(0, 140)),
+        String(body),
+        String(territoryFocus || 'Guadeloupe & Martinique'),
+        Number(readTimeMinutes || 5),
+        '/src/assets/images/media_indivision_guide_1795174468811.jpg',
+        JSON.stringify(Array.isArray(seoKeywords) ? seoKeywords : ['indivision', 'patrimoine']),
+        new Date().toISOString(),
+      ]
+    );
+    res.status(201).json({ articles: await listMediaArticles() });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 8. ANALYTICS & OBSERVATOIRE (/api/v1/analytics)
+  // ---------------------------------------------------------------------------
+  router.get('/analytics/observatoire', async (_req, res) => {
+    res.json(await getObservatoireStats());
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9. ADMIN STORAGE CLEANUP & INTERNAL M432Hz CONSOLE
+  // ---------------------------------------------------------------------------
+  router.post('/admin/storage/cleanup-orphans', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const report = await runControlledOrphanCleanup({
+      dryRun: Boolean(req.body?.dryRun),
+      graceHours: req.body?.graceHours !== undefined ? Number(req.body.graceHours) : undefined,
+      actorUserId: req.user!.id,
+    });
+    res.json({ report });
+  });
+
+  router.get('/partners/internal-console', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const [remunConfig, financialEvents, allocations, partnerships, auditLogs, proAccounts, aiUsageSummary] = await Promise.all([
+      db.queryOne<Record<string, unknown>>('SELECT * FROM remuneration_config LIMIT 1'),
+      db.queryAll<Record<string, unknown>>('SELECT * FROM financial_events ORDER BY recorded_at DESC'),
+      db.queryAll<Record<string, unknown>>('SELECT * FROM revenue_allocations'),
+      db.queryAll<Record<string, unknown>>('SELECT * FROM partnerships ORDER BY created_at DESC'),
+      db.queryAll<Record<string, unknown>>('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 25'),
+      db.queryAll<Record<string, unknown>>('SELECT * FROM professional_accounts'),
+      db.queryOne<{ calls: number; tokens: number; cost_eur: number }>(
+        "SELECT COUNT(*) as calls, COALESCE(SUM(total_tokens), 0) as tokens, COALESCE(SUM(estimated_cost_eur), 0) as cost_eur FROM ai_usage_logs WHERE status = 'ALLOWED'"
+      ),
+    ]);
+
+    const totalCasesRow = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM cases');
+    const totalDocsRow = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM documents WHERE deleted_at IS NULL');
+    const transmittedRow = await db.queryOne<{ cnt: number }>('SELECT COUNT(DISTINCT case_id) as cnt FROM transmissions');
+
+    const totalCases = Number(totalCasesRow?.cnt ?? 0);
+    const totalDocs = Number(totalDocsRow?.cnt ?? 0);
+    const transmittedCases = Number(transmittedRow?.cnt ?? 0);
+
+    const potentialGrossEur = financialEvents
+      .filter((e) => e.status === 'POTENTIEL')
+      .reduce((sum, e) => sum + Number(e.gross_amount_eur), 0);
+    const realizedGrossEur = financialEvents
+      .filter((e) => e.status === 'RÉALISÉ')
+      .reduce((sum, e) => sum + Number(e.gross_amount_eur), 0);
+
+    const simulation = simulateScaleEconomics([1000, 10000, 50000, 100000, 500000], {
+      ...DEFAULT_ECONOMICS_ASSUMPTIONS,
+      m432hzSharePercent: Number(remunConfig?.m432hz_percent ?? 50),
+    });
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'INTERNAL_FINANCE_VIEWED',
+      resourceType: 'finance',
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      remunerationConfig: remunConfig,
+      financialEvents: financialEvents.map((ev) => ({
+        ...ev,
+        allocations: allocations.filter((a) => a.financial_event_id === ev.id),
+      })),
+      partnerships,
+      proAccounts,
+      auditLogs,
+      aiUsageSummary: {
+        allowedCalls: Number(aiUsageSummary?.calls ?? 0),
+        totalTokens: Number(aiUsageSummary?.tokens ?? 0),
+        estimatedCostEur: Number(aiUsageSummary?.cost_eur ?? 0),
+      },
+      unitEconomics: {
+        dossiersActifs: totalCases,
+        documentsParDossier: totalCases > 0 ? Number((totalDocs / totalCases).toFixed(1)) : 0,
+        dossiersTransmis: transmittedCases,
+        tauxTransmissionPercent: totalCases > 0 ? Math.round((transmittedCases / totalCases) * 100) : 0,
+        cacEstimeEur: 38,
+        ltvHypothetiqueEur: 145,
+        coutMoyenDossierEur: 3.84,
+        coutIaMoyenEur: 0.42,
+        coutStockageMoyenEur: 0.14,
+        coutChatbotMoyenEur: 0.09,
+        coutVocalEstimeEur: 0.35,
+        revenuPotentielEur: potentialGrossEur,
+        revenuRealiseEur: realizedGrossEur,
+      },
+      scaleSimulation: simulation,
+    });
+  });
+
+  router.patch('/partners/remuneration-config', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { m432hzPercent, facilitatorPercent, modelName, legalValidationStatus } = req.body ?? {};
+    const m432 = Number(m432hzPercent);
+    const fac = Number(facilitatorPercent);
+    if (!Number.isFinite(m432) || !Number.isFinite(fac) || Math.abs(m432 + fac - 100) > 0.01) {
+      res.status(400).json({ error: 'La somme M432Hz % + Maître Jean-Marie % doit être égale à 100 %.' });
+      return;
+    }
+    await getDb().execute(
+      `UPDATE remuneration_config
+       SET m432hz_percent = ?, facilitator_percent = ?, model_name = ?, legal_validation_status = ?, updated_at = ?
+       WHERE id = 'remun-default'`,
+      [
+        m432,
+        fac,
+        String(modelName || 'Modèle interne configurable'),
+        String(legalValidationStatus || 'À VALIDER JURIDIQUEMENT'),
+        new Date().toISOString(),
+      ]
+    );
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'REMUNERATION_CONFIG_UPDATED',
+      resourceType: 'finance',
+      details: { m432hzPercent: m432, facilitatorPercent: fac },
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true });
+  });
+
+  // Explicit JSON 404 for unknown API paths
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'Route API introuvable.' });
+  });
+
+  return router;
+}

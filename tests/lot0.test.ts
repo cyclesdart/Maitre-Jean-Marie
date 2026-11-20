@@ -1,0 +1,1002 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+
+// Ensure strict isolated test environment BEFORE importing app modules
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-lot0-test-'));
+const TEST_SQLITE_PATH = path.join(TEST_ROOT, 'test-isolated.db');
+const TEST_ENCRYPTED_DIR = path.join(TEST_ROOT, 'encrypted-objects');
+
+process.env.NODE_ENV = 'test';
+process.env.SESSION_SECRET = crypto.randomBytes(48).toString('hex');
+process.env.TEST_SQLITE_PATH = TEST_SQLITE_PATH;
+process.env.LOCAL_ENCRYPTED_DIR = TEST_ENCRYPTED_DIR;
+process.env.DOC_ENCRYPTION_KEY_ID = 'kek-test-v2';
+process.env.DOC_ENCRYPTION_MASTER_KEY = crypto.randomBytes(32).toString('hex');
+process.env.DOC_ENCRYPTION_PREVIOUS_KEYS = JSON.stringify({
+  'kek-test-v1': crypto.randomBytes(32).toString('hex'),
+});
+process.env.ENABLE_DEMO_AUTH = 'false';
+process.env.AI_DAILY_QUOTA_USER = '4';
+process.env.AI_DAILY_QUOTA_ANON = '2';
+
+import {
+  assertSafeTestDatabaseTarget,
+  getDatabaseTargetConfig,
+  getRgpdRetentionConfig,
+  getStorageConfig,
+  isDemoAuthEnabled,
+  isStrictSecurityEnv,
+  resolveSessionSecret,
+  validateSessionSecretStrength,
+} from '../server/config';
+import { decryptDocumentBuffer, encryptDocumentBuffer, getMasterKeyRing, rewrapDocumentDek } from '../server/cryptoEnvelope';
+import {
+  buildPgPoolConfig,
+  createDbAdapter,
+  getDb,
+  initDatabaseSchema,
+  seedDatabaseIfEmpty,
+  setDbAdapterForTesting,
+  translatePlaceholdersToPg,
+  type DbClient,
+} from '../server/db';
+import { rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
+import { TABLE_COPY_ORDER } from '../scripts/migrate-sqlite-to-pg';
+import { runControlledOrphanCleanup } from '../server/orphanCleanup';
+import { clearRateLimitBucketsForTests, hashPassword, resetSessionSecretCacheForTests } from '../server/security';
+import { createConfiguredExpressApp } from '../server';
+
+function makeMinimalPdf(textContent: string): Buffer {
+  const safe = textContent.replace(/[()\\]/g, ' ');
+  const stream = `BT /F1 12 Tf 72 720 Td (${safe}) Tj ET`;
+  return Buffer.from(
+    `%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n2 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n%%EOF\n`,
+    'utf8'
+  );
+}
+
+/**
+ * Ephemeral local clamd TCP server implementing the real zPING / zINSTREAM wire protocol
+ * strictly inside the test harness so production code uses genuine TCP zINSTREAM parsing.
+ */
+async function startTestClamdServer(mode: 'clean' | 'eicar'): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = net.createServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    let readingStream = false;
+    let expectedChunkLen: number | null = null;
+    const fileChunks: Buffer[] = [];
+
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+
+      if (!readingStream) {
+        const nulIdx = buffer.indexOf(0);
+        if (nulIdx === -1) return;
+        const cmd = buffer.subarray(0, nulIdx).toString('utf8');
+        buffer = buffer.subarray(nulIdx + 1);
+        if (cmd === 'zPING') {
+          socket.end('PONG\0');
+          return;
+        }
+        if (cmd === 'zINSTREAM') {
+          readingStream = true;
+        } else {
+          socket.end('UNKNOWN COMMAND\0');
+          return;
+        }
+      }
+
+      while (readingStream) {
+        if (expectedChunkLen === null) {
+          if (buffer.length < 4) return;
+          expectedChunkLen = buffer.readUInt32BE(0);
+          buffer = buffer.subarray(4);
+          if (expectedChunkLen === 0) {
+            const payload = Buffer.concat(fileChunks).toString('latin1');
+            if (mode === 'eicar' || payload.includes('EICAR-STANDARD-ANTIVIRUS-TEST-FILE')) {
+              socket.end('stream: Eicar-Test-Signature FOUND\0');
+            } else {
+              socket.end('stream: OK\0');
+            }
+            return;
+          }
+        }
+        if (buffer.length < expectedChunkLen) return;
+        fileChunks.push(buffer.subarray(0, expectedChunkLen));
+        buffer = buffer.subarray(expectedChunkLen);
+        expectedChunkLen = null;
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as net.AddressInfo;
+  return {
+    port: addr.port,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+let server: http.Server;
+let baseUrl = '';
+
+test.before(async () => {
+  const adapter = createDbAdapter({ dialect: 'sqlite', sqlitePath: TEST_SQLITE_PATH });
+  setDbAdapterForTesting(adapter);
+  await initDatabaseSchema(adapter);
+  await seedDatabaseIfEmpty(adapter);
+
+  const app = createConfiguredExpressApp({ isProd: false });
+  server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as net.AddressInfo;
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+});
+
+test.after(async () => {
+  if (server) {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  await getDb().close();
+  setDbAdapterForTesting(null);
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
+
+async function apiJson(
+  method: string,
+  route: string,
+  body?: unknown,
+  token?: string
+): Promise<{ status: number; data: Record<string, unknown>; headers: Headers }> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, data, headers: res.headers };
+}
+
+test('1 & 2. SESSION_SECRET validation & demo-session lock', async () => {
+  assert.throws(() => resolveSessionSecret({ nodeEnv: 'production', secret: '' }), /obligatoire/i);
+  assert.throws(() => resolveSessionSecret({ nodeEnv: 'test', secret: '' }), /explicite/i);
+  assert.equal(validateSessionSecretStrength('m432hz-patrimoine-local-secret-2026').valid, false);
+  assert.equal(validateSessionSecretStrength('REPLACE_WITH_AT_LEAST_32_CHARS_RANDOM_HEX_SECRET').valid, false);
+  assert.equal(validateSessionSecretStrength('short-secret').valid, false);
+  assert.equal(validateSessionSecretStrength(crypto.randomBytes(32).toString('hex')).valid, true);
+
+  // demo-session must be rejected (403) when ENABLE_DEMO_AUTH !== 'true'
+  const demoRes = await apiJson('POST', '/api/v1/users/demo-session', { userId: 'admin-m432hz' });
+  assert.equal(demoRes.status, 403);
+
+  const health = await apiJson('GET', '/api/v1/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.data.demoModeEnabled, false);
+});
+
+test('3. Argon2id hashing, password strength, legacy scrypt migration, lockout & tokenVersion revocation', async () => {
+  clearRateLimitBucketsForTests();
+  resetSessionSecretCacheForTests();
+
+  // Reject weak password
+  const weakReg = await apiJson('POST', '/api/v1/users/register', {
+    email: 'jean.dupont@exemple.fr',
+    password: 'password123',
+    fullName: 'Jean Dupont',
+    territory: 'Guadeloupe',
+    consentAccepted: true,
+  });
+  assert.equal(weakReg.status, 400);
+
+  // Register strong user -> Argon2id hash stored
+  const strongPwd = 'Patrimoine!2026#Secure';
+  const okReg = await apiJson('POST', '/api/v1/users/register', {
+    email: 'claire.test@exemple.gp',
+    password: strongPwd,
+    fullName: 'Claire Test',
+    territory: 'Guadeloupe',
+    consentAccepted: true,
+  });
+  assert.equal(okReg.status, 201);
+  const regToken = String(okReg.data.token);
+  const userRow = await getDb().queryOne<{ id: string; password_hash: string }>(
+    'SELECT id, password_hash FROM users WHERE email = ?',
+    ['claire.test@exemple.gp']
+  );
+  assert.ok(userRow?.password_hash.startsWith('$argon2id$'));
+
+  // Simulate a legacy scrypt hash and confirm transparent migration to Argon2id on login
+  const legacySalt = crypto.randomBytes(16).toString('hex');
+  const legacyDerived = crypto.scryptSync(strongPwd, legacySalt, 64).toString('hex');
+  await getDb().execute('UPDATE users SET password_hash = ? WHERE id = ?', [
+    `${legacySalt}:${legacyDerived}`,
+    userRow!.id,
+  ]);
+  const legacyLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'claire.test@exemple.gp',
+    password: strongPwd,
+  });
+  assert.equal(legacyLogin.status, 200);
+  const upgradedRow = await getDb().queryOne<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', [
+    userRow!.id,
+  ]);
+  assert.ok(upgradedRow?.password_hash.startsWith('$argon2id$'));
+
+  // Password change increments token_version and invalidates previous JWT immediately
+  const pwdChange = await apiJson(
+    'POST',
+    '/api/v1/users/me/password',
+    { currentPassword: strongPwd, newPassword: 'Nouveau!Patrimoine2027' },
+    String(legacyLogin.data.token)
+  );
+  assert.equal(pwdChange.status, 200);
+
+  const staleAccess = await apiJson('GET', '/api/v1/cases', undefined, regToken);
+  assert.equal(staleAccess.status, 401);
+  const freshAccess = await apiJson('GET', '/api/v1/cases', undefined, String(pwdChange.data.token));
+  assert.equal(freshAccess.status, 200);
+
+  // Brute-force lockout after 5 wrong attempts
+  for (let i = 0; i < 4; i += 1) {
+    const fail = await apiJson('POST', '/api/v1/users/login', {
+      email: 'claire.test@exemple.gp',
+      password: 'WrongPassword!999',
+    });
+    assert.equal(fail.status, 401);
+  }
+  const locked = await apiJson('POST', '/api/v1/users/login', {
+    email: 'claire.test@exemple.gp',
+    password: 'WrongPassword!999',
+  });
+  assert.equal(locked.status, 429);
+
+  // Even the valid password is blocked while locked out
+  const lockedEvenValid = await apiJson('POST', '/api/v1/users/login', {
+    email: 'claire.test@exemple.gp',
+    password: 'Nouveau!Patrimoine2027',
+  });
+  assert.equal(lockedEvenValid.status, 429);
+});
+
+test('4, 5 & 6. Test DB isolation guard, migrations up->down->up, PG placeholder translator, and indexes', async () => {
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        sqlitePath: path.resolve(process.cwd(), 'data', 'platform.db'),
+      }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: 'postgresql://user:pwd@localhost:5432/same_db',
+        prodDatabaseUrl: 'postgresql://user:pwd@localhost:5432/same_db',
+      }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+
+  assert.equal(
+    translatePlaceholdersToPg("SELECT * FROM users WHERE email = ? AND note != '?' AND role = ?"),
+    "SELECT * FROM users WHERE email = $1 AND note != '?' AND role = $2"
+  );
+
+  const migDbPath = path.join(TEST_ROOT, 'mig-cycle.db');
+  const migDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: migDbPath });
+  try {
+    const up1 = await runMigrationsUp(migDb);
+    assert.deepEqual(up1.applied, ['001', '002']);
+
+    const upAgain = await runMigrationsUp(migDb);
+    assert.deepEqual(upAgain.applied, []);
+    assert.deepEqual(upAgain.skipped, ['001', '002']);
+
+    const down = await rollbackLastMigration(migDb);
+    assert.equal(down.rolledBack, '002');
+
+    const up2 = await runMigrationsUp(migDb);
+    assert.deepEqual(up2.applied, ['002']);
+
+    const indexes = await migDb.queryAll<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+    );
+    assert.ok(indexes.length >= 20);
+  } finally {
+    await migDb.close();
+  }
+});
+
+test('7 & 10. AES-256-GCM envelope encryption & key rotation', () => {
+  const plaintext = Buffer.from('%PDF-1.4 Titre de propriété confidentiel Deschamps', 'utf8');
+  const aad = { caseId: 'case-rot-1', documentId: 'doc-rot-1' };
+  const enc = encryptDocumentBuffer(plaintext, aad);
+
+  assert.equal(enc.alg, 'aes-256-gcm');
+  assert.equal(enc.keyId, 'kek-test-v2');
+  assert.equal(enc.ciphertext.includes('Deschamps'), false);
+
+  const dec = decryptDocumentBuffer(enc.ciphertext, {
+    ...aad,
+    keyId: enc.keyId,
+    encryptedDek: enc.encryptedDek,
+    iv: enc.iv,
+    authTag: enc.authTag,
+  });
+  assert.deepEqual(dec, plaintext);
+
+  // Wrong AAD must reject decryption
+  assert.throws(() =>
+    decryptDocumentBuffer(enc.ciphertext, {
+      caseId: 'other-case',
+      documentId: 'doc-rot-1',
+      keyId: enc.keyId,
+      encryptedDek: enc.encryptedDek,
+      iv: enc.iv,
+      authTag: enc.authTag,
+    })
+  );
+
+  // Simulate document encrypted under retired key kek-test-v1, verify re-wrapping & decrypt
+  const prevKeys = JSON.parse(process.env.DOC_ENCRYPTION_PREVIOUS_KEYS!);
+  const v2Key = process.env.DOC_ENCRYPTION_MASTER_KEY!;
+  process.env.DOC_ENCRYPTION_KEY_ID = 'kek-test-v1';
+  process.env.DOC_ENCRYPTION_MASTER_KEY = prevKeys['kek-test-v1'];
+  const oldEnc = encryptDocumentBuffer(plaintext, aad);
+  assert.equal(oldEnc.keyId, 'kek-test-v1');
+
+  // Rotate forward to kek-test-v2 keeping v1 in PREVIOUS_KEYS
+  process.env.DOC_ENCRYPTION_KEY_ID = 'kek-test-v2';
+  process.env.DOC_ENCRYPTION_MASTER_KEY = v2Key;
+  const decOld = decryptDocumentBuffer(oldEnc.ciphertext, {
+    ...aad,
+    keyId: oldEnc.keyId,
+    encryptedDek: oldEnc.encryptedDek,
+    iv: oldEnc.iv,
+    authTag: oldEnc.authTag,
+  });
+  assert.deepEqual(decOld, plaintext);
+
+  const rewrapped = rewrapDocumentDek({ oldKeyId: 'kek-test-v1', encryptedDek: oldEnc.encryptedDek });
+  assert.equal(rewrapped.newKeyId, 'kek-test-v2');
+  const decRewrapped = decryptDocumentBuffer(oldEnc.ciphertext, {
+    ...aad,
+    keyId: rewrapped.newKeyId,
+    encryptedDek: rewrapped.encryptedDek,
+    iv: oldEnc.iv,
+    authTag: oldEnc.authTag,
+  });
+  assert.deepEqual(decRewrapped, plaintext);
+});
+
+test('8 & 9. ClamAV fail-closed, EICAR block, encrypted upload + RBAC isolation + orphan cleanup', async () => {
+  clearRateLimitBucketsForTests();
+  const loginRes = await apiJson('POST', '/api/v1/users/login', {
+    email: 'nadia.deschamps@exemple.gp',
+    password: 'DemoPatrimoine2026!',
+  });
+  assert.equal(loginRes.status, 200);
+  const nadiaToken = String(loginRes.data.token);
+
+  const cleanPdf = makeMinimalPdf('Titre de propriete Section AB 412 Les Abymes 14/05/2021');
+  const buildForm = (buf: Buffer, name: string) => {
+    const fd = new FormData();
+    fd.append('caseId', 'case-gp-001');
+    fd.append('file', new Blob([new Uint8Array(buf)], { type: 'application/pdf' }), name);
+    return fd;
+  };
+
+  // A. Fail-closed when ClamAV is not configured -> HTTP 503, nothing stored
+  delete process.env.CLAMAV_HOST;
+  delete process.env.CLAMAV_PORT;
+  const resNoAv = await fetch(`${baseUrl}/api/v1/documents/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nadiaToken}` },
+    body: buildForm(cleanPdf, 'Titre_Sans_AV.pdf'),
+  });
+  assert.equal(resNoAv.status, 503);
+
+  // B. Infected upload blocked by real zINSTREAM response -> HTTP 422, nothing stored
+  const eicarClamd = await startTestClamdServer('eicar');
+  process.env.CLAMAV_HOST = '127.0.0.1';
+  process.env.CLAMAV_PORT = String(eicarClamd.port);
+  const eicarPdf = makeMinimalPdf('X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*');
+  const resInfected = await fetch(`${baseUrl}/api/v1/documents/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nadiaToken}` },
+    body: buildForm(eicarPdf, 'Virus_Test.pdf'),
+  });
+  await eicarClamd.close();
+  assert.equal(resInfected.status, 422);
+  const infectedDoc = await getDb().queryOne('SELECT id FROM documents WHERE file_name = ?', ['Virus_Test.pdf']);
+  assert.equal(infectedDoc, null);
+
+  // C. Clean upload passes zINSTREAM, encrypts at rest, and decrypts only for authorized actors
+  const cleanClamd = await startTestClamdServer('clean');
+  process.env.CLAMAV_HOST = '127.0.0.1';
+  process.env.CLAMAV_PORT = String(cleanClamd.port);
+  const resClean = await fetch(`${baseUrl}/api/v1/documents/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nadiaToken}` },
+    body: buildForm(cleanPdf, 'Titre_Chiffre_Valide.pdf'),
+  });
+  await cleanClamd.close();
+  assert.equal(resClean.status, 201);
+  const uploadJson = (await resClean.json()) as { documentId: string };
+  const docRow = await getDb().queryOne<{
+    storage_backend: string;
+    storage_key: string;
+    encryption_alg: string;
+  }>('SELECT storage_backend, storage_key, encryption_alg FROM documents WHERE id = ?', [uploadJson.documentId]);
+  assert.equal(docRow?.encryption_alg, 'aes-256-gcm');
+
+  // Ciphertext on disk must NOT contain plaintext string
+  const rawStoredBytes = fs.readFileSync(path.resolve(TEST_ENCRYPTED_DIR, docRow!.storage_key));
+  assert.equal(rawStoredBytes.includes('Les Abymes'), false);
+
+  // Preview decrypts cleanly for Nadia
+  const previewOk = await fetch(`${baseUrl}/api/v1/documents/${uploadJson.documentId}/preview`, {
+    headers: { Authorization: `Bearer ${nadiaToken}` },
+  });
+  assert.equal(previewOk.status, 200);
+  const decryptedBytes = Buffer.from(await previewOk.arrayBuffer());
+  assert.ok(decryptedBytes.toString('utf8').includes('Les Abymes'));
+
+  // Another user (Marc) MUST get 403
+  const marcLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'marc.bellony@exemple.mq',
+    password: 'DemoPatrimoine2026!',
+  });
+  const previewForbidden = await fetch(`${baseUrl}/api/v1/documents/${uploadJson.documentId}/preview`, {
+    headers: { Authorization: `Bearer ${String(marcLogin.data.token)}` },
+  });
+  assert.equal(previewForbidden.status, 403);
+
+  // D. Controlled two-phase orphan cleanup: never deletes referenced files, flags & deletes orphan after grace
+  const orphanPath = path.join(TEST_ENCRYPTED_DIR, 'cases', 'orphan-test.enc');
+  fs.mkdirSync(path.dirname(orphanPath), { recursive: true });
+  fs.writeFileSync(orphanPath, 'unreferenced-orphan-bytes');
+
+  const phase1 = await runControlledOrphanCleanup({ graceHours: 24, actorUserId: 'admin-m432hz' });
+  assert.equal(phase1.newlyFlaggedOrphans, 1);
+  assert.equal(phase1.deletedAfterGrace, 0);
+  assert.equal(fs.existsSync(orphanPath), true);
+  assert.equal(fs.existsSync(path.resolve(TEST_ENCRYPTED_DIR, docRow!.storage_key)), true);
+
+  // Expire grace window and run phase 2
+  await getDb().execute("UPDATE orphan_file_candidates SET grace_until = '2020-01-01T00:00:00.000Z'");
+  const phase2 = await runControlledOrphanCleanup({ graceHours: 24, actorUserId: 'admin-m432hz' });
+  assert.equal(phase2.deletedAfterGrace, 1);
+  assert.equal(fs.existsSync(orphanPath), false);
+  // Referenced file MUST remain intact!
+  assert.equal(fs.existsSync(path.resolve(TEST_ENCRYPTED_DIR, docRow!.storage_key)), true);
+});
+
+test('11 & 12. Security headers (Helmet prod CSP/HSTS/noSniff) & AI quotas HTTP 429', async () => {
+  clearRateLimitBucketsForTests();
+  const prodApp = createConfiguredExpressApp({ isProd: true });
+  const prodSrv = http.createServer(prodApp);
+  await new Promise<void>((resolve) => prodSrv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = prodSrv.address() as net.AddressInfo;
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/v1/health`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    assert.ok(res.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
+    assert.ok(res.headers.get('permissions-policy')?.includes('camera=()'));
+    assert.equal(res.headers.get('x-powered-by'), null);
+  } finally {
+    await new Promise<void>((resolve) => prodSrv.close(() => resolve()));
+  }
+
+  // AI Quota check (AI_DAILY_QUOTA_ANON = 2)
+  const q1 = await apiJson('POST', '/api/v1/chat/ask', { question: 'Quels documents pour une indivision ?' });
+  assert.equal(q1.status, 200);
+  const q2 = await apiJson('POST', '/api/v1/chat/ask', { question: 'Comment retrouver un titre de propriété ?' });
+  assert.equal(q2.status, 200);
+  const q3 = await apiJson('POST', '/api/v1/chat/ask', { question: 'Autre question ?' });
+  assert.equal(q3.status, 429);
+  assert.ok(q3.headers.get('retry-after'));
+});
+
+test('13 & 14. Incomplete transmission blocking & VENTE RÉALISÉE verifiable sale proof', async () => {
+  clearRateLimitBucketsForTests();
+  const facLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'jeanmarie@facilitation-patrimoine.fr',
+    password: 'DemoPatrimoine2026!',
+  });
+  assert.equal(facLogin.status, 200);
+  const facToken = String(facLogin.data.token);
+
+  // Incomplete case case-mq-002 (has exception & missing pieces) MUST be blocked with HTTP 422
+  const blockedTrans = await apiJson(
+    'POST',
+    '/api/v1/transmissions',
+    {
+      caseId: 'case-mq-002',
+      recipientName: 'Étude Notariale Fort-de-France',
+      recipientType: 'Notaire',
+    },
+    facToken
+  );
+  assert.equal(blockedTrans.status, 422);
+  assert.ok(Array.isArray(blockedTrans.data.reasons) && blockedTrans.data.reasons.length > 0);
+
+  const attemptRow = await getDb().queryOne<{ allowed: number }>(
+    'SELECT allowed FROM transmission_attempts WHERE case_id = ? ORDER BY created_at DESC LIMIT 1',
+    ['case-mq-002']
+  );
+  assert.equal(attemptRow?.allowed, 0);
+
+  // Sale proof validation on existing trans-001 (case-fr-003)
+  // Trivial/missing proof must be rejected (422)
+  const badSale = await apiJson(
+    'PATCH',
+    '/api/v1/transmissions/trans-001/status',
+    {
+      status: 'VENTE RÉALISÉE',
+      saleProofType: 'ATTESTATION_NOTARIALE',
+      saleProofReference: '12345',
+    },
+    facToken
+  );
+  assert.equal(badSale.status, 422);
+
+  // User declaration moves saleValidationState -> JUSTIFIED without prematurely marking VENTE RÉALISÉE
+  const declRes = await apiJson(
+    'POST',
+    '/api/v1/transmissions/trans-001/sale-declaration',
+    {
+      proofType: 'ATTESTATION_NOTARIALE',
+      proofReference: 'NOT-69006-2026-8841',
+    },
+    facToken
+  );
+  assert.equal(declRes.status, 200);
+  assert.equal(declRes.data.saleValidationState, 'JUSTIFIED');
+
+  // Facilitator validates VENTE RÉALISÉE with structured proof + HUMAN_VALIDATED document
+  const goodSale = await apiJson(
+    'PATCH',
+    '/api/v1/transmissions/trans-001/status',
+    {
+      status: 'VENTE RÉALISÉE',
+      saleProofType: 'ATTESTATION_NOTARIALE',
+      saleProofReference: 'NOT-69006-2026-8841',
+      saleProofDocumentId: 'doc-302',
+    },
+    facToken
+  );
+  assert.equal(goodSale.status, 200);
+
+  const historyRows = await getDb().queryAll<{ stage: string }>(
+    'SELECT stage FROM sale_proof_history WHERE transmission_id = ? ORDER BY created_at ASC',
+    ['trans-001']
+  );
+  assert.deepEqual(
+    historyRows.map((r) => r.stage),
+    ['REJECTED', 'JUSTIFIED', 'VALIDATED']
+  );
+});
+
+test('15. RGPD rectification, export, draft erasure & legal hold retention on transmitted dossier', async () => {
+  clearRateLimitBucketsForTests();
+
+  // A. Draft-only user -> full erasure + anonymization + session revocation
+  const regDraft = await apiJson('POST', '/api/v1/users/register', {
+    email: 'rgpd.draft@exemple.gp',
+    password: 'Kreyol!2026#Patrimoine',
+    fullName: 'Lucie Draft',
+    territory: 'Guadeloupe',
+    consentAccepted: true,
+  });
+  assert.equal(regDraft.status, 201);
+  const draftToken = String(regDraft.data.token);
+
+  const rectifyRes = await apiJson(
+    'PATCH',
+    '/api/v1/users/me',
+    { fullName: 'Lucie Rectifiée', territory: 'Martinique', phone: '+596 696 00 11 22' },
+    draftToken
+  );
+  assert.equal(rectifyRes.status, 200);
+
+  const exportRes = await apiJson('GET', '/api/v1/users/me/rgpd-export', undefined, draftToken);
+  assert.equal(exportRes.status, 200);
+  assert.ok(exportRes.data.user);
+
+  const delDraft = await apiJson('DELETE', '/api/v1/users/me', undefined, draftToken);
+  assert.equal(delDraft.status, 200);
+  assert.equal(delDraft.data.status, 'COMPLETED');
+
+  // Token immediately invalidated after RGPD erasure
+  const postDel = await apiJson('GET', '/api/v1/cases', undefined, draftToken);
+  assert.equal(postDel.status, 401);
+
+  // B. User with transmitted dossier (Sophie, case-fr-003 / trans-001) -> PARTIAL_LEGAL_HOLD
+  const sophieLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'sophie.laurent@exemple.fr',
+    password: 'DemoPatrimoine2026!',
+  });
+  assert.equal(sophieLogin.status, 200);
+  const sophieToken = String(sophieLogin.data.token);
+
+  const delLegalHold = await apiJson('POST', '/api/v1/users/me/rgpd-delete', undefined, sophieToken);
+  assert.equal(delLegalHold.status, 200);
+  assert.equal(delLegalHold.data.status, 'PARTIAL_LEGAL_HOLD');
+  assert.ok(delLegalHold.data.retentionUntil);
+
+  // Probative case & transmission preserved, user PII anonymized, session revoked
+  const sophieAfter = await apiJson('GET', '/api/v1/cases', undefined, sophieToken);
+  assert.equal(sophieAfter.status, 401);
+  const transStillExists = await getDb().queryOne('SELECT id FROM transmissions WHERE id = ?', ['trans-001']);
+  assert.ok(transStillExists);
+  const sophieRow = await getDb().queryOne<{ full_name: string; retention_until: string | null }>(
+    'SELECT full_name, retention_until FROM users WHERE id = ?',
+    ['user-sophie']
+  );
+  assert.ok(sophieRow?.full_name.includes('anonymisé'));
+  assert.ok(sophieRow?.retention_until);
+});
+
+test('16. Staging & production fail-fast configuration checks refuse unsafe startup', () => {
+  const backup = {
+    NODE_ENV: process.env.NODE_ENV,
+    APP_ENV: process.env.APP_ENV,
+    SESSION_SECRET: process.env.SESSION_SECRET,
+    ENABLE_DEMO_AUTH: process.env.ENABLE_DEMO_AUTH,
+    DATABASE_URL: process.env.DATABASE_URL,
+    STORAGE_BACKEND: process.env.STORAGE_BACKEND,
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    DOC_ENCRYPTION_MASTER_KEY: process.env.DOC_ENCRYPTION_MASTER_KEY,
+  };
+
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.APP_ENV = 'staging';
+    assert.equal(isStrictSecurityEnv(), true);
+
+    // Even if ENABLE_DEMO_AUTH=true is accidentally set, staging/prod forces it false
+    process.env.ENABLE_DEMO_AUTH = 'true';
+    assert.equal(isDemoAuthEnabled(), false);
+
+    // Missing/weak SESSION_SECRET must fail-fast
+    delete process.env.SESSION_SECRET;
+    assert.throws(() => resolveSessionSecret(), /obligatoire en production\/staging/i);
+    process.env.SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+    // Missing PostgreSQL DATABASE_URL must fail-fast (SQLite forbidden)
+    delete process.env.DATABASE_URL;
+    assert.throws(() => getDatabaseTargetConfig(), /DATABASE_URL \(PostgreSQL\) est obligatoire/i);
+    process.env.DATABASE_URL = 'postgresql://staging_user:secret@127.0.0.1:5432/patrimoine_staging';
+
+    // Missing S3 config or local storage requested in staging/prod must fail-fast
+    process.env.STORAGE_BACKEND = 'local-encrypted';
+    assert.throws(() => getStorageConfig(), /STORAGE_BACKEND="s3" est obligatoire/i);
+    process.env.STORAGE_BACKEND = 's3';
+    delete process.env.S3_BUCKET;
+    assert.throws(() => getStorageConfig(), /S3_BUCKET.*obligatoires/i);
+
+    // Missing DOC_ENCRYPTION_MASTER_KEY must fail-fast in staging/prod
+    delete process.env.DOC_ENCRYPTION_MASTER_KEY;
+    assert.throws(() => getMasterKeyRing(), /DOC_ENCRYPTION_MASTER_KEY est obligatoire/i);
+  } finally {
+    for (const [k, v] of Object.entries(backup)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('17. Sensitive business logic RBAC, quarantined doc blocking, and sale_proof_history / audit_logs immutability', async () => {
+  clearRateLimitBucketsForTests();
+
+  const nadiaLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'nadia.deschamps@exemple.gp',
+    password: 'DemoPatrimoine2026!',
+  });
+  assert.equal(nadiaLogin.status, 200);
+  const nadiaToken = String(nadiaLogin.data.token);
+
+  const facLogin = await apiJson('POST', '/api/v1/users/login', {
+    email: 'jeanmarie@facilitation-patrimoine.fr',
+    password: 'DemoPatrimoine2026!',
+  });
+  assert.equal(facLogin.status, 200);
+  const facToken = String(facLogin.data.token);
+
+  // Regular user cannot create transmission, validate status, validate document, or run orphan cleanup
+  const userTrans = await apiJson(
+    'POST',
+    '/api/v1/transmissions',
+    { caseId: 'case-gp-001', recipientName: 'Notaire', recipientType: 'Notaire' },
+    nadiaToken
+  );
+  assert.equal(userTrans.status, 403);
+
+  const userPatchSale = await apiJson(
+    'PATCH',
+    '/api/v1/transmissions/trans-001/status',
+    { status: 'VENTE RÉALISÉE', saleProofType: 'ATTESTATION_NOTARIALE', saleProofReference: 'NOT-971-2026-8888' },
+    nadiaToken
+  );
+  assert.equal(userPatchSale.status, 403);
+
+  const userValidateDoc = await apiJson(
+    'POST',
+    '/api/v1/facilitation/validate-document',
+    { documentId: 'doc-105', decision: 'HUMAN_VALIDATED' },
+    nadiaToken
+  );
+  assert.equal(userValidateDoc.status, 403);
+
+  const userOrphanCleanup = await apiJson('POST', '/api/v1/admin/storage/cleanup-orphans', { dryRun: true }, nadiaToken);
+  assert.equal(userOrphanCleanup.status, 403);
+
+  // Create a dedicated transmission and verify sale-declaration alone NEVER changes status to VENTE RÉALISÉE
+  const nowIso = new Date().toISOString();
+  await getDb().execute(
+    `INSERT INTO transmissions (id, case_id, recipient_name, recipient_type, status, sale_validation_state, package_summary, package_json, created_at, updated_at)
+     VALUES ('trans-rbac-1', 'case-gp-001', 'Étude Abymes', 'Notaire', 'EN TRAITEMENT', 'NONE', 'Test', '{}', ?, ?)`,
+    [nowIso, nowIso]
+  );
+  const decl = await apiJson(
+    'POST',
+    '/api/v1/transmissions/trans-rbac-1/sale-declaration',
+    { proofType: 'ATTESTATION_NOTARIALE', proofReference: 'NOT-971-2026-9911' },
+    nadiaToken
+  );
+  assert.equal(decl.status, 200);
+  assert.equal(decl.data.saleValidationState, 'JUSTIFIED');
+  const transAfterDecl = await getDb().queryOne<{ status: string; sale_validation_state: string }>(
+    'SELECT status, sale_validation_state FROM transmissions WHERE id = ?',
+    ['trans-rbac-1']
+  );
+  assert.equal(transAfterDecl?.status, 'EN TRAITEMENT');
+  assert.equal(transAfterDecl?.sale_validation_state, 'JUSTIFIED');
+
+  // Quarantined / unscanned document MUST be blocked from preview (403) AND human validation (422)
+  await getDb().execute(
+    `INSERT INTO documents (id, case_id, file_name, storage_path, storage_backend, mime_type, size_bytes, version, antivirus_status, validation_state, uploaded_at)
+     VALUES ('doc-quar-1', 'case-gp-001', 'Quarantained.pdf', 'seed/quar.pdf', 'seed', 'application/pdf', 1000, 1, 'QUARANTINED', 'AI_PROPOSED', ?)`,
+    [new Date().toISOString()]
+  );
+  const quarPreview = await apiJson('GET', '/api/v1/documents/doc-quar-1/preview', undefined, nadiaToken);
+  assert.equal(quarPreview.status, 403);
+  const quarVal = await apiJson(
+    'POST',
+    '/api/v1/facilitation/validate-document',
+    { documentId: 'doc-quar-1', decision: 'HUMAN_VALIDATED' },
+    facToken
+  );
+  assert.equal(quarVal.status, 422);
+
+  // Confirm sale_proof_history & audit_logs have no mutation/deletion endpoints
+  const delHistory = await apiJson('DELETE', '/api/v1/sale-proof-history/sph-1', undefined, facToken);
+  assert.equal(delHistory.status, 404);
+  const delAudit = await apiJson('DELETE', '/api/v1/audit-logs/aud-1', undefined, facToken);
+  assert.equal(delAudit.status, 404);
+});
+
+test('18. Configurable RGPD legal hold duration and documented legal basis', async () => {
+  clearRateLimitBucketsForTests();
+  const prevYears = process.env.RGPD_LEGAL_HOLD_YEARS;
+  const prevBasis = process.env.RGPD_LEGAL_HOLD_BASIS;
+
+  try {
+    process.env.RGPD_LEGAL_HOLD_YEARS = '7';
+    process.env.RGPD_LEGAL_HOLD_BASIS = 'Prescription probatoire civile & notariale configurée (7 ans)';
+
+    const cfg = getRgpdRetentionConfig();
+    assert.equal(cfg.legalHoldYears, 7);
+    assert.ok(cfg.legalHoldBasis.includes('7 ans'));
+
+    // Register a new user, give them a transmitted case, and verify PARTIAL_LEGAL_HOLD computes ~7 years (not hardcoded 10)
+    const reg = await apiJson('POST', '/api/v1/users/register', {
+      email: 'rgpd.config@exemple.mq',
+      password: 'Kreyol!2026#Patrimoine',
+      fullName: 'Marc Config',
+      territory: 'Martinique',
+      consentAccepted: true,
+    });
+    assert.equal(reg.status, 201);
+    const token = String(reg.data.token);
+    const userId = String(reg.data.id);
+
+    const nowTs = new Date().toISOString();
+    await getDb().execute(
+      `INSERT INTO cases (id, reference, owner_user_id, title, case_type, territory, commune, workflow_stage, created_at, updated_at)
+       VALUES ('case-rgpd-7y', 'IND-2026-MQ-777', ?, 'Test RGPD Configurable', 'indivision', 'Martinique', 'Fort-de-France', 'TRANSMIS', ?, ?)`,
+      [userId, nowTs, nowTs]
+    );
+    await getDb().execute(
+      `INSERT INTO transmissions (id, case_id, recipient_name, recipient_type, status, package_summary, package_json, created_at, updated_at)
+       VALUES ('trans-rgpd-7y', 'case-rgpd-7y', 'Office Fort-de-France', 'Notaire', 'TRANSMIS', 'Synthèse', '{}', ?, ?)`,
+      [nowTs, nowTs]
+    );
+
+    const exp = await apiJson('GET', '/api/v1/users/me/rgpd-export', undefined, token);
+    assert.equal(exp.status, 200);
+    assert.equal(exp.data.legalHoldYears, 7);
+
+    const beforeMs = Date.now();
+    const del = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+    assert.equal(del.status, 200);
+    assert.equal(del.data.status, 'PARTIAL_LEGAL_HOLD');
+    assert.equal(del.data.legalHoldYears, 7);
+    assert.ok(String(del.data.legalHoldBasis).includes('7 ans'));
+
+    const retentionMs = new Date(String(del.data.retentionUntil)).getTime() - beforeMs;
+    const approxYears = retentionMs / (365 * 24 * 3600 * 1000);
+    assert.ok(approxYears > 6.9 && approxYears < 7.1, `Durée attendue ~7 ans, reçu ${approxYears}`);
+  } finally {
+    if (prevYears === undefined) delete process.env.RGPD_LEGAL_HOLD_YEARS;
+    else process.env.RGPD_LEGAL_HOLD_YEARS = prevYears;
+    if (prevBasis === undefined) delete process.env.RGPD_LEGAL_HOLD_BASIS;
+    else process.env.RGPD_LEGAL_HOLD_BASIS = prevBasis;
+  }
+});
+
+test('19. Supabase Supavisor pool tuning, TLS strictness, CA preservation & test DB isolation guards', () => {
+  const sessionUrl =
+    'postgresql://postgres.lrpstagingref:StrongTestPass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres?sslmode=require';
+  const dummyCa = '-----BEGIN CERTIFICATE-----\\nTESTCA\\n-----END CERTIFICATE-----';
+
+  const strictStaging = buildPgPoolConfig(sessionUrl, {
+    strictSecurity: true,
+    env: {
+      NODE_ENV: 'production',
+      APP_ENV: 'staging',
+      DATABASE_SSL: 'true',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'true',
+      DATABASE_SSL_CA: dummyCa,
+    },
+  });
+
+  assert.equal(strictStaging.poolerMode, 'session');
+  assert.equal(strictStaging.tlsEnabled, true);
+  assert.equal(strictStaging.rejectUnauthorized, true);
+  assert.equal(strictStaging.hasCustomCa, true);
+  assert.equal(strictStaging.poolConfig.max, 5);
+  assert.equal(strictStaging.poolConfig.idleTimeoutMillis, 25000);
+  assert.equal(strictStaging.poolConfig.connectionTimeoutMillis, 10000);
+  assert.equal(strictStaging.poolConfig.keepAlive, true);
+  assert.equal(strictStaging.poolConfig.allowExitOnIdle, true);
+  // Ensure ?sslmode=require was stripped so pg-connection-string cannot clobber PoolConfig.ssl.ca
+  assert.equal(strictStaging.poolConfig.connectionString?.includes('sslmode='), false);
+  assert.equal((strictStaging.poolConfig.ssl as { rejectUnauthorized?: boolean; ca?: string }).rejectUnauthorized, true);
+  assert.ok((strictStaging.poolConfig.ssl as { ca?: string }).ca?.includes('\nTESTCA\n'));
+
+  const txUrl =
+    'postgresql://postgres.lrpstagingref:StrongTestPass123@aws-0-eu-west-3.pooler.supabase.com:6543/postgres?pgbouncer=true';
+  const txBuilt = buildPgPoolConfig(txUrl, {
+    strictSecurity: true,
+    env: { NODE_ENV: 'production', DATABASE_SSL: 'true' },
+  });
+  assert.equal(txBuilt.poolerMode, 'transaction');
+
+  // Strict mode must reject rejectUnauthorized=false and sslmode=disable on remote Supabase host
+  assert.throws(
+    () =>
+      buildPgPoolConfig(sessionUrl, {
+        strictSecurity: true,
+        env: { NODE_ENV: 'production', DATABASE_SSL: 'true', DATABASE_SSL_REJECT_UNAUTHORIZED: 'false' },
+      }),
+    /DATABASE_SSL_REJECT_UNAUTHORIZED=false.*interdit/i
+  );
+  assert.throws(
+    () =>
+      buildPgPoolConfig(
+        'postgresql://postgres.lrpstagingref:StrongTestPass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres?sslmode=disable',
+        { strictSecurity: true, env: { NODE_ENV: 'production' } }
+      ),
+    /TLS est obligatoire/i
+  );
+
+  // Test DB guard must block staging and production targets
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: 'postgresql://postgres.lrpstaging:Pass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+      }),
+    /staging/i
+  );
+  assert.doesNotThrow(() =>
+    assertSafeTestDatabaseTarget({
+      nodeEnv: 'test',
+      testDatabaseUrl: 'postgresql://postgres.lrptest999:Pass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+      prodDatabaseUrl: 'postgresql://postgres.lrpprod999:Pass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+      stagingDatabaseUrl: 'postgresql://postgres.lrpstaging999:Pass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+    })
+  );
+});
+
+test('20. Migration advisory lock uses single dedicated session, blocks :6543 transaction pooler, verifyDatabaseSchemaReady & TABLE_COPY_ORDER includes tasks', async () => {
+  assert.ok(TABLE_COPY_ORDER.includes('tasks'), 'TABLE_COPY_ORDER must include tasks table');
+  assert.equal(TABLE_COPY_ORDER.length, 32, 'TABLE_COPY_ORDER must cover all 32 application tables');
+
+  // Transaction pooler (:6543) must be refused for DDL migrations + session advisory locks
+  const fakeTxPoolerClient: DbClient = {
+    dialect: 'postgres',
+    poolerMode: 'transaction',
+    async queryAll() {
+      return [];
+    },
+    async queryOne() {
+      return null;
+    },
+    async execute() {
+      return { rowCount: 0 };
+    },
+    async execRaw() {},
+    async transaction(fn) {
+      return fn(fakeTxPoolerClient);
+    },
+  };
+  await assert.rejects(() => runMigrationsUp(fakeTxPoolerClient), /Transaction Pooler/i);
+  await assert.rejects(() => rollbackLastMigration(fakeTxPoolerClient), /Transaction Pooler/i);
+
+  // Dedicated session advisory lock must acquire and release on the SAME dedicated session client even when a migration fails
+  const calls: string[] = [];
+  let sessionObjId = 0;
+  const fakeSessionClient: DbClient = {
+    dialect: 'postgres',
+    poolerMode: 'session',
+    async queryAll() {
+      calls.push(`s${sessionObjId}:queryAll`);
+      throw new Error('simulated query failure');
+    },
+    async queryOne() {
+      return null;
+    },
+    async execute(sql) {
+      calls.push(`s${sessionObjId}:${sql}`);
+      return { rowCount: 1 };
+    },
+    async execRaw() {},
+    async transaction(fn) {
+      return fn(fakeSessionClient);
+    },
+  };
+  const fakePoolClient: DbClient = {
+    ...fakeSessionClient,
+    async withDedicatedSession(fn) {
+      sessionObjId += 1;
+      return fn(fakeSessionClient);
+    },
+  };
+
+  await assert.rejects(() => runMigrationsUp(fakePoolClient), /simulated query failure/);
+  assert.deepEqual(calls, [
+    's1:SELECT pg_advisory_lock(?)',
+    's1:queryAll',
+    's1:SELECT pg_advisory_unlock(?)',
+  ]);
+
+  // verifyDatabaseSchemaReady passes on migrated SQLite DB and fails on empty DB
+  const emptyPath = path.join(TEST_ROOT, 'empty-schema-check.db');
+  const readyDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: emptyPath });
+  try {
+    await assert.rejects(() => verifyDatabaseSchemaReady(readyDb), /Schéma base de données non initialisé/i);
+    await runMigrationsUp(readyDb);
+    const check = await verifyDatabaseSchemaReady(readyDb);
+    assert.equal(check.ready, true);
+    assert.equal(check.appliedCount, 2);
+  } finally {
+    await readyDb.close();
+  }
+});
+
