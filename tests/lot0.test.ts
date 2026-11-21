@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 
 // Ensure strict isolated test environment BEFORE importing app modules
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-lot0-test-'));
@@ -26,7 +28,9 @@ process.env.AI_DAILY_QUOTA_USER = '4';
 process.env.AI_DAILY_QUOTA_ANON = '2';
 
 import {
+  assertDestructiveTestEnvironmentSafe,
   assertSafeTestDatabaseTarget,
+  extractPostgresTargetIdentity,
   getClamavConfig,
   getDatabaseTargetConfig,
   getRgpdRetentionConfig,
@@ -37,7 +41,7 @@ import {
   sanitizeOptionalEnvInDev,
   validateSessionSecretStrength,
 } from '../server/config';
-import { scanBufferWithClamav } from '../server/antivirus';
+import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from '../server/antivirus';
 import { handler as netlifyApiHandler } from '../netlify/functions/api';
 import type { HandlerContext, HandlerEvent } from '@netlify/functions';
 import { decryptDocumentBuffer, encryptDocumentBuffer, getMasterKeyRing, rewrapDocumentDek } from '../server/cryptoEnvelope';
@@ -1143,5 +1147,463 @@ test('22. SQLite adapter normalizes rows to Object.prototype for PostgreSQL pari
     await parityDb.close();
   }
 });
+
+test('23. Destructive test isolation guards block staging/prod envs, same Supabase refs across ports, and require explicit TEST_DATABASE_URL', () => {
+  // 1. Immediate block on APP_ENV=staging|production, STAGING_STRICT=true, or NODE_ENV=production even without TEST_DATABASE_URL
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(undefined, { appEnv: 'staging', nodeEnv: 'test' }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(undefined, { appEnv: 'production', nodeEnv: 'test' }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(undefined, { stagingStrict: true, nodeEnv: 'test' }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(undefined, { nodeEnv: 'production' }),
+    /ISOLATION TESTS VIOLÉE/
+  );
+
+  // 2. Supabase random project ref extraction & cross-port/cross-host collision detection (without keywords staging/prod)
+  const pooler5432 = 'postgresql://postgres.xqzabc12345:PassA@aws-0-eu-west-3.pooler.supabase.com:5432/postgres';
+  const pooler6543 =
+    'postgresql://postgres.xqzabc12345:PassB@aws-0-eu-west-3.pooler.supabase.com:6543/postgres?pgbouncer=true';
+  const directCo = 'postgresql://postgres:PassC@db.xqzabc12345.supabase.co:5432/postgres?sslmode=require';
+
+  assert.equal(extractPostgresTargetIdentity(pooler5432).supabaseProjectRef, 'xqzabc12345');
+  assert.equal(extractPostgresTargetIdentity(pooler6543).supabaseProjectRef, 'xqzabc12345');
+  assert.equal(extractPostgresTargetIdentity(directCo).supabaseProjectRef, 'xqzabc12345');
+
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: pooler6543,
+        stagingMigrationDatabaseUrl: pooler5432,
+      }),
+    /STAGING_MIGRATION_DATABASE_URL/
+  );
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: directCo,
+        migrationDatabaseUrl: pooler5432,
+      }),
+    /MIGRATION_DATABASE_URL/
+  );
+
+  // 3. PROTECTED_SUPABASE_REFS & EXPECTED_TEST_SUPABASE_REF enforce strict ref isolation on opaque Supabase IDs
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: pooler5432,
+        protectedSupabaseRefs: 'xqzabc12345, zzzzz99999',
+      }),
+    /PROTECTED_SUPABASE_REFS/
+  );
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: pooler5432,
+        expectedTestSupabaseRef: 'reallrptestref1',
+      }),
+    /EXPECTED_TEST_SUPABASE_REF/
+  );
+  assert.doesNotThrow(() =>
+    assertSafeTestDatabaseTarget({
+      nodeEnv: 'test',
+      testDatabaseUrl: 'postgresql://postgres.reallrptestref1:Pass123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+      protectedSupabaseRefs: 'xqzabc12345, yyyyy88888',
+      expectedTestSupabaseRef: 'reallrptestref1',
+    })
+  );
+
+  // 4. getDatabaseTargetConfig in NODE_ENV=test never falls back to DATABASE_URL or MIGRATION_DATABASE_URL
+  const prevTestUrl = process.env.TEST_DATABASE_URL;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevMigUrl = process.env.MIGRATION_DATABASE_URL;
+  const prevTestSqlite = process.env.TEST_SQLITE_PATH;
+  try {
+    delete process.env.TEST_DATABASE_URL;
+    process.env.DATABASE_URL = pooler5432;
+    process.env.MIGRATION_DATABASE_URL = pooler5432;
+    process.env.TEST_SQLITE_PATH = path.join(TEST_ROOT, 'isolated-fallback-check.db');
+    const cfg = getDatabaseTargetConfig();
+    assert.equal(cfg.dialect, 'sqlite');
+    assert.equal(cfg.connectionString, undefined);
+  } finally {
+    if (prevTestUrl === undefined) delete process.env.TEST_DATABASE_URL;
+    else process.env.TEST_DATABASE_URL = prevTestUrl;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    if (prevMigUrl === undefined) delete process.env.MIGRATION_DATABASE_URL;
+    else process.env.MIGRATION_DATABASE_URL = prevMigUrl;
+    if (prevTestSqlite === undefined) delete process.env.TEST_SQLITE_PATH;
+    else process.env.TEST_SQLITE_PATH = prevTestSqlite;
+  }
+});
+
+test('24. ClamAV TLS/mTLS contract: 4 config states, SNI, CA/CA_PATH, mTLS, strict staging refusals & zero CLAMAV_TLS_KEY leakage', async () => {
+  const pkiDir = path.join(TEST_ROOT, 'clamav-tls-pki');
+  fs.mkdirSync(pkiDir, { recursive: true });
+
+  const caKey = path.join(pkiDir, 'ca.key');
+  const caCert = path.join(pkiDir, 'ca.crt');
+  const srvKey = path.join(pkiDir, 'server.key');
+  const srvCsr = path.join(pkiDir, 'server.csr');
+  const srvExt = path.join(pkiDir, 'server.ext');
+  const srvCert = path.join(pkiDir, 'server.crt');
+  const cliKey = path.join(pkiDir, 'client.key');
+  const cliCsr = path.join(pkiDir, 'client.csr');
+  const cliExt = path.join(pkiDir, 'client.ext');
+  const cliCert = path.join(pkiDir, 'client.crt');
+
+  // Generate ephemeral test PKI locally via OpenSSL (zero external ClamAV access)
+  const runOpenSsl = (args: string[]) => execFileSync('openssl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  runOpenSsl([
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', caKey, '-out', caCert, '-days', '2',
+    '-subj', '/CN=LRP-ClamAV-Test-CA',
+  ]);
+  fs.writeFileSync(srvExt, 'subjectAltName=DNS:clamav-sni.internal.test\nextendedKeyUsage=serverAuth\n');
+  runOpenSsl([
+    'req', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', srvKey, '-out', srvCsr,
+    '-subj', '/CN=clamav-sni.internal.test',
+  ]);
+  runOpenSsl([
+    'x509', '-req', '-in', srvCsr, '-CA', caCert, '-CAkey', caKey, '-CAcreateserial',
+    '-out', srvCert, '-days', '2', '-extfile', srvExt,
+  ]);
+
+  fs.writeFileSync(cliExt, 'extendedKeyUsage=clientAuth\n');
+  runOpenSsl([
+    'req', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', cliKey, '-out', cliCsr,
+    '-subj', '/CN=lrp-app-client',
+  ]);
+  runOpenSsl([
+    'x509', '-req', '-in', cliCsr, '-CA', caCert, '-CAkey', caKey, '-CAcreateserial',
+    '-out', cliCert, '-days', '2', '-extfile', cliExt,
+  ]);
+
+  const caPem = fs.readFileSync(caCert, 'utf8');
+  const srvKeyPem = fs.readFileSync(srvKey, 'utf8');
+  const srvCertPem = fs.readFileSync(srvCert, 'utf8');
+  const cliKeyPem = fs.readFileSync(cliKey, 'utf8');
+  const cliCertPem = fs.readFileSync(cliCert, 'utf8');
+
+  const startTlsMockClamd = async (opts: { requestCert: boolean; rejectUnauthorized: boolean }) => {
+    const server = tls.createServer(
+      {
+        key: srvKeyPem,
+        cert: srvCertPem,
+        ca: caPem,
+        requestCert: opts.requestCert,
+        rejectUnauthorized: opts.rejectUnauthorized,
+        minVersion: 'TLSv1.2',
+      },
+      (sock) => {
+        let buf = Buffer.alloc(0);
+        let inStream = false;
+        let payload = Buffer.alloc(0);
+        sock.on('data', (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (!inStream && buf.includes('zPING\0')) {
+            sock.end('PONG\0');
+            return;
+          }
+          if (!inStream && buf.includes('zINSTREAM\0')) {
+            inStream = true;
+            const idx = buf.indexOf('zINSTREAM\0');
+            buf = buf.subarray(idx + 'zINSTREAM\0'.length);
+          }
+          while (inStream && buf.length >= 4) {
+            const len = buf.readUInt32BE(0);
+            if (len === 0) {
+              const text = payload.toString('utf8');
+              if (text.includes('EICAR-STANDARD-ANTIVIRUS-TEST-FILE')) {
+                sock.end('stream: Win.Test.EICAR_HDB-1 FOUND\0');
+              } else {
+                sock.end('stream: OK\0');
+              }
+              return;
+            }
+            if (buf.length < 4 + len) break;
+            payload = Buffer.concat([payload, buf.subarray(4, 4 + len)]);
+            buf = buf.subarray(4 + len);
+          }
+        });
+      }
+    );
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as net.AddressInfo).port;
+    return {
+      port,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  };
+
+  // A. Verify 4 configuration states explicitly
+  const stateUnconfigured = getClamavConfig({ env: {}, strictSecurity: false });
+  assert.equal(stateUnconfigured.configured, false);
+  assert.equal(stateUnconfigured.tlsState, 'unconfigured');
+
+  // 7. TLS disabled ONLY allowed in non-strict local/test environment
+  const stateDisabledLocal = getClamavConfig({
+    env: { NODE_ENV: 'test', CLAMAV_HOST: '127.0.0.1', CLAMAV_PORT: '3310', CLAMAV_TLS: 'false' },
+    strictSecurity: false,
+  });
+  assert.equal(stateDisabledLocal.configured, true);
+  assert.equal(stateDisabledLocal.tls, false);
+  assert.equal(stateDisabledLocal.tlsState, 'disabled');
+
+  // Staging/prod rejects TLS disabled for CLAMAV_HOST (never silently allows plaintext TCP)
+  assert.throws(
+    () =>
+      getClamavConfig({
+        env: { NODE_ENV: 'production', APP_ENV: 'staging', CLAMAV_HOST: 'clamav-staging.example.fr', CLAMAV_TLS: 'false' },
+        strictSecurity: true,
+      }),
+    /CLAMAV_TLS=true est obligatoire/i
+  );
+
+  // 5. Refusal of rejectUnauthorized=false in staging/production (never silently overridden)
+  assert.throws(
+    () =>
+      getClamavConfig({
+        env: {
+          NODE_ENV: 'production',
+          APP_ENV: 'staging',
+          CLAMAV_HOST: 'clamav-staging.example.fr',
+          CLAMAV_TLS: 'true',
+          CLAMAV_TLS_REJECT_UNAUTHORIZED: 'false',
+        },
+        strictSecurity: true,
+      }),
+    /CLAMAV_TLS_REJECT_UNAUTHORIZED=false.*interdit/i
+  );
+
+  // Misconfigured state in non-strict mode (options without CLAMAV_TLS=true, half mTLS, missing CA path)
+  const stateTlsOptsWithoutTls = getClamavConfig({
+    env: { NODE_ENV: 'test', CLAMAV_HOST: '127.0.0.1', CLAMAV_TLS: 'false', CLAMAV_TLS_CA: caPem },
+    strictSecurity: false,
+  });
+  assert.equal(stateTlsOptsWithoutTls.tlsState, 'misconfigured');
+  await assert.rejects(() => scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), stateTlsOptsWithoutTls), AntivirusUnavailableError);
+
+  const stateHalfMtls = getClamavConfig({
+    env: { NODE_ENV: 'test', CLAMAV_HOST: '127.0.0.1', CLAMAV_TLS: 'true', CLAMAV_TLS_CERT: cliCertPem },
+    strictSecurity: false,
+  });
+  assert.equal(stateHalfMtls.tlsState, 'misconfigured');
+  await assert.rejects(() => scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), stateHalfMtls), AntivirusUnavailableError);
+
+  const stateMissingCaPath = getClamavConfig({
+    env: { NODE_ENV: 'test', CLAMAV_HOST: '127.0.0.1', CLAMAV_TLS: 'true', CLAMAV_TLS_CA_PATH: path.join(pkiDir, 'missing-ca.pem') },
+    strictSecurity: false,
+  });
+  assert.equal(stateMissingCaPath.tlsState, 'misconfigured');
+
+  // Strict mode rejects programmatic override with tlsRejectUnauthorized=false
+  const prevAppEnv = process.env.APP_ENV;
+  process.env.APP_ENV = 'staging';
+  try {
+    await assert.rejects(
+      () =>
+        scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), {
+          configured: true,
+          tlsState: 'enabled',
+          host: '127.0.0.1',
+          port: 3311,
+          timeoutMs: 1000,
+          tls: true,
+          tlsRejectUnauthorized: false,
+        }),
+      /CLAMAV_TLS_REJECT_UNAUTHORIZED=false.*interdit/i
+    );
+  } finally {
+    if (prevAppEnv === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = prevAppEnv;
+  }
+
+  // B. Real TLS handshake tests against local TLS mock clamd (no external infra)
+  const tlsSrv = await startTlsMockClamd({ requestCert: false, rejectUnauthorized: false });
+  try {
+    // 1 + 3. TLS enabled + rejectUnauthorized=true + CLAMAV_TLS_SERVERNAME + inline CA
+    const validTlsCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(tlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'clamav-sni.internal.test',
+        CLAMAV_TLS_CA: caPem.replace(/\n/g, '\\n'),
+      },
+      strictSecurity: true,
+    });
+    assert.equal(validTlsCfg.tlsState, 'enabled');
+    const pong = await pingClamav(validTlsCfg);
+    assert.equal(pong.ok, true);
+    assert.match(pong.detail, /TLS/);
+
+    const cleanScan = await scanBufferWithClamav(Buffer.from('%PDF-1.4 CLEAN\n%%EOF\n'), validTlsCfg);
+    assert.equal(cleanScan.clean, true);
+
+    // Same via CLAMAV_TLS_CA_PATH
+    const validCaPathCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(tlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'clamav-sni.internal.test',
+        CLAMAV_TLS_CA_PATH: caCert,
+      },
+      strictSecurity: true,
+    });
+    const pathPong = await pingClamav(validCaPathCfg);
+    assert.equal(pathPong.ok, true);
+
+    // Wrong SNI servername must fail certificate verification (fail-closed)
+    const wrongSniCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(tlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'wrong-host.internal.test',
+        CLAMAV_TLS_CA: caPem,
+      },
+      strictSecurity: true,
+    });
+    await assert.rejects(() => scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), wrongSniCfg), AntivirusUnavailableError);
+
+    // 2. TLS enabled WITHOUT CA when private CA is required -> must fail closed (never downgrade)
+    const noCaCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(tlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'clamav-sni.internal.test',
+      },
+      strictSecurity: true,
+    });
+    await assert.rejects(() => scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), noCaCfg), AntivirusUnavailableError);
+  } finally {
+    await tlsSrv.close();
+  }
+
+  // C. Real mTLS handshake tests (server requires valid client certificate)
+  const mtlsSrv = await startTlsMockClamd({ requestCert: true, rejectUnauthorized: true });
+  try {
+    // Missing client cert/key must fail closed against mTLS server
+    const noClientCertCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(mtlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'clamav-sni.internal.test',
+        CLAMAV_TLS_CA: caPem,
+      },
+      strictSecurity: true,
+    });
+    await assert.rejects(
+      () => scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), noClientCertCfg),
+      AntivirusUnavailableError
+    );
+
+    // Valid mTLS client cert + key succeeds
+    const validMtlsCfg = getClamavConfig({
+      env: {
+        NODE_ENV: 'production',
+        APP_ENV: 'staging',
+        CLAMAV_HOST: '127.0.0.1',
+        CLAMAV_PORT: String(mtlsSrv.port),
+        CLAMAV_TLS: 'true',
+        CLAMAV_TLS_REJECT_UNAUTHORIZED: 'true',
+        CLAMAV_TLS_SERVERNAME: 'clamav-sni.internal.test',
+        CLAMAV_TLS_CA: caPem,
+        CLAMAV_TLS_CERT: cliCertPem.replace(/\n/g, '\\n'),
+        CLAMAV_TLS_KEY: cliKeyPem.replace(/\n/g, '\\n'),
+      },
+      strictSecurity: true,
+    });
+    assert.equal(validMtlsCfg.tlsState, 'enabled');
+    const mtlsScan = await scanBufferWithClamav(Buffer.from('%PDF-1.4 MTLS\n%%EOF\n'), validMtlsCfg);
+    assert.equal(mtlsScan.clean, true);
+
+    // 6. Verify CLAMAV_TLS_KEY never leaks in errors or logs (malformed key + mismatched/invalid key)
+    const secretSentinel = 'SECRET_CLAMAV_KEY_TOKEN_DO_NOT_LEAK_918273';
+    const bogusInvalidKey = `NOT_A_PEM_${secretSentinel}`;
+    assert.throws(
+      () =>
+        getClamavConfig({
+          env: {
+            NODE_ENV: 'production',
+            APP_ENV: 'staging',
+            CLAMAV_HOST: '127.0.0.1',
+            CLAMAV_PORT: String(mtlsSrv.port),
+            CLAMAV_TLS: 'true',
+            CLAMAV_TLS_CERT: cliCertPem,
+            CLAMAV_TLS_KEY: bogusInvalidKey,
+          },
+          strictSecurity: true,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes(secretSentinel), false);
+        assert.equal(err.message.includes('PRIVATE KEY'), false);
+        return true;
+      }
+    );
+
+    const bogusPemKey = `-----BEGIN PRIVATE KEY-----\n${secretSentinel}\n-----END PRIVATE KEY-----`;
+    await assert.rejects(
+      () =>
+        scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), {
+          configured: true,
+          tlsState: 'enabled',
+          host: '127.0.0.1',
+          port: mtlsSrv.port,
+          timeoutMs: 1000,
+          tls: true,
+          tlsRejectUnauthorized: true,
+          tlsServername: 'clamav-sni.internal.test',
+          tlsCa: caPem,
+          tlsCert: cliCertPem,
+          tlsKey: bogusPemKey,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AntivirusUnavailableError);
+        assert.equal(err.message.includes(secretSentinel), false);
+        assert.equal(err.message.includes('-----BEGIN PRIVATE KEY-----'), false);
+        return true;
+      }
+    );
+  } finally {
+    await mtlsSrv.close();
+  }
+});
+
+
 
 

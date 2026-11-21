@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { migrateSqliteToPostgres, TABLE_COPY_ORDER } from '../scripts/migrate-sqlite-to-pg';
-import { assertSafeTestDatabaseTarget } from '../server/config';
+import { assertDestructiveTestEnvironmentSafe } from '../server/config';
 import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
@@ -56,23 +56,12 @@ async function resetApplicationTablesOnly(pgDb: ReturnType<typeof createDbAdapte
 }
 
 test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 indexes, FK/transactions, app queries & isolated SQLite->PG copy', async (t) => {
+  assertDestructiveTestEnvironmentSafe(testPgUrl);
+
   if (!testPgUrl) {
     t.skip('TEST_DATABASE_URL non configuré : validation réelle PostgreSQL bloquée par configuration (aucun faux succès).');
     return;
   }
-
-  const appEnv = (process.env.APP_ENV || '').trim().toLowerCase();
-  if (appEnv === 'staging' || appEnv === 'production' || process.env.STAGING_STRICT === 'true') {
-    throw new Error('ISOLATION TESTS VIOLÉE : tests/pg-migrations.test.ts interdit en environnement staging ou production.');
-  }
-
-  assertSafeTestDatabaseTarget({
-    nodeEnv: 'test',
-    testDatabaseUrl: testPgUrl,
-    prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
-    stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
-    migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
-  });
 
   if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = crypto.randomBytes(48).toString('hex');

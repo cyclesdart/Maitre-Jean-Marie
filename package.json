@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "vite build",
-    "start": "NODE_ENV=production tsx server.ts",
+    "build": "vite build && npm run build:server",
+    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
+    "start": "NODE_ENV=production node dist-server/server.mjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
     "test": "NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts",
     "test:pg": "NODE_ENV=test tsx --test tests/pg-migrations.test.ts",
@@ -19,9 +20,13 @@
     "migrate:up": "tsx scripts/migrate.ts up",
     "migrate:down": "tsx scripts/migrate.ts down",
     "migrate:status": "tsx scripts/migrate.ts status",
+    "migrate:up:prod": "node dist-server/scripts/migrate.mjs up",
+    "migrate:down:prod": "node dist-server/scripts/migrate.mjs down",
+    "migrate:status:prod": "node dist-server/scripts/migrate.mjs status",
     "migrate:sqlite-to-pg": "tsx scripts/migrate-sqlite-to-pg.ts",
     "migrate:uploads-to-s3": "tsx scripts/migrate-uploads-to-s3.ts",
-    "cleanup:orphans": "tsx scripts/cleanup-orphans.ts"
+    "cleanup:orphans": "tsx scripts/cleanup-orphans.ts",
+    "cleanup:orphans:prod": "node dist-server/scripts/cleanup-orphans.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1173.0",

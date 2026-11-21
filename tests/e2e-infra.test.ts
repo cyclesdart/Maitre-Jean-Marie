@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { createConfiguredExpressApp } from '../server/app';
-import { assertSafeTestDatabaseTarget, getStorageConfig } from '../server/config';
+import { assertDestructiveTestEnvironmentSafe, getStorageConfig } from '../server/config';
 import { createDbAdapter, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { runMigrationsUp } from '../server/migrations';
 import { getEncryptedObject } from '../server/storage';
@@ -20,6 +20,8 @@ const s3Ready = Boolean(
 const clamReady = Boolean(process.env.CLAMAV_HOST?.trim() || process.env.CLAMAV_SOCKET?.trim());
 
 test('E2E INFRA RÉELLE: PostgreSQL (lrp-test) + ClamAV réel + AES-256-GCM + Scaleway S3 privé', async (t) => {
+  assertDestructiveTestEnvironmentSafe(testPgUrl);
+
   const missing: string[] = [];
   if (!testPgUrl) missing.push('TEST_DATABASE_URL (Supabase lrp-test)');
   if (!s3Ready) missing.push('STORAGE_BACKEND=s3 + S3_* (Scaleway S3 privé)');
@@ -29,14 +31,6 @@ test('E2E INFRA RÉELLE: PostgreSQL (lrp-test) + ClamAV réel + AES-256-GCM + Sc
     t.skip(`Test E2E infrastructure réelle ignoré — services manquants : ${missing.join(', ')}`);
     return;
   }
-
-  assertSafeTestDatabaseTarget({
-    nodeEnv: 'test',
-    testDatabaseUrl: testPgUrl,
-    prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
-    stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
-    migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
-  });
 
   if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = crypto.randomBytes(48).toString('hex');

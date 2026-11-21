@@ -144,40 +144,172 @@ export interface DatabaseTargetConfig {
   sqlitePath?: string;
 }
 
+export interface PostgresTargetIdentity {
+  raw: string;
+  protocol: string;
+  username: string;
+  hostname: string;
+  port: string;
+  database: string;
+  normalizedIdentity: string;
+  targetWithoutPassword: string;
+  supabaseProjectRef?: string;
+}
+
+export function extractPostgresTargetIdentity(rawUrl: string): PostgresTargetIdentity {
+  const trimmed = rawUrl.trim();
+  const parsed = new URL(trimmed);
+  const protocol = parsed.protocol.toLowerCase();
+  const username = decodeURIComponent(parsed.username || '');
+  const hostname = parsed.hostname.toLowerCase();
+  const port = parsed.port || '5432';
+  const database = parsed.pathname.replace(/^\/+/, '');
+  const normalizedIdentity = `${username.toLowerCase()}@${hostname}/${database}`;
+  const targetWithoutPassword = `${username}@${hostname}:${port}${parsed.pathname}`;
+
+  let supabaseProjectRef: string | undefined;
+  if (hostname.endsWith('.pooler.supabase.com')) {
+    const dotIndex = username.indexOf('.');
+    if (dotIndex > 0 && dotIndex < username.length - 1) {
+      supabaseProjectRef = username.slice(dotIndex + 1).toLowerCase();
+    }
+  } else {
+    const directMatch = hostname.match(/^db\.([a-z0-9-]+)\.supabase\.co$/i);
+    if (directMatch?.[1]) {
+      supabaseProjectRef = directMatch[1].toLowerCase();
+    }
+  }
+
+  return {
+    raw: trimmed,
+    protocol,
+    username,
+    hostname,
+    port,
+    database,
+    normalizedIdentity,
+    targetWithoutPassword,
+    supabaseProjectRef,
+  };
+}
+
+function parseSupabaseRefList(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(/[\s,;]+/)
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
 export function assertSafeTestDatabaseTarget(params: {
   nodeEnv: RuntimeEnv;
+  appEnv?: string;
+  stagingStrict?: boolean;
   testDatabaseUrl?: string;
   prodDatabaseUrl?: string;
   stagingDatabaseUrl?: string;
   migrationDatabaseUrl?: string;
+  stagingMigrationDatabaseUrl?: string;
+  protectedSupabaseRefs?: string;
+  expectedTestSupabaseRef?: string;
   sqlitePath?: string;
 }): void {
+  const effectiveAppEnv = (params.appEnv ?? process.env.APP_ENV ?? '').trim().toLowerCase();
+  const effectiveStagingStrict = params.stagingStrict ?? process.env.STAGING_STRICT === 'true';
+
+  if (
+    params.nodeEnv === 'production' ||
+    effectiveAppEnv === 'staging' ||
+    effectiveAppEnv === 'production' ||
+    effectiveStagingStrict
+  ) {
+    throw new Error(
+      'ISOLATION TESTS VIOLÉE : les tests destructifs sont strictement interdits en environnement staging ou production (NODE_ENV=production, APP_ENV=staging|production ou STAGING_STRICT=true).'
+    );
+  }
+
   if (params.nodeEnv !== 'test') return;
 
   if (params.testDatabaseUrl) {
     const trimmedTest = params.testDatabaseUrl.trim();
-    if (params.prodDatabaseUrl && trimmedTest === params.prodDatabaseUrl.trim()) {
-      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers la même base que DATABASE_URL.');
-    }
-    if (params.stagingDatabaseUrl && trimmedTest === params.stagingDatabaseUrl.trim()) {
-      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers la base de staging.');
-    }
-    if (params.migrationDatabaseUrl && trimmedTest === params.migrationDatabaseUrl.trim()) {
-      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers MIGRATION_DATABASE_URL.');
-    }
-
-    let targetWithoutPassword = trimmedTest;
+    let testIdentity: PostgresTargetIdentity;
     try {
-      const parsed = new URL(trimmedTest);
-      targetWithoutPassword = `${parsed.username}@${parsed.hostname}:${parsed.port || '5432'}${parsed.pathname}`;
+      testIdentity = extractPostgresTargetIdentity(trimmedTest);
     } catch {
-      // Fallback to raw URL check if malformed
+      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL est malformée et ne peut pas être validée.');
     }
 
-    if (/prod(uction)?/i.test(targetWithoutPassword)) {
+    if (testIdentity.protocol !== 'postgres:' && testIdentity.protocol !== 'postgresql:') {
+      throw new Error(
+        'ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL doit utiliser le protocole postgres:// ou postgresql://.'
+      );
+    }
+
+    const protectedTargets: Array<{ label: string; url?: string }> = [
+      { label: 'DATABASE_URL', url: params.prodDatabaseUrl },
+      { label: 'STAGING_DATABASE_URL', url: params.stagingDatabaseUrl },
+      { label: 'MIGRATION_DATABASE_URL', url: params.migrationDatabaseUrl },
+      { label: 'STAGING_MIGRATION_DATABASE_URL', url: params.stagingMigrationDatabaseUrl },
+    ];
+
+    for (const target of protectedTargets) {
+      const candidate = target.url?.trim();
+      if (!candidate) continue;
+      if (trimmedTest === candidate) {
+        throw new Error(`ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers la même base que ${target.label}.`);
+      }
+      try {
+        const candidateIdentity = extractPostgresTargetIdentity(candidate);
+        if (testIdentity.normalizedIdentity === candidateIdentity.normalizedIdentity) {
+          throw new Error(
+            `ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL cible la même base que ${target.label} (port ou paramètres différents).`
+          );
+        }
+        if (
+          testIdentity.supabaseProjectRef &&
+          candidateIdentity.supabaseProjectRef &&
+          testIdentity.supabaseProjectRef === candidateIdentity.supabaseProjectRef
+        ) {
+          throw new Error(
+            `ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL cible le même projet Supabase (${testIdentity.supabaseProjectRef}) que ${target.label}.`
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('ISOLATION TESTS VIOLÉE')) {
+          throw err;
+        }
+      }
+    }
+
+    const protectedRefs = parseSupabaseRefList(params.protectedSupabaseRefs ?? process.env.PROTECTED_SUPABASE_REFS);
+    if (testIdentity.supabaseProjectRef && protectedRefs.has(testIdentity.supabaseProjectRef)) {
+      throw new Error(
+        `ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL cible un projet Supabase protégé (${testIdentity.supabaseProjectRef}) via PROTECTED_SUPABASE_REFS.`
+      );
+    }
+
+    const expectedTestRef = (params.expectedTestSupabaseRef ?? process.env.EXPECTED_TEST_SUPABASE_REF ?? '')
+      .trim()
+      .toLowerCase();
+    if (expectedTestRef) {
+      if (!testIdentity.supabaseProjectRef) {
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : EXPECTED_TEST_SUPABASE_REF (${expectedTestRef}) est défini mais aucun project ref Supabase n'a pu être extrait de TEST_DATABASE_URL.`
+        );
+      }
+      if (testIdentity.supabaseProjectRef !== expectedTestRef) {
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL cible le projet Supabase "${testIdentity.supabaseProjectRef}" au lieu de "${expectedTestRef}" (EXPECTED_TEST_SUPABASE_REF).`
+        );
+      }
+    }
+
+    if (/prod(uction)?/i.test(testIdentity.targetWithoutPassword)) {
       throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL semble cibler une base de production.');
     }
-    if (/staging/i.test(targetWithoutPassword)) {
+    if (/staging/i.test(testIdentity.targetWithoutPassword)) {
       throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL semble cibler une base de staging.');
     }
   }
@@ -193,6 +325,46 @@ export function assertSafeTestDatabaseTarget(params: {
       throw new Error(`ISOLATION TESTS VIOLÉE : la base SQLite de test doit être isolée dans ${tmpRoot}.`);
     }
   }
+}
+
+export function assertDestructiveTestEnvironmentSafe(
+  testDatabaseUrl?: string,
+  opts?: {
+    nodeEnv?: string;
+    appEnv?: string;
+    stagingStrict?: boolean;
+    prodDatabaseUrl?: string;
+    stagingDatabaseUrl?: string;
+    migrationDatabaseUrl?: string;
+    stagingMigrationDatabaseUrl?: string;
+    protectedSupabaseRefs?: string;
+    expectedTestSupabaseRef?: string;
+    sqlitePath?: string;
+  }
+): void {
+  const nodeEnv = (opts?.nodeEnv ?? process.env.NODE_ENV ?? '').trim().toLowerCase();
+  const appEnv = (opts?.appEnv ?? process.env.APP_ENV ?? '').trim().toLowerCase();
+  const stagingStrict = opts?.stagingStrict ?? process.env.STAGING_STRICT === 'true';
+
+  if (nodeEnv === 'production' || appEnv === 'staging' || appEnv === 'production' || stagingStrict) {
+    throw new Error(
+      'ISOLATION TESTS VIOLÉE : les tests destructifs sont strictement interdits lorsque NODE_ENV=production, APP_ENV=staging|production ou STAGING_STRICT=true.'
+    );
+  }
+
+  assertSafeTestDatabaseTarget({
+    nodeEnv: 'test',
+    appEnv,
+    stagingStrict,
+    testDatabaseUrl,
+    prodDatabaseUrl: opts?.prodDatabaseUrl ?? process.env.DATABASE_URL?.trim(),
+    stagingDatabaseUrl: opts?.stagingDatabaseUrl ?? process.env.STAGING_DATABASE_URL?.trim(),
+    migrationDatabaseUrl: opts?.migrationDatabaseUrl ?? process.env.MIGRATION_DATABASE_URL?.trim(),
+    stagingMigrationDatabaseUrl: opts?.stagingMigrationDatabaseUrl ?? process.env.STAGING_MIGRATION_DATABASE_URL?.trim(),
+    protectedSupabaseRefs: opts?.protectedSupabaseRefs ?? process.env.PROTECTED_SUPABASE_REFS,
+    expectedTestSupabaseRef: opts?.expectedTestSupabaseRef ?? process.env.EXPECTED_TEST_SUPABASE_REF,
+    sqlitePath: opts?.sqlitePath,
+  });
 }
 
 export function getDatabaseTargetConfig(): DatabaseTargetConfig {
@@ -221,6 +393,7 @@ export function getDatabaseTargetConfig(): DatabaseTargetConfig {
         prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
         stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
         migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
+        stagingMigrationDatabaseUrl: process.env.STAGING_MIGRATION_DATABASE_URL?.trim(),
       });
       return { dialect: 'postgres', connectionString: testPg };
     }
@@ -291,8 +464,12 @@ export function getStorageConfig(): StorageConfig {
   };
 }
 
+export type ClamavTlsState = 'unconfigured' | 'disabled' | 'misconfigured' | 'enabled';
+
 export interface ClamavConfig {
   configured: boolean;
+  tlsState?: ClamavTlsState;
+  tlsError?: string;
   host?: string;
   port: number;
   socketPath?: string;
@@ -306,21 +483,143 @@ export interface ClamavConfig {
   tlsRejectUnauthorized?: boolean;
 }
 
-export function getClamavConfig(): ClamavConfig {
-  const socketPath = sanitizeOptionalEnvInDev(process.env.CLAMAV_SOCKET);
-  const host = sanitizeOptionalEnvInDev(process.env.CLAMAV_HOST);
-  const port = parsePositiveIntEnv(process.env.CLAMAV_PORT, 3310, 1);
-  const timeoutMs = parsePositiveIntEnv(process.env.CLAMAV_TIMEOUT_MS, 15000, 100);
-  const tls = process.env.CLAMAV_TLS === 'true';
-  const tlsCa = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CA);
-  const tlsCaPath = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CA_PATH);
-  const tlsCert = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CERT);
-  const tlsKey = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_KEY);
-  const tlsServername = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_SERVERNAME);
-  const tlsRejectUnauthorized = isStrictSecurityEnv() ? true : process.env.CLAMAV_TLS_REJECT_UNAUTHORIZED !== 'false';
+export function redactClamavSecrets(message: string, secrets: Array<string | undefined> = []): string {
+  let sanitized = message.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    '[CLAMAV_TLS_KEY_REDACTED]'
+  );
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const trimmed = secret.trim();
+    if (!trimmed) continue;
+    const expanded = trimmed.replace(/\\n/g, '\n');
+    for (const variant of new Set([secret, trimmed, expanded])) {
+      if (variant.length >= 4 && sanitized.includes(variant)) {
+        sanitized = sanitized.split(variant).join('[CLAMAV_TLS_KEY_REDACTED]');
+      }
+    }
+  }
+  return sanitized;
+}
+
+function hasPemEnvelope(raw: string): boolean {
+  const normalized = raw.trim().replace(/\\n/g, '\n');
+  return /-----BEGIN [A-Z0-9 ]+-----/.test(normalized) && /-----END [A-Z0-9 ]+-----/.test(normalized);
+}
+
+export function getClamavConfig(opts?: {
+  env?: Record<string, string | undefined>;
+  strictSecurity?: boolean;
+}): ClamavConfig {
+  const sourceEnv = opts?.env ?? process.env;
+  const strict = opts?.strictSecurity ?? isStrictSecurityEnv();
+  const runtimeEnv: RuntimeEnv = strict
+    ? 'production'
+    : (sourceEnv.NODE_ENV || '').toLowerCase() === 'test'
+      ? 'test'
+      : 'development';
+
+  const readOpt = (key: string) => sanitizeOptionalEnvInDev(sourceEnv[key], { strict, env: runtimeEnv });
+
+  const socketPath = readOpt('CLAMAV_SOCKET');
+  const host = readOpt('CLAMAV_HOST');
+  const port = parsePositiveIntEnv(sourceEnv.CLAMAV_PORT, 3310, 1);
+  const timeoutMs = parsePositiveIntEnv(sourceEnv.CLAMAV_TIMEOUT_MS, 15000, 100);
+  const tlsRaw = sourceEnv.CLAMAV_TLS?.trim().toLowerCase();
+  const tlsRejectRaw = sourceEnv.CLAMAV_TLS_REJECT_UNAUTHORIZED?.trim().toLowerCase();
+  const tlsCa = readOpt('CLAMAV_TLS_CA');
+  const tlsCaPath = readOpt('CLAMAV_TLS_CA_PATH');
+  const tlsCert = readOpt('CLAMAV_TLS_CERT');
+  const tlsKey = readOpt('CLAMAV_TLS_KEY');
+  const tlsServername = readOpt('CLAMAV_TLS_SERVERNAME');
+
+  const tlsBoolValid = !tlsRaw || tlsRaw === 'true' || tlsRaw === 'false';
+  const tlsRejectBoolValid = !tlsRejectRaw || tlsRejectRaw === 'true' || tlsRejectRaw === 'false';
+  const tls = tlsRaw === 'true';
+  const tlsRejectUnauthorized = tlsRejectRaw !== 'false';
+  const hasTlsOptions = Boolean(tlsCa || tlsCaPath || tlsCert || tlsKey || tlsServername);
+
+  let tlsState: ClamavTlsState = 'unconfigured';
+  let tlsError: string | undefined;
+
+  if (!tlsBoolValid) {
+    tlsState = 'misconfigured';
+    tlsError = `Configuration TLS ClamAV invalide : CLAMAV_TLS doit être "true" ou "false" (reçu "${tlsRaw}").`;
+  } else if (!tlsRejectBoolValid) {
+    tlsState = 'misconfigured';
+    tlsError = `Configuration TLS ClamAV invalide : CLAMAV_TLS_REJECT_UNAUTHORIZED doit être "true" ou "false".`;
+  } else if (!socketPath && !host) {
+    if (tls || tlsRejectRaw === 'false' || hasTlsOptions) {
+      tlsState = 'misconfigured';
+      tlsError = 'Configuration TLS ClamAV incohérente : options CLAMAV_TLS_* définies sans CLAMAV_HOST.';
+    } else {
+      tlsState = 'unconfigured';
+    }
+  } else if (socketPath) {
+    if (tls || tlsRejectRaw === 'false' || hasTlsOptions) {
+      tlsState = 'misconfigured';
+      tlsError = 'Configuration TLS ClamAV incohérente : TLS ne s’applique pas à un socket Unix CLAMAV_SOCKET.';
+    } else {
+      tlsState = 'disabled';
+    }
+  } else if (host) {
+    if (tlsRejectRaw === 'false' && strict) {
+      tlsState = 'misconfigured';
+      tlsError =
+        'Configuration TLS ClamAV invalide : CLAMAV_TLS_REJECT_UNAUTHORIZED=false est strictement interdit en staging/production.';
+    } else if (!tls) {
+      if (hasTlsOptions) {
+        tlsState = 'misconfigured';
+        tlsError =
+          'Configuration TLS ClamAV incohérente : certificats/CA/servername TLS fournis sans CLAMAV_TLS=true (aucune dégradation non chiffrée autorisée).';
+      } else if (strict) {
+        tlsState = 'misconfigured';
+        tlsError =
+          'Configuration TLS ClamAV invalide : CLAMAV_TLS=true est obligatoire en staging/production lorsque CLAMAV_HOST est configuré.';
+      } else {
+        tlsState = 'disabled';
+      }
+    } else {
+      if (Boolean(tlsCert) !== Boolean(tlsKey)) {
+        tlsState = 'misconfigured';
+        tlsError =
+          'Configuration mTLS ClamAV incomplète : CLAMAV_TLS_CERT et CLAMAV_TLS_KEY doivent être configurés ensemble.';
+      } else if (tlsCa && !hasPemEnvelope(tlsCa)) {
+        tlsState = 'misconfigured';
+        tlsError = 'Configuration TLS ClamAV invalide : CLAMAV_TLS_CA ne contient pas un certificat PEM valide.';
+      } else if (tlsCert && !hasPemEnvelope(tlsCert)) {
+        tlsState = 'misconfigured';
+        tlsError = 'Configuration mTLS ClamAV invalide : CLAMAV_TLS_CERT ne contient pas un certificat PEM valide.';
+      } else if (tlsKey && !hasPemEnvelope(tlsKey)) {
+        tlsState = 'misconfigured';
+        tlsError = 'Configuration mTLS ClamAV invalide : CLAMAV_TLS_KEY ne contient pas une clé privée PEM valide.';
+      } else if (tlsCaPath) {
+        const resolvedCa = path.resolve(tlsCaPath);
+        if (!fs.existsSync(resolvedCa) || !fs.statSync(resolvedCa).isFile()) {
+          tlsState = 'misconfigured';
+          tlsError = `Configuration TLS ClamAV invalide : fichier CLAMAV_TLS_CA_PATH introuvable (${resolvedCa}).`;
+        } else {
+          tlsState = 'enabled';
+        }
+      } else {
+        tlsState = 'enabled';
+      }
+    }
+  }
+
+  if (tlsError) {
+    tlsError = redactClamavSecrets(tlsError, [tlsKey]);
+  }
+
+  if (strict && tlsState === 'misconfigured') {
+    throw new Error(`ERREUR FATALE DÉMARRAGE : ${tlsError}`);
+  }
+
   const configured = Boolean(socketPath || (host && Number.isFinite(port) && port > 0));
   return {
     configured,
+    tlsState,
+    tlsError,
     host,
     port,
     socketPath,

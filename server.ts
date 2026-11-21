@@ -2,9 +2,8 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { createConfiguredExpressApp } from './server/app';
-import { getRuntimeEnv, getStorageConfig, isStrictSecurityEnv, resolveSessionSecret } from './server/config';
+import { getClamavConfig, getRuntimeEnv, getStorageConfig, isStrictSecurityEnv, resolveSessionSecret } from './server/config';
 import { getMasterKeyRing } from './server/cryptoEnvelope';
 import { getDb, initDatabaseSchema, seedDatabaseIfEmpty } from './server/db';
 import { verifyDatabaseSchemaReady } from './server/migrations';
@@ -24,10 +23,11 @@ export function shouldAutoMigrateOnStartup(): boolean {
 }
 
 async function startServer() {
-  // Fail-fast on invalid/missing production secrets & storage/encryption config
+  // Fail-fast on invalid/missing production secrets & storage/encryption/ClamAV TLS config
   resolveSessionSecret();
   getStorageConfig();
   getMasterKeyRing();
+  getClamavConfig();
 
   if (shouldAutoMigrateOnStartup()) {
     await initDatabaseSchema();
@@ -50,6 +50,7 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
