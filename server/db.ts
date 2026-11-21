@@ -65,15 +65,25 @@ function toSqliteParam(val: unknown): SQLInputValue {
   return String(val);
 }
 
+function normalizeSqliteRow<T>(row: Record<string, unknown> | undefined): T | null {
+  if (!row) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = v;
+  }
+  return out as T;
+}
+
 function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
   const client: DbClient = {
     dialect: 'sqlite',
     async queryAll<T>(sql: string, params: unknown[] = []): Promise<T[]> {
-      return sqliteDb.prepare(sql).all(...params.map(toSqliteParam)) as T[];
+      const rows = sqliteDb.prepare(sql).all(...params.map(toSqliteParam)) as Record<string, unknown>[];
+      return rows.map((r) => normalizeSqliteRow<T>(r)!);
     },
     async queryOne<T>(sql: string, params: unknown[] = []): Promise<T | null> {
-      const row = sqliteDb.prepare(sql).get(...params.map(toSqliteParam)) as T | undefined;
-      return row ?? null;
+      const row = sqliteDb.prepare(sql).get(...params.map(toSqliteParam)) as Record<string, unknown> | undefined;
+      return normalizeSqliteRow<T>(row);
     },
     async execute(sql: string, params: unknown[] = []): Promise<{ rowCount: number }> {
       const res = sqliteDb.prepare(sql).run(...params.map(toSqliteParam));

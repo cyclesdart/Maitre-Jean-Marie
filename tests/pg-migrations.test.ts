@@ -71,6 +71,7 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     testDatabaseUrl: testPgUrl,
     prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
     stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
+    migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
   });
 
   if (!process.env.SESSION_SECRET) {

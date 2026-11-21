@@ -1076,4 +1076,72 @@ test('21. Dev sentinel sanitization, ClamAV timeout fail-closed & Netlify Functi
   }
 });
 
+test('22. SQLite adapter normalizes rows to Object.prototype for PostgreSQL parity and assert.deepStrictEqual', async () => {
+  const parityDbPath = path.join(TEST_ROOT, 'sqlite-row-parity.db');
+  const parityDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: parityDbPath });
+  try {
+    await parityDb.execRaw(`
+      CREATE TABLE row_parity_check (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
+        note TEXT
+      );
+    `);
+    await parityDb.execute(
+      'INSERT INTO row_parity_check (id, email, password_hash, attempts, note) VALUES (?, ?, ?, ?, ?)',
+      ['u-1', 'alpha@exemple.gp', '$argon2id$hash1', 0, null]
+    );
+    await parityDb.execute(
+      'INSERT INTO row_parity_check (id, email, password_hash, attempts, note) VALUES (?, ?, ?, ?, ?)',
+      ['u-2', 'beta@exemple.mq', '$argon2id$hash2', 2, 'ok']
+    );
+
+    const rows = await parityDb.queryAll<{
+      id: string;
+      email: string;
+      password_hash: string;
+      attempts: number;
+      note: string | null;
+    }>('SELECT id, email, password_hash, attempts, note FROM row_parity_check ORDER BY id ASC');
+
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(Object.getPrototypeOf(row), Object.prototype);
+      assert.equal(typeof row.hasOwnProperty, 'function');
+      assert.deepEqual(Object.keys(row), ['id', 'email', 'password_hash', 'attempts', 'note']);
+    }
+
+    assert.deepStrictEqual(rows, [
+      { id: 'u-1', email: 'alpha@exemple.gp', password_hash: '$argon2id$hash1', attempts: 0, note: null },
+      { id: 'u-2', email: 'beta@exemple.mq', password_hash: '$argon2id$hash2', attempts: 2, note: 'ok' },
+    ]);
+
+    const one = await parityDb.queryOne<{
+      id: string;
+      email: string;
+      password_hash: string;
+      attempts: number;
+      note: string | null;
+    }>('SELECT id, email, password_hash, attempts, note FROM row_parity_check WHERE id = ?', ['u-2']);
+
+    assert.ok(one);
+    assert.equal(Object.getPrototypeOf(one), Object.prototype);
+    assert.deepEqual(Object.keys(one), ['id', 'email', 'password_hash', 'attempts', 'note']);
+    assert.deepStrictEqual(one, {
+      id: 'u-2',
+      email: 'beta@exemple.mq',
+      password_hash: '$argon2id$hash2',
+      attempts: 2,
+      note: 'ok',
+    });
+
+    const missing = await parityDb.queryOne('SELECT id FROM row_parity_check WHERE id = ?', ['does-not-exist']);
+    assert.equal(missing, null);
+  } finally {
+    await parityDb.close();
+  }
+});
+
 
