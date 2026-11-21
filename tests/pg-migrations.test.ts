@@ -105,6 +105,16 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     const upReapplied = await runMigrationsUp(pgDb);
     assert.deepEqual(upReapplied.applied, ['001', '002']);
 
+    // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
+    const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
+    try {
+      const [c1, c2] = await Promise.all([runMigrationsUp(pgDb), runMigrationsUp(pgDbConcurrent)]);
+      assert.deepEqual(c1.applied, []);
+      assert.deepEqual(c2.applied, []);
+    } finally {
+      await pgDbConcurrent.close();
+    }
+
     const status = await getMigrationStatus(pgDb);
     assert.equal(status.dialect, 'postgres');
     assert.equal(status.pending.length, 0);
@@ -112,6 +122,15 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     const readiness = await verifyDatabaseSchemaReady(pgDb);
     assert.equal(readiness.ready, true);
     assert.equal(readiness.pending.length, 0);
+
+    // 4c. Verify all 32 application tables + schema_migrations exist in public schema
+    const tableRows = await pgDb.queryAll<{ table_name: string }>(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+    );
+    const presentTables = new Set(tableRows.map((r) => r.table_name));
+    for (const expectedTable of [...TABLE_COPY_ORDER, 'schema_migrations']) {
+      assert.ok(presentTables.has(expectedTable), `Table attendue manquante dans PostgreSQL : ${expectedTable}`);
+    }
 
     // 5. Verify all 24 performance indexes exist
     const idxRows = await pgDb.queryAll<{ indexname: string }>(

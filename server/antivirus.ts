@@ -1,5 +1,8 @@
+import fs from 'node:fs';
 import net from 'node:net';
-import { getClamavConfig, type ClamavConfig } from './config';
+import path from 'node:path';
+import tls from 'node:tls';
+import { getClamavConfig, isStrictSecurityEnv, type ClamavConfig } from './config';
 
 export class AntivirusUnavailableError extends Error {
   constructor(message: string) {
@@ -17,12 +20,43 @@ export interface AntivirusScanResult {
   rawResponse: string;
 }
 
-function connectClamav(cfg: ClamavConfig): net.Socket {
+function loadPemMaterial(inlineValue?: string, filePath?: string, label = 'PEM'): string | undefined {
+  if (inlineValue?.trim()) {
+    return inlineValue.trim().replace(/\\n/g, '\n');
+  }
+  if (filePath?.trim()) {
+    const resolved = path.resolve(filePath.trim());
+    if (!fs.existsSync(resolved)) {
+      throw new AntivirusUnavailableError(`Fichier ${label} ClamAV introuvable : ${resolved}`);
+    }
+    return fs.readFileSync(resolved, 'utf8');
+  }
+  return undefined;
+}
+
+function connectClamav(cfg: ClamavConfig): { socket: net.Socket | tls.TLSSocket; readyEvent: 'connect' | 'secureConnect' } {
   if (cfg.socketPath) {
-    return net.createConnection({ path: cfg.socketPath });
+    return { socket: net.createConnection({ path: cfg.socketPath }), readyEvent: 'connect' };
   }
   if (cfg.host) {
-    return net.createConnection({ host: cfg.host, port: cfg.port });
+    if (cfg.tls) {
+      const ca = loadPemMaterial(cfg.tlsCa, cfg.tlsCaPath, 'CA TLS');
+      const cert = loadPemMaterial(cfg.tlsCert, undefined, 'certificat client');
+      const key = loadPemMaterial(cfg.tlsKey, undefined, 'clé privée client');
+      const rejectUnauthorized = isStrictSecurityEnv() ? true : cfg.tlsRejectUnauthorized !== false;
+      const socket = tls.connect({
+        host: cfg.host,
+        port: cfg.port,
+        servername: cfg.tlsServername || cfg.host,
+        ca,
+        cert,
+        key,
+        rejectUnauthorized,
+        minVersion: 'TLSv1.2',
+      });
+      return { socket, readyEvent: 'secureConnect' };
+    }
+    return { socket: net.createConnection({ host: cfg.host, port: cfg.port }), readyEvent: 'connect' };
   }
   throw new AntivirusUnavailableError(
     'Service antivirus ClamAV non configuré (CLAMAV_HOST/CLAMAV_PORT ou CLAMAV_SOCKET requis).'
@@ -35,14 +69,21 @@ export async function pingClamav(overrideConfig?: ClamavConfig): Promise<{ ok: b
     return { ok: false, detail: 'ClamAV non configuré (CLAMAV_HOST / CLAMAV_SOCKET absent).' };
   }
   return new Promise((resolve) => {
-    const socket = connectClamav(cfg);
+    let conn: { socket: net.Socket | tls.TLSSocket; readyEvent: 'connect' | 'secureConnect' };
+    try {
+      conn = connectClamav(cfg);
+    } catch (err) {
+      resolve({ ok: false, detail: err instanceof Error ? err.message : 'Erreur connexion ClamAV' });
+      return;
+    }
+    const { socket, readyEvent } = conn;
     let data = '';
     const timer = setTimeout(() => {
       socket.destroy();
       resolve({ ok: false, detail: 'Délai dépassé lors du PING ClamAV.' });
     }, Math.min(cfg.timeoutMs, 3000));
 
-    socket.on('connect', () => {
+    socket.on(readyEvent, () => {
       socket.write('zPING\0');
     });
     socket.on('data', (chunk) => {
@@ -50,7 +91,7 @@ export async function pingClamav(overrideConfig?: ClamavConfig): Promise<{ ok: b
       if (data.includes('PONG')) {
         clearTimeout(timer);
         socket.end();
-        resolve({ ok: true, detail: 'clamd PONG' });
+        resolve({ ok: true, detail: cfg.tls ? 'clamd PONG (TLS)' : 'clamd PONG' });
       }
     });
     socket.on('error', (err) => {
@@ -61,7 +102,7 @@ export async function pingClamav(overrideConfig?: ClamavConfig): Promise<{ ok: b
 }
 
 /**
- * Scans a buffer with ClamAV `clamd` via `zINSTREAM`.
+ * Scans a buffer with ClamAV `clamd` via `zINSTREAM` (TCP, TLS/mTLS gateway, or Unix socket).
  * STRICT FAIL-CLOSED POLICY:
  * - Throws AntivirusUnavailableError if daemon is unconfigured, unreachable, times out, or returns an unexpected response.
  * - Returns { clean: false, infected: true, signature } on `FOUND`.
@@ -79,7 +120,14 @@ export async function scanBufferWithClamav(
   }
 
   return new Promise((resolve, reject) => {
-    const socket = connectClamav(cfg);
+    let conn: { socket: net.Socket | tls.TLSSocket; readyEvent: 'connect' | 'secureConnect' };
+    try {
+      conn = connectClamav(cfg);
+    } catch (err) {
+      reject(err instanceof AntivirusUnavailableError ? err : new AntivirusUnavailableError(String(err)));
+      return;
+    }
+    const { socket, readyEvent } = conn;
     const chunks: Buffer[] = [];
     let settled = false;
 
@@ -99,7 +147,7 @@ export async function scanBufferWithClamav(
       fail(new AntivirusUnavailableError(`Service antivirus ClamAV indisponible (${err.message}). Dépôt refusé.`));
     });
 
-    socket.on('connect', () => {
+    socket.on(readyEvent, () => {
       try {
         socket.write('zINSTREAM\0');
         const chunkSize = 64 * 1024;

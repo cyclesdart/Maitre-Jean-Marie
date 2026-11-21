@@ -33,6 +33,26 @@ export function isStrictSecurityEnv(overrideEnv?: RuntimeEnv): boolean {
   );
 }
 
+const DEV_UNSET_SENTINELS = new Set(['fasle', 'false', 'null', 'undefined', 'none', 'unset']);
+
+export function sanitizeOptionalEnvInDev(raw: string | undefined, opts?: { strict?: boolean; env?: RuntimeEnv }): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const env = opts?.env ?? getRuntimeEnv();
+  const strict = opts?.strict ?? isStrictSecurityEnv(opts?.env);
+  if (!strict && env === 'development' && DEV_UNSET_SENTINELS.has(trimmed.toLowerCase())) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number, min = 1): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.trunc(num));
+}
+
 const KNOWN_WEAK_SECRETS = new Set([
   'm432hz-patrimoine-local-secret-2026',
   'replace_with_at_least_32_chars_random_hex_secret',
@@ -67,7 +87,8 @@ export function validateSessionSecretStrength(secret: string | undefined): { val
 export function resolveSessionSecret(opts?: { nodeEnv?: RuntimeEnv; secret?: string; devKeyFile?: string }): string {
   const env = opts?.nodeEnv ?? getRuntimeEnv();
   const strict = opts?.nodeEnv ? opts.nodeEnv === 'production' : isStrictSecurityEnv();
-  const explicitSecret = opts?.secret !== undefined ? opts.secret : process.env.SESSION_SECRET;
+  const explicitSecret =
+    opts?.secret !== undefined ? opts.secret : sanitizeOptionalEnvInDev(process.env.SESSION_SECRET, { strict, env });
 
   if (explicitSecret !== undefined && explicitSecret.trim() !== '') {
     const check = validateSessionSecretStrength(explicitSecret);
@@ -128,6 +149,7 @@ export function assertSafeTestDatabaseTarget(params: {
   testDatabaseUrl?: string;
   prodDatabaseUrl?: string;
   stagingDatabaseUrl?: string;
+  migrationDatabaseUrl?: string;
   sqlitePath?: string;
 }): void {
   if (params.nodeEnv !== 'test') return;
@@ -139,6 +161,9 @@ export function assertSafeTestDatabaseTarget(params: {
     }
     if (params.stagingDatabaseUrl && trimmedTest === params.stagingDatabaseUrl.trim()) {
       throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers la base de staging.');
+    }
+    if (params.migrationDatabaseUrl && trimmedTest === params.migrationDatabaseUrl.trim()) {
+      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL pointe vers MIGRATION_DATABASE_URL.');
     }
 
     let targetWithoutPassword = trimmedTest;
@@ -194,6 +219,8 @@ export function getDatabaseTargetConfig(): DatabaseTargetConfig {
         nodeEnv: env,
         testDatabaseUrl: testPg,
         prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
+        stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
+        migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
       });
       return { dialect: 'postgres', connectionString: testPg };
     }
@@ -225,11 +252,12 @@ export interface StorageConfig {
 export function getStorageConfig(): StorageConfig {
   const env = getRuntimeEnv();
   const strict = isStrictSecurityEnv() && env !== 'test';
-  const requested = (process.env.STORAGE_BACKEND || (strict ? 's3' : 'local-encrypted')).toLowerCase();
-  const bucket = process.env.S3_BUCKET?.trim();
-  const region = process.env.S3_REGION?.trim() || 'eu-west-3';
-  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim();
-  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY?.trim();
+  const requestedRaw = sanitizeOptionalEnvInDev(process.env.STORAGE_BACKEND, { strict, env });
+  const requested = (requestedRaw || (strict ? 's3' : 'local-encrypted')).toLowerCase();
+  const bucket = sanitizeOptionalEnvInDev(process.env.S3_BUCKET, { strict, env });
+  const region = sanitizeOptionalEnvInDev(process.env.S3_REGION, { strict, env }) || 'eu-west-3';
+  const accessKeyId = sanitizeOptionalEnvInDev(process.env.S3_ACCESS_KEY_ID, { strict, env });
+  const secretAccessKey = sanitizeOptionalEnvInDev(process.env.S3_SECRET_ACCESS_KEY, { strict, env });
 
   if (strict) {
     if (requested !== 's3') {
@@ -247,7 +275,7 @@ export function getStorageConfig(): StorageConfig {
       backend: 's3',
       s3Bucket: bucket,
       s3Region: region,
-      s3Endpoint: process.env.S3_ENDPOINT?.trim() || undefined,
+      s3Endpoint: sanitizeOptionalEnvInDev(process.env.S3_ENDPOINT, { strict, env }),
       s3ForcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true',
       s3AccessKeyId: accessKeyId,
       s3SecretAccessKey: secretAccessKey,
@@ -257,7 +285,9 @@ export function getStorageConfig(): StorageConfig {
 
   return {
     backend: 'local-encrypted',
-    localEncryptedDir: process.env.LOCAL_ENCRYPTED_DIR?.trim() || path.resolve(process.cwd(), 'uploads', 'encrypted'),
+    localEncryptedDir:
+      sanitizeOptionalEnvInDev(process.env.LOCAL_ENCRYPTED_DIR, { strict, env }) ||
+      path.resolve(process.cwd(), 'uploads', 'encrypted'),
   };
 }
 
@@ -267,15 +297,42 @@ export interface ClamavConfig {
   port: number;
   socketPath?: string;
   timeoutMs: number;
+  tls?: boolean;
+  tlsCa?: string;
+  tlsCaPath?: string;
+  tlsCert?: string;
+  tlsKey?: string;
+  tlsServername?: string;
+  tlsRejectUnauthorized?: boolean;
 }
 
 export function getClamavConfig(): ClamavConfig {
-  const socketPath = process.env.CLAMAV_SOCKET?.trim() || undefined;
-  const host = process.env.CLAMAV_HOST?.trim() || undefined;
-  const port = Number(process.env.CLAMAV_PORT || 3310);
-  const timeoutMs = Number(process.env.CLAMAV_TIMEOUT_MS || 15000);
+  const socketPath = sanitizeOptionalEnvInDev(process.env.CLAMAV_SOCKET);
+  const host = sanitizeOptionalEnvInDev(process.env.CLAMAV_HOST);
+  const port = parsePositiveIntEnv(process.env.CLAMAV_PORT, 3310, 1);
+  const timeoutMs = parsePositiveIntEnv(process.env.CLAMAV_TIMEOUT_MS, 15000, 100);
+  const tls = process.env.CLAMAV_TLS === 'true';
+  const tlsCa = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CA);
+  const tlsCaPath = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CA_PATH);
+  const tlsCert = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_CERT);
+  const tlsKey = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_KEY);
+  const tlsServername = sanitizeOptionalEnvInDev(process.env.CLAMAV_TLS_SERVERNAME);
+  const tlsRejectUnauthorized = isStrictSecurityEnv() ? true : process.env.CLAMAV_TLS_REJECT_UNAUTHORIZED !== 'false';
   const configured = Boolean(socketPath || (host && Number.isFinite(port) && port > 0));
-  return { configured, host, port, socketPath, timeoutMs };
+  return {
+    configured,
+    host,
+    port,
+    socketPath,
+    timeoutMs,
+    tls,
+    tlsCa,
+    tlsCaPath,
+    tlsCert,
+    tlsKey,
+    tlsServername,
+    tlsRejectUnauthorized,
+  };
 }
 
 export interface AiQuotaConfig {
@@ -287,10 +344,10 @@ export interface AiQuotaConfig {
 
 export function getAiQuotaConfig(): AiQuotaConfig {
   return {
-    dailyUserLimit: Math.max(1, Number(process.env.AI_DAILY_QUOTA_USER || 30)),
-    monthlyUserLimit: Math.max(1, Number(process.env.AI_MONTHLY_QUOTA_USER || 300)),
-    dailyAnonLimit: Math.max(1, Number(process.env.AI_DAILY_QUOTA_ANON || 10)),
-    dailyUserTokenCap: Math.max(1000, Number(process.env.AI_DAILY_TOKEN_CAP_USER || 250000)),
+    dailyUserLimit: parsePositiveIntEnv(process.env.AI_DAILY_QUOTA_USER, 30, 1),
+    monthlyUserLimit: parsePositiveIntEnv(process.env.AI_MONTHLY_QUOTA_USER, 300, 1),
+    dailyAnonLimit: parsePositiveIntEnv(process.env.AI_DAILY_QUOTA_ANON, 10, 1),
+    dailyUserTokenCap: parsePositiveIntEnv(process.env.AI_DAILY_TOKEN_CAP_USER, 250000, 1000),
   };
 }
 
@@ -303,7 +360,7 @@ export function getRgpdRetentionConfig(): RgpdRetentionConfig {
   const rawYears = Number(process.env.RGPD_LEGAL_HOLD_YEARS || 5);
   const legalHoldYears = Number.isFinite(rawYears) ? Math.min(30, Math.max(1, Math.trunc(rawYears))) : 5;
   const legalHoldBasis =
-    process.env.RGPD_LEGAL_HOLD_BASIS?.trim() ||
+    sanitizeOptionalEnvInDev(process.env.RGPD_LEGAL_HOLD_BASIS) ||
     'Article 17(3)(b) et (e) du RGPD — obligation légale et constatation, exercice ou défense de droits en justice (dossiers déjà transmis à un officier public ou notaire).';
   return { legalHoldYears, legalHoldBasis };
 }

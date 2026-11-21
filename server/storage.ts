@@ -19,7 +19,10 @@ export interface StoredObjectRef {
 
 function sanitizeStorageError(action: string, key: string, err: unknown): Error {
   const rawMsg = err instanceof Error ? err.message : String(err || 'Erreur inconnue');
-  return new Error(`Erreur stockage objet (${action} / ${key}) : ${rawMsg}`);
+  const redacted = rawMsg
+    .replace(/([?&](?:X-Amz-Credential|X-Amz-Signature|X-Amz-Security-Token|AWSAccessKeyId|Signature)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(SCW[A-Z0-9]{12,}|AKIA[A-Z0-9]{12,})/g, '[REDACTED_KEY]');
+  return new Error(`Erreur stockage objet (${action} / ${key}) : ${redacted}`);
 }
 
 function buildS3Client(cfg: StorageConfig): S3Client {

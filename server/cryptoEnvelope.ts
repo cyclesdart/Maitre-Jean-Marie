@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getRuntimeEnv, isStrictSecurityEnv } from './config';
+import { getRuntimeEnv, isStrictSecurityEnv, sanitizeOptionalEnvInDev } from './config';
 
 export const ENVELOPE_ALGORITHM = 'aes-256-gcm';
 
@@ -34,8 +34,9 @@ function parseKeyMaterial(raw: string): Buffer {
 export function getMasterKeyRing(): { activeKeyId: string; keys: Map<string, Buffer> } {
   const env = getRuntimeEnv();
   const strict = isStrictSecurityEnv() && env !== 'test';
-  const activeKeyId = process.env.DOC_ENCRYPTION_KEY_ID?.trim() || 'kek-2026-v1';
-  const rawMaster = process.env.DOC_ENCRYPTION_MASTER_KEY?.trim();
+  const activeKeyId =
+    sanitizeOptionalEnvInDev(process.env.DOC_ENCRYPTION_KEY_ID, { strict, env }) || 'kek-2026-v1';
+  const rawMaster = sanitizeOptionalEnvInDev(process.env.DOC_ENCRYPTION_MASTER_KEY, { strict, env });
   const keys = new Map<string, Buffer>();
 
   if (rawMaster && !/^replace_with_/i.test(rawMaster)) {
@@ -67,7 +68,7 @@ export function getMasterKeyRing(): { activeKeyId: string; keys: Map<string, Buf
     keys.set(activeKeyId, cachedDevMasterKey);
   }
 
-  const previousJson = process.env.DOC_ENCRYPTION_PREVIOUS_KEYS?.trim();
+  const previousJson = sanitizeOptionalEnvInDev(process.env.DOC_ENCRYPTION_PREVIOUS_KEYS, { strict, env });
   if (previousJson && previousJson !== '{}') {
     let parsed: Record<string, string>;
     try {

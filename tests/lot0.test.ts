@@ -27,14 +27,19 @@ process.env.AI_DAILY_QUOTA_ANON = '2';
 
 import {
   assertSafeTestDatabaseTarget,
+  getClamavConfig,
   getDatabaseTargetConfig,
   getRgpdRetentionConfig,
   getStorageConfig,
   isDemoAuthEnabled,
   isStrictSecurityEnv,
   resolveSessionSecret,
+  sanitizeOptionalEnvInDev,
   validateSessionSecretStrength,
 } from '../server/config';
+import { scanBufferWithClamav } from '../server/antivirus';
+import { handler as netlifyApiHandler } from '../netlify/functions/api';
+import type { HandlerContext, HandlerEvent } from '@netlify/functions';
 import { decryptDocumentBuffer, encryptDocumentBuffer, getMasterKeyRing, rewrapDocumentDek } from '../server/cryptoEnvelope';
 import {
   buildPgPoolConfig,
@@ -999,4 +1004,76 @@ test('20. Migration advisory lock uses single dedicated session, blocks :6543 tr
     await readyDb.close();
   }
 });
+
+test('21. Dev sentinel sanitization, ClamAV timeout fail-closed & Netlify Functions Express adapter routing', async () => {
+  // 1. Sentinel strings ignored ONLY in non-strict development; never in production or test
+  assert.equal(sanitizeOptionalEnvInDev('fasle', { strict: false, env: 'development' }), undefined);
+  assert.equal(sanitizeOptionalEnvInDev('false', { strict: false, env: 'development' }), undefined);
+  assert.equal(sanitizeOptionalEnvInDev('fasle', { strict: true, env: 'production' }), 'fasle');
+  assert.equal(sanitizeOptionalEnvInDev('fasle', { strict: false, env: 'test' }), 'fasle');
+
+  // 2. ClamAV TLS config parsing & silent socket timeout (fail-closed)
+  const prevHost = process.env.CLAMAV_HOST;
+  const prevTls = process.env.CLAMAV_TLS;
+  process.env.CLAMAV_HOST = 'clamav.exemple.fr';
+  process.env.CLAMAV_TLS = 'true';
+  try {
+    const clamCfg = getClamavConfig();
+    assert.equal(clamCfg.configured, true);
+    assert.equal(clamCfg.tls, true);
+    assert.equal(clamCfg.tlsRejectUnauthorized, true);
+  } finally {
+    if (prevHost === undefined) delete process.env.CLAMAV_HOST;
+    else process.env.CLAMAV_HOST = prevHost;
+    if (prevTls === undefined) delete process.env.CLAMAV_TLS;
+    else process.env.CLAMAV_TLS = prevTls;
+  }
+
+  const silentSockets = new Set<net.Socket>();
+  const silentClamd = net.createServer((sock) => {
+    silentSockets.add(sock);
+    sock.on('close', () => silentSockets.delete(sock));
+  });
+  await new Promise<void>((resolve) => silentClamd.listen(0, '127.0.0.1', () => resolve()));
+  const silentPort = (silentClamd.address() as net.AddressInfo).port;
+  try {
+    await assert.rejects(
+      scanBufferWithClamav(Buffer.from('%PDF-1.4\n%%EOF\n'), {
+        configured: true,
+        host: '127.0.0.1',
+        port: silentPort,
+        timeoutMs: 120,
+      }),
+      /interrompue|fail-closed/i
+    );
+  } finally {
+    for (const sock of silentSockets) sock.destroy();
+    await new Promise<void>((resolve) => silentClamd.close(() => resolve()));
+  }
+
+  // 3. Netlify Functions Express handler path normalization & /api/v1/health execution
+  const makeEvent = (rawPath: string): HandlerEvent => ({
+    rawUrl: `https://staging.patrimoine.example.fr${rawPath}`,
+    rawQuery: '',
+    path: rawPath,
+    httpMethod: 'GET',
+    headers: { host: 'staging.patrimoine.example.fr' },
+    multiValueHeaders: {},
+    queryStringParameters: null,
+    multiValueQueryStringParameters: null,
+    body: null,
+    isBase64Encoded: false,
+  });
+  const ctx = {} as HandlerContext;
+
+  for (const testPath of ['/api/v1/health', '/.netlify/functions/api/v1/health', '/.netlify/functions/api/api/v1/health']) {
+    const resp = await netlifyApiHandler(makeEvent(testPath), ctx);
+    assert.ok(resp);
+    assert.equal(resp.statusCode, 200, `Path ${testPath} should return 200`);
+    const parsed = JSON.parse(resp.body || '{}') as { ok?: boolean; db?: boolean };
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.db, true);
+  }
+});
+
 

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from '../server/antivirus';
 import { getClamavConfig } from '../server/config';
 
@@ -39,4 +40,19 @@ test('ClamAV LOT 0-BIS: PING, clean PDF, EICAR detection & fail-closed behavior 
     scanBufferWithClamav(cleanPdf, { configured: true, host: '127.0.0.1', port: 1, timeoutMs: 1000 }),
     AntivirusUnavailableError
   );
+
+  // 5. Timeout against non-responding socket fails closed
+  const silentServer = net.createServer(() => {
+    // Intentionally keep socket open without responding to verify timeout fail-closed
+  });
+  await new Promise<void>((resolve) => silentServer.listen(0, '127.0.0.1', () => resolve()));
+  const silentPort = (silentServer.address() as net.AddressInfo).port;
+  try {
+    await assert.rejects(
+      scanBufferWithClamav(cleanPdf, { configured: true, host: '127.0.0.1', port: silentPort, timeoutMs: 150 }),
+      /interrompue|fail-closed/i
+    );
+  } finally {
+    await new Promise<void>((resolve) => silentServer.close(() => resolve()));
+  }
 });

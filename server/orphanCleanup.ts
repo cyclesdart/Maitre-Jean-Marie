@@ -24,7 +24,8 @@ export async function runControlledOrphanCleanup(options?: {
   storageConfig?: StorageConfig;
 }): Promise<OrphanCleanupReport> {
   const dryRun = Boolean(options?.dryRun);
-  const graceHours = Math.max(0, Number(options?.graceHours ?? process.env.ORPHAN_GRACE_HOURS ?? 24));
+  const rawGrace = Number(options?.graceHours ?? process.env.ORPHAN_GRACE_HOURS ?? 24);
+  const graceHours = Number.isFinite(rawGrace) ? Math.max(0, rawGrace) : 24;
   const db = getDb();
   const cfg = options?.storageConfig ?? getStorageConfig();
 
