@@ -85,7 +85,7 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       let message = typeof candidate?.message === 'string' ? candidate.message : 'Erreur PostgreSQL inconnue';
       if (testPgUrl) message = message.split(testPgUrl).join('[TEST_DATABASE_URL REDACTED]');
       message = message.replace(/(postgres(?:ql)?:\/\/[^\s]+)/gi, '[DATABASE_URL REDACTED]');
-      throw new Error(`Connexion PostgreSQL lrp-test impossible (\${code}) : \${message}`);
+      throw new Error(`Connexion PostgreSQL lrp-test impossible (${code}) : ${message}`);
     }
     await verifyPgServerTestTargetIdentity(pgDb, testPgUrl);
 
