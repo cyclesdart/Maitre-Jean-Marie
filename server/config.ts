@@ -517,6 +517,12 @@ export function assertSafeMigrationTarget(params: {
       }
     }
 
+    // A production rollback is forbidden independently of whether the production
+    // project ref has been configured; fail closed with the destructive-action reason.
+    if (params.action === 'down' && appEnv === 'production') {
+      throw new Error('GARDE-FOU MIGRATION : migrate:down est strictement interdit sur la base de production.');
+    }
+
     if (appEnv === 'production') {
       const prodRef = (process.env.PRODUCTION_SUPABASE_REF || '').trim().toLowerCase();
       if (!prodRef || prodRef === KNOWN_STAGING_SUPABASE_REF || prodRef === AUTHORIZED_TEST_SUPABASE_REF) {
@@ -531,7 +537,7 @@ export function assertSafeMigrationTarget(params: {
 
     if (params.action === 'down') {
       const prodRef = process.env.PRODUCTION_SUPABASE_REF?.trim().toLowerCase();
-      if (appEnv === 'production' || (prodRef && identity.supabaseProjectRef === prodRef)) {
+      if (prodRef && identity.supabaseProjectRef === prodRef) {
         throw new Error('GARDE-FOU MIGRATION : migrate:down est strictement interdit sur la base de production.');
       }
       const allowStagingRollback = params.allowStagingRollback ?? process.env.ALLOW_STAGING_ROLLBACK === 'true';
