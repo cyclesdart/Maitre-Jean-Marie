@@ -304,22 +304,22 @@ test('4, 5 & 6. Test DB isolation guard, migrations up->down->up, PG placeholder
   const migDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: migDbPath });
   try {
     const up1 = await runMigrationsUp(migDb);
-    assert.deepEqual(up1.applied, ['001', '002']);
+    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005']);
 
     const upAgain = await runMigrationsUp(migDb);
     assert.deepEqual(upAgain.applied, []);
-    assert.deepEqual(upAgain.skipped, ['001', '002']);
+    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005']);
 
     const down = await rollbackLastMigration(migDb);
-    assert.equal(down.rolledBack, '002');
+    assert.equal(down.rolledBack, '005');
 
     const up2 = await runMigrationsUp(migDb);
-    assert.deepEqual(up2.applied, ['002']);
+    assert.deepEqual(up2.applied, ['005']);
 
     const indexes = await migDb.queryAll<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
     );
-    assert.ok(indexes.length >= 20);
+    assert.ok(indexes.length >= 29);
   } finally {
     await migDb.close();
   }
@@ -561,13 +561,40 @@ test('13 & 14. Incomplete transmission blocking & VENTE RÉALISÉE verifiable sa
   );
   assert.equal(badSale.status, 422);
 
-  // User declaration moves saleValidationState -> JUSTIFIED without prematurely marking VENTE RÉALISÉE
+  // Regex-only without HUMAN_VALIDATED proof document MUST be rejected for VENTE RÉALISÉE (422)
+  const regexOnlySale = await apiJson(
+    'PATCH',
+    '/api/v1/transmissions/trans-001/status',
+    {
+      status: 'VENTE RÉALISÉE',
+      saleProofType: 'ATTESTATION_NOTARIALE',
+      saleProofReference: 'NOT-69006-2026-8841',
+    },
+    facToken
+  );
+  assert.equal(regexOnlySale.status, 422);
+
+  // Text-only sale declaration without proofDocumentId stays at DECLARED (never JUSTIFIED)
+  const declTextOnly = await apiJson(
+    'POST',
+    '/api/v1/transmissions/trans-001/sale-declaration',
+    {
+      proofType: 'ATTESTATION_NOTARIALE',
+      proofReference: 'NOT-69006-2026-8841',
+    },
+    facToken
+  );
+  assert.equal(declTextOnly.status, 200);
+  assert.equal(declTextOnly.data.saleValidationState, 'DECLARED');
+
+  // Sale declaration WITH HUMAN_VALIDATED document moves saleValidationState -> JUSTIFIED without marking VENTE RÉALISÉE
   const declRes = await apiJson(
     'POST',
     '/api/v1/transmissions/trans-001/sale-declaration',
     {
       proofType: 'ATTESTATION_NOTARIALE',
       proofReference: 'NOT-69006-2026-8841',
+      proofDocumentId: 'doc-302',
     },
     facToken
   );
@@ -594,7 +621,7 @@ test('13 & 14. Incomplete transmission blocking & VENTE RÉALISÉE verifiable sa
   );
   assert.deepEqual(
     historyRows.map((r) => r.stage),
-    ['REJECTED', 'JUSTIFIED', 'VALIDATED']
+    ['REJECTED', 'REJECTED', 'DECLARED', 'JUSTIFIED', 'VALIDATED']
   );
 });
 
@@ -764,7 +791,7 @@ test('17. Sensitive business logic RBAC, quarantined doc blocking, and sale_proo
   const decl = await apiJson(
     'POST',
     '/api/v1/transmissions/trans-rbac-1/sale-declaration',
-    { proofType: 'ATTESTATION_NOTARIALE', proofReference: 'NOT-971-2026-9911' },
+    { proofType: 'ATTESTATION_NOTARIALE', proofReference: 'NOT-971-2026-9911', proofDocumentId: 'doc-101' },
     nadiaToken
   );
   assert.equal(decl.status, 200);
@@ -935,7 +962,8 @@ test('19. Supabase Supavisor pool tuning, TLS strictness, CA preservation & test
 
 test('20. Migration advisory lock uses single dedicated session, blocks :6543 transaction pooler, verifyDatabaseSchemaReady & TABLE_COPY_ORDER includes tasks', async () => {
   assert.ok(TABLE_COPY_ORDER.includes('tasks'), 'TABLE_COPY_ORDER must include tasks table');
-  assert.equal(TABLE_COPY_ORDER.length, 32, 'TABLE_COPY_ORDER must cover all 32 application tables');
+  assert.ok(TABLE_COPY_ORDER.includes('case_assignments'), 'TABLE_COPY_ORDER must include case_assignments table');
+  assert.equal(TABLE_COPY_ORDER.length, 34, 'TABLE_COPY_ORDER must cover all 34 application tables');
 
   // Transaction pooler (:6543) must be refused for DDL migrations + session advisory locks
   const fakeTxPoolerClient: DbClient = {
@@ -1003,7 +1031,7 @@ test('20. Migration advisory lock uses single dedicated session, blocks :6543 tr
     await runMigrationsUp(readyDb);
     const check = await verifyDatabaseSchemaReady(readyDb);
     assert.equal(check.ready, true);
-    assert.equal(check.appliedCount, 2);
+    assert.equal(check.appliedCount, 5);
   } finally {
     await readyDb.close();
   }

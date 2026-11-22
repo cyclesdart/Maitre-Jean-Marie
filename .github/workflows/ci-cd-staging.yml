@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   verify-and-build:
-    name: Install, Typecheck, Unit Tests & Build
+    name: Install, Typecheck, Security & Unit Tests, Build & Docker Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,30 +25,34 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install dependencies
+      - name: Verify lockfile & clean install
         run: npm ci
 
       - name: Typecheck (tsc --noEmit)
         run: npm run lint
 
-      - name: Run isolated unit & security tests (LOT 0)
+      - name: Run isolated unit, workflow & S1-S6 security test suites
         run: npm test
 
-      - name: Build production bundle
+      - name: Build production frontend + Cloud Run server bundle
         run: npm run build
 
-      - name: Upload dist build artifact
+      - name: Verify Cloud Run Docker image build (non-push packaging check)
+        run: docker build --no-cache -t lrp-staging-verify:${{ github.sha }} .
+
+      - name: Upload dist & dist-server build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: netlify-dist
           path: |
             dist/
+            dist-server/
             netlify/
             netlify.toml
           retention-days: 3
 
   pg-integration-tests:
-    name: PostgreSQL Integration Tests (lrp-test)
+    name: PostgreSQL Integration Tests (lrp-test only)
     needs: verify-and-build
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -65,26 +69,34 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify TEST_DATABASE_URL is configured (lrp-test only)
+      - name: Verify TEST_DATABASE_URL & strict project ref guards (lrp-test only)
         env:
           TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+          EXPECTED_TEST_SUPABASE_REF: afugxnknltuphtmhpdwn
         run: |
           if [ -z "$TEST_DATABASE_URL" ]; then
             echo "::error::TEST_DATABASE_URL secret is required to validate real PostgreSQL migrations on lrp-test."
             exit 1
           fi
+          if [ "$EXPECTED_TEST_SUPABASE_REF" != "afugxnknltuphtmhpdwn" ]; then
+            echo "::error::EXPECTED_TEST_SUPABASE_REF must strictly equal afugxnknltuphtmhpdwn."
+            exit 1
+          fi
 
-      - name: Run real PostgreSQL migrations & concurrency tests
+      - name: Run real PostgreSQL migrations, RLS & concurrency tests on lrp-test
         env:
           NODE_ENV: test
           TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+          EXPECTED_TEST_SUPABASE_REF: afugxnknltuphtmhpdwn
+          PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv,${{ vars.PRODUCTION_SUPABASE_REF }}
+          STAGING_MIGRATION_DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
           DATABASE_SSL: 'true'
           DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
         run: npm run test:pg
 
   migrate-and-deploy-staging:
-    name: Migrate Supabase Staging & Deploy Netlify
+    name: Migrate Supabase Staging & Deploy
     needs: [verify-and-build, pg-integration-tests]
     runs-on: ubuntu-latest
     environment: staging
@@ -101,7 +113,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Download built artifact
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
           name: netlify-dist
@@ -110,17 +122,20 @@ jobs:
         env:
           NODE_ENV: production
           APP_ENV: staging
+          STAGING_SUPABASE_REF: viubgqcafpvmbkxprcxv
+          PRODUCTION_SUPABASE_REF: ${{ vars.PRODUCTION_SUPABASE_REF }}
+          PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv,${{ vars.PRODUCTION_SUPABASE_REF }}
           MIGRATION_DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
           DATABASE_SSL: 'true'
           DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
         run: |
           if [ -z "$MIGRATION_DATABASE_URL" ]; then
-            echo "::error::STAGING_MIGRATION_DATABASE_URL secret is required before Netlify deploy."
+            echo "::error::STAGING_MIGRATION_DATABASE_URL secret is required before staging deploy."
             exit 1
           fi
-          npm run migrate:up
-          npm run migrate:status
+          npm run migrate:up:prod
+          npm run migrate:status:prod
 
       - name: Deploy prebuilt dist & Netlify Functions to Staging
         env:

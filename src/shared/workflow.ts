@@ -337,26 +337,54 @@ export function validateSaleProofInput(params: {
   proofType?: string | null;
   proofReference?: string | null;
   proofDocumentValid?: boolean;
-}): { valid: boolean; reason?: string } {
+  externalVerificationNote?: string | null;
+}): {
+  valid: boolean;
+  reason?: string;
+  hasStructuredRef: boolean;
+  hasValidatedDocument: boolean;
+  stage: 'DECLARED' | 'JUSTIFIED';
+} {
   const proofType = params.proofType?.trim() as SaleProofType | undefined;
+  const ref = (params.proofReference || '').trim();
+  const hasStructuredRef = /^[A-Z0-9][A-Z0-9/_-]{7,63}$/i.test(ref) && !/^(test|demo|12345|abcde)/i.test(ref);
+  const hasValidatedDocument = Boolean(params.proofDocumentValid);
+
   if (!proofType || !ALLOWED_SALE_PROOF_TYPES.includes(proofType)) {
     return {
       valid: false,
+      hasStructuredRef,
+      hasValidatedDocument,
+      stage: 'DECLARED',
       reason: `Type de justificatif requis parmi : ${ALLOWED_SALE_PROOF_TYPES.join(', ')}.`,
     };
   }
 
-  const ref = (params.proofReference || '').trim();
-  const hasStructuredRef = /^[A-Z0-9][A-Z0-9/_-]{7,63}$/i.test(ref) && !/^(test|demo|12345|abcde)/i.test(ref);
-  if (!hasStructuredRef && !params.proofDocumentValid) {
+  // Regex reference alone is NEVER sufficient for JUSTIFIED or VENTE RÉALISÉE:
+  // a HUMAN_VALIDATED + antivirus-CLEAN document in the same case is mandatory.
+  if (!hasValidatedDocument) {
     return {
       valid: false,
+      hasStructuredRef,
+      hasValidatedDocument: false,
+      stage: 'DECLARED',
       reason:
-        'Justificatif insuffisant : fournissez une référence notariale/SPF structurée (min. 8 caractères alphanumériques, ex. NOT-971-2026-441) ou un document justificatif validé humainement.',
+        'Justificatif insuffisant : une pièce justificative (attestation notariale, acte ou relevé SPF) scannée CLEAN et validée humainement (HUMAN_VALIDATED) dans le dossier est obligatoire.',
     };
   }
 
-  return { valid: true };
+  if (!hasStructuredRef && !(params.externalVerificationNote && params.externalVerificationNote.trim().length >= 8)) {
+    return {
+      valid: false,
+      hasStructuredRef: false,
+      hasValidatedDocument: true,
+      stage: 'DECLARED',
+      reason:
+        'Justificatif insuffisant : fournissez également une référence notariale/SPF structurée (min. 8 caractères alphanumériques, ex. NOT-971-2026-441) ou une mention de vérification humaine.',
+    };
+  }
+
+  return { valid: true, hasStructuredRef, hasValidatedDocument: true, stage: 'JUSTIFIED' };
 }
 
 export function canTransitionTransmissionStatus(
@@ -378,7 +406,7 @@ export function canTransitionTransmissionStatus(
     return {
       allowed: false,
       reason:
-        'Le statut « VENTE RÉALISÉE » exige une preuve justifiée et validée (référence notariale/SPF structurée ou pièce justificative validée).',
+        'Le statut « VENTE RÉALISÉE » exige une pièce justificative validée humainement (HUMAN_VALIDATED) dans le dossier et une référence vérifiée.',
     };
   }
   return { allowed: true };

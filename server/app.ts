@@ -1,13 +1,13 @@
 import express from 'express';
 import helmet from 'helmet';
-import { getRuntimeEnv } from './config';
+import { getRuntimeEnv, getTrustProxyConfig } from './config';
 import { createApiRouter } from './routes';
 
 export function createConfiguredExpressApp(options?: { isProd?: boolean }): express.Express {
   const isProd = options?.isProd ?? getRuntimeEnv() === 'production';
   const app = express();
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', getTrustProxyConfig());
   app.disable('x-powered-by');
 
   app.use(

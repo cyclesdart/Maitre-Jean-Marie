@@ -1,10 +1,20 @@
 import 'dotenv/config';
+import { assertSafeMigrationTarget } from '../server/config';
 import { createDbAdapter } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp } from '../server/migrations';
 
 async function main() {
   const cmd = (process.argv[2] || 'status').toLowerCase();
+  if (!['up', 'down', 'status'].includes(cmd)) {
+    console.error(`Commande inconnue : ${cmd}. Utilisez 'up', 'down' ou 'status'.`);
+    process.exitCode = 1;
+    return;
+  }
   const migrationUrl = process.env.MIGRATION_DATABASE_URL?.trim();
+  assertSafeMigrationTarget({
+    action: cmd as 'up' | 'down' | 'status',
+    connectionString: migrationUrl || process.env.DATABASE_URL?.trim(),
+  });
   const db = migrationUrl
     ? createDbAdapter({ dialect: 'postgres', connectionString: migrationUrl })
     : createDbAdapter();

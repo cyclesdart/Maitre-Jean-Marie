@@ -11,8 +11,9 @@ import {
   simulateScaleEconomics,
   validateSaleProofInput,
 } from '../src/shared/workflow';
-import { checkAiQuota, recordAiUsage } from './aiQuota';
+import { finalizeAiQuotaReservation, releaseAiQuotaReservation, reserveAiQuotaSlot } from './aiQuota';
 import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from './antivirus';
+import { authorizeCaseAccess, getFacilitatorScope, KNOWN_USER_ROLES } from './authz';
 import { getRgpdRetentionConfig, isDemoAuthEnabled } from './config';
 import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
 import { getDb } from './db';
@@ -59,8 +60,32 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 },
 });
 
+function wrapAsyncHandler(fn: unknown): unknown {
+  if (typeof fn !== 'function') return fn;
+  if (fn.length >= 4) return fn; // Preserve Express error middleware (err, req, res, next)
+  return function wrappedHandler(this: unknown, req: express.Request, res: express.Response, next: express.NextFunction) {
+    try {
+      const result = (fn as express.RequestHandler).call(this, req, res, next) as unknown;
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        (result as Promise<unknown>).catch(next);
+      }
+      return result;
+    } catch (err) {
+      next(err);
+      return undefined;
+    }
+  };
+}
+
 export function createApiRouter(): express.Router {
   const router = express.Router();
+  for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    const orig = router[method].bind(router) as (...args: unknown[]) => express.Router;
+    (router as unknown as Record<string, (...args: unknown[]) => express.Router>)[method] = (
+      pathArg: unknown,
+      ...handlers: unknown[]
+    ) => orig(pathArg, ...handlers.map(wrapAsyncHandler));
+  }
   router.use(express.json({ limit: '2mb' }));
   router.use(rateLimit(180, 60_000, 'api-global'));
 
@@ -173,6 +198,24 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      if (user.disabled_at) {
+        await writeAuditLog({
+          actorUserId: String(user.id),
+          actorRole: String(user.role),
+          action: 'USER_LOGIN_DISABLED_BLOCKED',
+          resourceType: 'user',
+          resourceId: String(user.id),
+          ipAddress: req.ip,
+        });
+        res.status(403).json({ error: 'Ce compte a été désactivé par l’administrateur.' });
+        return;
+      }
+
+      if (!KNOWN_USER_ROLES.has(String(user.role) as UserRole)) {
+        res.status(403).json({ error: 'Rôle utilisateur non autorisé.' });
+        return;
+      }
+
       const lockState = isLoginLocked({ locked_until: user.locked_until ? String(user.locked_until) : null });
       if (lockState.locked) {
         res.setHeader('Retry-After', String(lockState.retryAfterSec ?? 900));
@@ -279,6 +322,10 @@ export function createApiRouter(): express.Router {
     );
     if (!target) {
       res.status(404).json({ error: 'Profil de démonstration introuvable.' });
+      return;
+    }
+    if (target.disabled_at || !KNOWN_USER_ROLES.has(String(target.role) as UserRole)) {
+      res.status(403).json({ error: 'Ce profil de démonstration est désactivé ou non autorisé.' });
       return;
     }
 
@@ -775,8 +822,14 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
-    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
-      res.status(403).json({ error: 'Accès refusé à un dossier tiers.' });
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'read',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé à ce dossier.' });
       return;
     }
     res.json({ case: detail });
@@ -788,8 +841,14 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
-    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
-      res.status(403).json({ error: 'Accès refusé.' });
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'read',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
       return;
     }
     res.json({ readiness: evaluateTransmissionReadiness(detail) });
@@ -804,8 +863,14 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
-    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
-      res.status(403).json({ error: 'Accès refusé.' });
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'read',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
       return;
     }
     res.json({ requirements: detail.requirements });
@@ -818,9 +883,10 @@ export function createApiRouter(): express.Router {
     upload.single('file'),
     async (req: AuthenticatedRequest, res) => {
       let storedObject: { backend: string; key: string } | null = null;
+      let reservedQuotaId: string | undefined;
       try {
         const caseId = String(req.body?.caseId || '');
-        const requirementId = req.body?.requirementId ? String(req.body.requirementId) : null;
+        const requirementId = req.body?.requirementId ? String(req.body.requirementId).trim() : null;
         const file = req.file;
 
         if (!caseId || !file) {
@@ -833,9 +899,39 @@ export function createApiRouter(): express.Router {
           res.status(404).json({ error: 'Dossier introuvable.' });
           return;
         }
-        if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
-          res.status(403).json({ error: 'Accès refusé.' });
+        const authz = await authorizeCaseAccess({
+          actor: req.user!,
+          caseId: detail.id,
+          ownerUserId: detail.ownerUserId,
+          action: 'upload',
+        });
+        if (!authz.allowed) {
+          res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
           return;
+        }
+
+        // S2-BIS: Validate requirementId strictly belongs to this case BEFORE ClamAV / storage / AI
+        if (requirementId) {
+          const targetReq = detail.requirements.find((r) => r.id === requirementId);
+          if (!targetReq) {
+            await writeAuditLog({
+              actorUserId: req.user!.id,
+              actorRole: req.user!.role,
+              action: 'CROSS_CASE_REQUIREMENT_BLOCKED',
+              resourceType: 'document_requirement',
+              resourceId: requirementId,
+              ipAddress: req.ip,
+              details: { targetCaseId: caseId },
+            });
+            res.status(400).json({ error: 'Pièce requise introuvable dans ce dossier.' });
+            return;
+          }
+          if (targetReq.status === 'HUMAN_VALIDATED') {
+            res.status(409).json({
+              error: 'Cette pièce requise est déjà validée humainement et ne peut pas être écrasée directement.',
+            });
+            return;
+          }
         }
 
         const magic = validateUploadedFileMagic(file.buffer, file.mimetype, file.originalname);
@@ -879,10 +975,11 @@ export function createApiRouter(): express.Router {
           return;
         }
 
-        // 2. AI QUOTA CHECK BEFORE CALLING GEMINI
-        const quota = await checkAiQuota({
+        // 2. ATOMIC AI QUOTA SLOT RESERVATION BEFORE CALLING GEMINI
+        const quota = await reserveAiQuotaSlot({
           userId: req.user!.id,
           ip: req.ip,
+          caseId,
           endpoint: '/documents/upload',
         });
         if (!quota.allowed) {
@@ -892,6 +989,7 @@ export function createApiRouter(): express.Router {
           res.status(429).json({ error: quota.reason });
           return;
         }
+        reservedQuotaId = quota.reservationId;
 
         // 3. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE
         const docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
@@ -913,23 +1011,51 @@ export function createApiRouter(): express.Router {
           existingDocNames,
         });
 
-        await recordAiUsage({
-          userId: req.user!.id,
-          ip: req.ip,
-          caseId,
-          endpoint: '/documents/upload',
-          model: aiResult.aiEngineUsed,
-          promptTokens: aiResult.usageMetadata.promptTokens,
-          outputTokens: aiResult.usageMetadata.outputTokens,
-          totalTokens: aiResult.usageMetadata.totalTokens,
-          status: 'ALLOWED',
-        });
+        if (reservedQuotaId) {
+          await finalizeAiQuotaReservation({
+            reservationId: reservedQuotaId,
+            model: aiResult.aiEngineUsed,
+            promptTokens: aiResult.usageMetadata.promptTokens,
+            outputTokens: aiResult.usageMetadata.outputTokens,
+            totalTokens: aiResult.usageMetadata.totalTokens,
+          });
+          reservedQuotaId = undefined;
+        }
 
         const validationState = aiResult.hasException ? 'EXCEPTION_REVIEW' : 'AI_PROPOSED';
         const now = new Date().toISOString();
 
         const db = getDb();
         await db.transaction(async (tx) => {
+          let matchedReqId = requirementId;
+          if (!matchedReqId) {
+            const lowerType = aiResult.proposedDocType.toLowerCase();
+            const candidate = detail.requirements.find(
+              (r) =>
+                r.status === 'MISSING' &&
+                (r.title.toLowerCase().includes(lowerType) ||
+                  (lowerType.includes('propriété') && r.code === 'titre_propriete') ||
+                  (lowerType.includes('décès') && r.code === 'acte_deces') ||
+                  (lowerType.includes('identité') && r.code.includes('identite')) ||
+                  (lowerType.includes('cadastr') && r.code === 'extrait_cadastral') ||
+                  (lowerType.includes('notoriété') && r.code === 'acte_notoriete'))
+            );
+            if (candidate) matchedReqId = candidate.id;
+          }
+
+          if (matchedReqId) {
+            const reqRow = await tx.queryOne<{ id: string; status: string }>(
+              'SELECT id, status FROM document_requirements WHERE id = ? AND case_id = ?',
+              [matchedReqId, caseId]
+            );
+            if (!reqRow) {
+              throw new Error('CROSS_CASE_REQUIREMENT_VIOLATION: pièce requise hors du dossier cible.');
+            }
+            if (reqRow.status === 'HUMAN_VALIDATED') {
+              matchedReqId = null;
+            }
+          }
+
           await tx.execute(
             `INSERT INTO documents (
                id, case_id, requirement_id, file_name, storage_path, storage_backend, storage_key,
@@ -940,7 +1066,7 @@ export function createApiRouter(): express.Router {
             [
               docId,
               caseId,
-              requirementId,
+              matchedReqId,
               file.originalname,
               storedObject!.key,
               storedObject!.backend,
@@ -1003,29 +1129,14 @@ export function createApiRouter(): express.Router {
             ]
           );
 
-          let matchedReqId = requirementId;
-          if (!matchedReqId) {
-            const lowerType = aiResult.proposedDocType.toLowerCase();
-            const candidate = detail.requirements.find(
-              (r) =>
-                r.status === 'MISSING' &&
-                (r.title.toLowerCase().includes(lowerType) ||
-                  (lowerType.includes('propriété') && r.code === 'titre_propriete') ||
-                  (lowerType.includes('décès') && r.code === 'acte_deces') ||
-                  (lowerType.includes('identité') && r.code.includes('identite')) ||
-                  (lowerType.includes('cadastr') && r.code === 'extrait_cadastral') ||
-                  (lowerType.includes('notoriété') && r.code === 'acte_notoriete'))
-            );
-            if (candidate) matchedReqId = candidate.id;
-          }
-
           if (matchedReqId) {
-            await tx.execute('UPDATE document_requirements SET status = ?, linked_document_id = ? WHERE id = ?', [
-              validationState,
-              docId,
-              matchedReqId,
-            ]);
-            await tx.execute('UPDATE documents SET requirement_id = ? WHERE id = ?', [matchedReqId, docId]);
+            const reqUpdate = await tx.execute(
+              'UPDATE document_requirements SET status = ?, linked_document_id = ? WHERE id = ? AND case_id = ?',
+              [validationState, docId, matchedReqId, caseId]
+            );
+            if (reqUpdate.rowCount !== 1) {
+              throw new Error('CROSS_CASE_REQUIREMENT_VIOLATION: échec mise à jour pièce requise dans le dossier.');
+            }
           }
 
           await tx.execute(
@@ -1068,6 +1179,9 @@ export function createApiRouter(): express.Router {
           scanEngine: scanResult.engine,
         });
       } catch (err) {
+        if (reservedQuotaId) {
+          await releaseAiQuotaReservation(reservedQuotaId).catch(() => undefined);
+        }
         if (storedObject) {
           await deleteStoredObject(storedObject.backend, storedObject.key).catch(() => undefined);
         }
@@ -1090,8 +1204,18 @@ export function createApiRouter(): express.Router {
       }
 
       const c = await getCaseDetail(String(doc.case_id));
-      if (!c || (req.user!.role === 'user' && c.ownerUserId !== req.user!.id)) {
-        res.status(403).json({ error: 'Accès refusé.' });
+      if (!c) {
+        res.status(404).json({ error: 'Dossier associé introuvable.' });
+        return;
+      }
+      const authz = await authorizeCaseAccess({
+        actor: req.user!,
+        caseId: c.id,
+        ownerUserId: c.ownerUserId,
+        action: 'read',
+      });
+      if (!authz.allowed) {
+        res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
         return;
       }
 
@@ -1160,8 +1284,37 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.get('/analysis/exceptions', requireRole('facilitator', 'admin'), async (_req, res) => {
-    const rows = await getDb().queryAll<Record<string, unknown>>(`
+  router.get('/analysis/exceptions', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    if (req.user!.role === 'facilitator') {
+      const facScope = await getFacilitatorScope(req.user!.id, db);
+      if (!facScope.eligible) {
+        res.status(403).json({ error: facScope.reason || 'Facilitateur non habilité.' });
+        return;
+      }
+      if (facScope.restrictedScope) {
+        const rows = await db.queryAll<Record<string, unknown>>(
+          `SELECT DISTINCT d.id as document_id, d.case_id, d.file_name, d.uploaded_at,
+                  c.reference as case_reference, c.title as case_title, c.territory,
+                  a.proposed_doc_type, a.confidence, a.exception_reason, a.prompt_injection_detected, a.summary
+           FROM documents d
+           JOIN cases c ON c.id = d.case_id
+           JOIN case_assignments ca ON ca.case_id = c.id
+           JOIN document_analysis a ON a.document_id = d.id
+           WHERE d.deleted_at IS NULL
+             AND (d.validation_state = 'EXCEPTION_REVIEW' OR a.has_exception = 1)
+             AND ca.actor_role = 'facilitator'
+             AND ca.scope_status = 'ACTIVE'
+             AND ca.assignee_user_id = ?
+           ORDER BY d.uploaded_at DESC`,
+          [req.user!.id]
+        );
+        res.json({ exceptions: rows });
+        return;
+      }
+    }
+
+    const rows = await db.queryAll<Record<string, unknown>>(`
       SELECT d.id as document_id, d.case_id, d.file_name, d.uploaded_at,
              c.reference as case_reference, c.title as case_title, c.territory,
              a.proposed_doc_type, a.confidence, a.exception_reason, a.prompt_injection_detected, a.summary
@@ -1193,6 +1346,23 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Document introuvable.' });
       return;
     }
+
+    const caseDetail = await getCaseDetail(String(doc.case_id));
+    if (!caseDetail) {
+      res.status(404).json({ error: 'Dossier associé introuvable.' });
+      return;
+    }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: caseDetail.id,
+      ownerUserId: caseDetail.ownerUserId,
+      action: 'validate_document',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+      return;
+    }
+
     if (decision === 'HUMAN_VALIDATED' && doc.antivirus_status !== 'CLEAN') {
       res.status(422).json({ error: 'Impossible de valider un document dont le contrôle antivirus n’est pas sain.' });
       return;
@@ -1200,34 +1370,38 @@ export function createApiRouter(): express.Router {
 
     const actorType: ValidationActor = req.user!.role === 'admin' ? 'M432HZ_SUPPORT' : 'MAITRE_JEAN_MARIE';
     const now = new Date().toISOString();
+    const docCaseId = String(doc.case_id);
 
     await db.transaction(async (tx) => {
-      await tx.execute('UPDATE documents SET validation_state = ?, validated_by = ?, validated_at = ? WHERE id = ?', [
-        decision,
-        actorType,
-        now,
-        documentId,
-      ]);
+      const docUpd = await tx.execute(
+        'UPDATE documents SET validation_state = ?, validated_by = ?, validated_at = ? WHERE id = ? AND case_id = ?',
+        [decision, actorType, now, String(documentId), docCaseId]
+      );
+      if (docUpd.rowCount !== 1) {
+        throw new Error('Intégrité validation compromise : document introuvable dans le dossier attendu.');
+      }
 
       if (decision === 'HUMAN_VALIDATED') {
         await tx.execute('UPDATE document_analysis SET has_exception = 0, exception_reason = NULL WHERE document_id = ?', [
-          documentId,
+          String(documentId),
         ]);
       }
 
       if (doc.requirement_id) {
-        await tx.execute('UPDATE document_requirements SET status = ?, facilitator_note = ? WHERE id = ?', [
-          decision,
-          notes ? String(notes) : null,
-          String(doc.requirement_id),
-        ]);
+        const reqUpd = await tx.execute(
+          'UPDATE document_requirements SET status = ?, facilitator_note = ? WHERE id = ? AND case_id = ?',
+          [decision, notes ? String(notes) : null, String(doc.requirement_id), docCaseId]
+        );
+        if (reqUpd.rowCount !== 1) {
+          throw new Error('CROSS_CASE_REQUIREMENT_VIOLATION: la pièce requise liée n’appartient pas au même dossier.');
+        }
       }
 
       await tx.execute(
         'INSERT INTO validations (id, case_id, document_id, actor_type, actor_name, decision, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [
           `val-${crypto.randomUUID().slice(0, 8)}`,
-          String(doc.case_id),
+          docCaseId,
           String(documentId),
           actorType,
           req.user!.fullName,
@@ -1237,7 +1411,7 @@ export function createApiRouter(): express.Router {
         ]
       );
 
-      await recomputeCaseMetrics(String(doc.case_id), tx);
+      await recomputeCaseMetrics(docCaseId, tx);
     });
 
     await writeAuditLog({
@@ -1247,9 +1421,10 @@ export function createApiRouter(): express.Router {
       resourceType: 'document',
       resourceId: String(documentId),
       ipAddress: req.ip,
+      details: { caseId: docCaseId },
     });
 
-    res.json({ case: await getCaseDetail(String(doc.case_id)) });
+    res.json({ case: await getCaseDetail(docCaseId) });
   });
 
   router.post('/facilitation/messages', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1263,8 +1438,14 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
-    if (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id) {
-      res.status(403).json({ error: 'Accès refusé.' });
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'message',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
       return;
     }
 
@@ -1284,10 +1465,11 @@ export function createApiRouter(): express.Router {
       conv = { id: convId };
     }
 
+    const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
     await db.execute(
       'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       [
-        `msg-${crypto.randomUUID().slice(0, 8)}`,
+        msgId,
         conv.id,
         String(caseId),
         req.user!.role,
@@ -1297,6 +1479,16 @@ export function createApiRouter(): express.Router {
         now,
       ]
     );
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'CASE_MESSAGE_SENT',
+      resourceType: 'case',
+      resourceId: detail.id,
+      ipAddress: req.ip,
+      details: { messageId: msgId, isReminder: Boolean(isReminder) },
+    });
 
     res.status(201).json({ case: await getCaseDetail(String(caseId)) });
   });
@@ -1308,6 +1500,17 @@ export function createApiRouter(): express.Router {
       res.status(404).json({ error: 'Dossier introuvable.' });
       return;
     }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'send_reminder',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+      return;
+    }
+
     const missingTitles = detail.requirements
       .filter((r) => r.status === 'MISSING' || r.status === 'REJECTED')
       .map((r) => r.title);
@@ -1337,6 +1540,16 @@ export function createApiRouter(): express.Router {
       [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
     );
 
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'FACILITATION_REMINDER_SENT',
+      resourceType: 'case',
+      resourceId: detail.id,
+      ipAddress: req.ip,
+      details: { missingCount: missingTitles.length },
+    });
+
     res.json({ case: await getCaseDetail(detail.id), reminderText });
   });
 
@@ -1352,6 +1565,16 @@ export function createApiRouter(): express.Router {
     const detail = await getCaseDetail(String(caseId));
     if (!detail) {
       res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'transmit',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
       return;
     }
 
@@ -1460,7 +1683,7 @@ export function createApiRouter(): express.Router {
 
   // Step 1 of Sale Proof lifecycle: User or Facilitator can declare / attach structured proof without prematurely marking VENTE RÉALISÉE
   router.post('/transmissions/:id/sale-declaration', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { proofType, proofReference, proofDocumentId, notes } = req.body ?? {};
+    const { proofType, proofReference, proofDocumentId, notes, externalVerificationNote } = req.body ?? {};
     const db = getDb();
     const trans = await db.queryOne<Record<string, unknown>>('SELECT * FROM transmissions WHERE id = ?', [
       String(req.params.id),
@@ -1470,8 +1693,18 @@ export function createApiRouter(): express.Router {
       return;
     }
     const detail = await getCaseDetail(String(trans.case_id));
-    if (!detail || (req.user!.role === 'user' && detail.ownerUserId !== req.user!.id)) {
-      res.status(403).json({ error: 'Accès refusé.' });
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'sale_declaration',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
       return;
     }
 
@@ -1496,9 +1729,14 @@ export function createApiRouter(): express.Router {
       proofType: proofType ? String(proofType) : null,
       proofReference: proofReference ? String(proofReference) : null,
       proofDocumentValid: proofDocValid,
+      externalVerificationNote: externalVerificationNote ? String(externalVerificationNote) : null,
     });
 
+    // S5: Text/regex declaration without HUMAN_VALIDATED proof document stays strictly at DECLARED
     const stage = proofCheck.valid ? 'JUSTIFIED' : 'DECLARED';
+    const verificationStatus = proofCheck.valid
+      ? 'DOCUMENT_JUSTIFIED_PENDING_VALIDATION'
+      : 'DECLARED_UNVERIFIED';
     const now = new Date().toISOString();
 
     await db.transaction(async (tx) => {
@@ -1510,6 +1748,8 @@ export function createApiRouter(): express.Router {
              sale_declared_at = ?,
              sale_declared_by = ?,
              sale_validation_state = CASE WHEN sale_validation_state = 'VALIDATED' THEN 'VALIDATED' ELSE ? END,
+             sale_external_verification_status = CASE WHEN sale_validation_state = 'VALIDATED' THEN sale_external_verification_status ELSE ? END,
+             sale_external_verification_note = COALESCE(?, sale_external_verification_note),
              updated_at = ?
          WHERE id = ?`,
         [
@@ -1519,6 +1759,8 @@ export function createApiRouter(): express.Router {
           now,
           req.user!.fullName,
           stage,
+          verificationStatus,
+          externalVerificationNote ? String(externalVerificationNote).trim() : null,
           now,
           String(req.params.id),
         ]
@@ -1550,7 +1792,7 @@ export function createApiRouter(): express.Router {
       resourceType: 'transmission',
       resourceId: String(req.params.id),
       ipAddress: req.ip,
-      details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId) },
+      details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
     });
 
     res.json({
@@ -1561,7 +1803,15 @@ export function createApiRouter(): express.Router {
 
   // Step 2: Facilitator/Admin status transition with mandatory verifiable sale proof for VENTE RÉALISÉE
   router.patch('/transmissions/:id/status', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
-    const { status, saleVerifiedBy, saleProofType, saleProofReference, saleProofDocumentId, notes } = req.body ?? {};
+    const {
+      status,
+      saleVerifiedBy,
+      saleProofType,
+      saleProofReference,
+      saleProofDocumentId,
+      notes,
+      externalVerificationNote,
+    } = req.body ?? {};
     const db = getDb();
     const trans = await db.queryOne<Record<string, unknown>>('SELECT * FROM transmissions WHERE id = ?', [
       String(req.params.id),
@@ -1571,10 +1821,29 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const caseDetail = await getCaseDetail(String(trans.case_id));
+    if (!caseDetail) {
+      res.status(404).json({ error: 'Dossier associé introuvable.' });
+      return;
+    }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: caseDetail.id,
+      ownerUserId: caseDetail.ownerUserId,
+      action: 'update_transmission_status',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+      return;
+    }
+
     const nextStatus = status as TransmissionStatus;
     const effectiveProofType = (saleProofType ?? trans.sale_proof_type) as SaleProofType | null;
     const effectiveProofRef = String(saleProofReference ?? saleVerifiedBy ?? trans.sale_proof_reference ?? '').trim();
     const effectiveProofDocId = (saleProofDocumentId ?? trans.sale_proof_document_id) as string | null;
+    const effectiveVerificationNote = String(
+      externalVerificationNote ?? notes ?? trans.sale_external_verification_note ?? ''
+    ).trim();
 
     let proofDocValid = false;
     if (effectiveProofDocId) {
@@ -1600,6 +1869,7 @@ export function createApiRouter(): express.Router {
         proofType: effectiveProofType,
         proofReference: effectiveProofRef,
         proofDocumentValid: proofDocValid,
+        externalVerificationNote: effectiveVerificationNote || null,
       });
       reliableSaleConfirmed = checkProof.valid;
       rejectionReason = checkProof.reason;
@@ -1622,7 +1892,7 @@ export function createApiRouter(): express.Router {
             req.user!.fullName,
             effectiveProofType || null,
             effectiveProofRef || null,
-            effectiveProofDocId || null,
+            proofDocValid ? effectiveProofDocId : null,
             rejectionReason || transition.reason || 'Preuve non recevable.',
             new Date().toISOString(),
           ]
@@ -1645,6 +1915,8 @@ export function createApiRouter(): express.Router {
                sale_validation_state = 'VALIDATED',
                sale_validated_at = ?,
                sale_validated_by = ?,
+               sale_external_verification_status = 'VERIFIED_DOCUMENT_AND_REFERENCE',
+               sale_external_verification_note = COALESCE(?, sale_external_verification_note),
                updated_at = ?
            WHERE id = ?`,
           [
@@ -1655,6 +1927,7 @@ export function createApiRouter(): express.Router {
             effectiveProofDocId || null,
             now,
             req.user!.fullName,
+            effectiveVerificationNote || 'Attestation/pièce validée humainement et référence contrôlée.',
             now,
             String(req.params.id),
           ]
@@ -1672,7 +1945,7 @@ export function createApiRouter(): express.Router {
             effectiveProofType,
             effectiveProofRef || null,
             effectiveProofDocId || null,
-            notes ? String(notes) : 'Vente validée sur justificatif vérifié.',
+            notes ? String(notes) : 'Vente validée sur justificatif vérifié et document validé humainement.',
             now,
           ]
         );
@@ -1703,9 +1976,10 @@ export function createApiRouter(): express.Router {
   });
 
   // ---------------------------------------------------------------------------
-  // 6. CHATBOT RAG WITH AI QUOTAS (/api/v1/chat)
+  // 6. CHATBOT RAG WITH ATOMIC AI QUOTAS (/api/v1/chat)
   // ---------------------------------------------------------------------------
   router.post('/chat/ask', attachOptionalAuth, rateLimit(30, 60_000, 'chat-ask'), async (req: AuthenticatedRequest, res) => {
+    let reservedQuotaId: string | undefined;
     try {
       const { question, caseId } = req.body ?? {};
       if (!question || !String(question).trim()) {
@@ -1713,9 +1987,10 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      const quota = await checkAiQuota({
+      const quota = await reserveAiQuotaSlot({
         userId: req.user?.id ?? null,
         ip: req.ip,
+        caseId: caseId ? String(caseId) : null,
         endpoint: '/chat/ask',
       });
       if (!quota.allowed) {
@@ -1725,6 +2000,7 @@ export function createApiRouter(): express.Router {
         res.status(429).json({ error: quota.reason });
         return;
       }
+      reservedQuotaId = quota.reservationId;
 
       const { sources, authorizedCaseSummary } = await retrieveRagSources({
         query: String(question),
@@ -1740,17 +2016,16 @@ export function createApiRouter(): express.Router {
         sources,
       });
 
-      await recordAiUsage({
-        userId: req.user?.id ?? null,
-        ip: req.ip,
-        caseId: caseId ? String(caseId) : null,
-        endpoint: '/chat/ask',
-        model: result.aiEngineUsed,
-        promptTokens: result.usageMetadata.promptTokens,
-        outputTokens: result.usageMetadata.outputTokens,
-        totalTokens: result.usageMetadata.totalTokens,
-        status: 'ALLOWED',
-      });
+      if (reservedQuotaId) {
+        await finalizeAiQuotaReservation({
+          reservationId: reservedQuotaId,
+          model: result.aiEngineUsed,
+          promptTokens: result.usageMetadata.promptTokens,
+          outputTokens: result.usageMetadata.outputTokens,
+          totalTokens: result.usageMetadata.totalTokens,
+        });
+        reservedQuotaId = undefined;
+      }
 
       res.json({
         answer: result.answer,
@@ -1759,6 +2034,9 @@ export function createApiRouter(): express.Router {
         guardTriggered: result.guardTriggered,
       });
     } catch (err) {
+      if (reservedQuotaId) {
+        await releaseAiQuotaReservation(reservedQuotaId).catch(() => undefined);
+      }
       console.error('Chatbot error:', err);
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erreur du service assistant IA.' });
     }
@@ -1783,23 +2061,34 @@ export function createApiRouter(): express.Router {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .slice(0, 50)}-${id.slice(-4)}`;
-    await getDb().execute(
-      `INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        slug,
-        String(title),
-        String(category),
-        String(excerpt || String(body).slice(0, 140)),
-        String(body),
-        String(territoryFocus || 'Guadeloupe & Martinique'),
-        Number(readTimeMinutes || 5),
-        '/src/assets/images/media_indivision_guide_1795174468811.jpg',
-        JSON.stringify(Array.isArray(seoKeywords) ? seoKeywords : ['indivision', 'patrimoine']),
-        new Date().toISOString(),
-      ]
-    );
+    await getDb().transaction(async (tx) => {
+      await tx.execute(
+        `INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          slug,
+          String(title),
+          String(category),
+          String(excerpt || String(body).slice(0, 140)),
+          String(body),
+          String(territoryFocus || 'Guadeloupe & Martinique'),
+          Number(readTimeMinutes || 5),
+          '/src/assets/images/media_indivision_guide_1795174468811.jpg',
+          JSON.stringify(Array.isArray(seoKeywords) ? seoKeywords : ['indivision', 'patrimoine']),
+          new Date().toISOString(),
+        ]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'MEDIA_ARTICLE_CREATED',
+        resourceType: 'media_article',
+        resourceId: id,
+        ipAddress: req.ip,
+        client: tx,
+      });
+    });
     res.status(201).json({ articles: await listMediaArticles() });
   });
 
@@ -1811,8 +2100,144 @@ export function createApiRouter(): express.Router {
   });
 
   // ---------------------------------------------------------------------------
-  // 9. ADMIN STORAGE CLEANUP & INTERNAL M432Hz CONSOLE
+  // 9. ADMIN CASE ASSIGNMENTS, USER LIFECYCLE, ORPHAN CLEANUP & INTERNAL CONSOLE
   // ---------------------------------------------------------------------------
+  router.post('/admin/case-assignments', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { caseId, assigneeUserId, organizationId, actorRole, scopeStatus } = req.body ?? {};
+    const cleanActorRole = String(actorRole || '');
+    const cleanStatus = String(scopeStatus || 'ACTIVE');
+
+    if (!caseId || (!assigneeUserId && !organizationId)) {
+      res.status(400).json({ error: 'caseId et assigneeUserId ou organizationId requis.' });
+      return;
+    }
+    if (!['facilitator', 'professional'].includes(cleanActorRole)) {
+      res.status(400).json({ error: 'actorRole doit être "facilitator" ou "professional".' });
+      return;
+    }
+    if (!['ACTIVE', 'REVOKED'].includes(cleanStatus)) {
+      res.status(400).json({ error: 'scopeStatus doit être "ACTIVE" ou "REVOKED".' });
+      return;
+    }
+
+    const db = getDb();
+    const existingCase = await db.queryOne<{ id: string }>('SELECT id FROM cases WHERE id = ?', [String(caseId)]);
+    if (!existingCase) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const assignmentId = `asgn-${crypto.randomUUID().slice(0, 8)}`;
+
+    if (cleanStatus === 'REVOKED') {
+      await db.execute(
+        `UPDATE case_assignments
+         SET scope_status = 'REVOKED', revoked_at = ?
+         WHERE case_id = ?
+           AND actor_role = ?
+           AND ((assignee_user_id IS NOT NULL AND assignee_user_id = ?) OR (organization_id IS NOT NULL AND organization_id = ?))`,
+        [
+          now,
+          String(caseId),
+          cleanActorRole,
+          assigneeUserId ? String(assigneeUserId) : '__none__',
+          organizationId ? String(organizationId) : '__none__',
+        ]
+      );
+    } else {
+      await db.execute(
+        `INSERT INTO case_assignments (id, case_id, assignee_user_id, organization_id, actor_role, scope_status, granted_by, created_at)
+         VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+        [
+          assignmentId,
+          String(caseId),
+          assigneeUserId ? String(assigneeUserId) : null,
+          organizationId ? String(organizationId) : null,
+          cleanActorRole,
+          req.user!.id,
+          now,
+        ]
+      );
+    }
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: cleanStatus === 'REVOKED' ? 'CASE_ASSIGNMENT_REVOKED' : 'CASE_ASSIGNMENT_GRANTED',
+      resourceType: 'case_assignment',
+      resourceId: String(caseId),
+      ipAddress: req.ip,
+      details: {
+        assigneeUserId: assigneeUserId || null,
+        organizationId: organizationId || null,
+        actorRole: cleanActorRole,
+      },
+    });
+
+    res.status(201).json({ ok: true, id: assignmentId, scopeStatus: cleanStatus });
+  });
+
+  router.post('/admin/users/:id/disable', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const targetId = String(req.params.id);
+    if (targetId === req.user!.id) {
+      res.status(400).json({ error: 'Impossible de désactiver votre propre session administrateur active.' });
+      return;
+    }
+    const reason = req.body?.reason ? String(req.body.reason).trim() : 'Désactivation administrative.';
+    const now = new Date().toISOString();
+    const rowCount = await getDb().transaction(async (tx) => {
+      const upd = await tx.execute(
+        'UPDATE users SET disabled_at = ?, disabled_reason = ?, token_version = token_version + 1, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+        [now, reason, now, targetId]
+      );
+      if (upd.rowCount === 0) {
+        return 0;
+      }
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'USER_DISABLED',
+        resourceType: 'user',
+        resourceId: targetId,
+        ipAddress: req.ip,
+        details: { reason },
+        client: tx,
+      });
+      return upd.rowCount;
+    });
+    if (rowCount === 0) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    res.json({ ok: true, userId: targetId, disabledAt: now });
+  });
+
+  router.post('/admin/users/:id/enable', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const targetId = String(req.params.id);
+    const now = new Date().toISOString();
+    const upd = await getDb().execute(
+      'UPDATE users SET disabled_at = NULL, disabled_reason = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+      [now, targetId]
+    );
+    if (upd.rowCount === 0) {
+      res.status(404).json({ error: 'Utilisateur introuvable.' });
+      return;
+    }
+
+    await writeAuditLog({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      action: 'USER_ENABLED',
+      resourceType: 'user',
+      resourceId: targetId,
+      ipAddress: req.ip,
+    });
+
+    res.json({ ok: true, userId: targetId });
+  });
+
   router.post('/admin/storage/cleanup-orphans', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const report = await runControlledOrphanCleanup({
       dryRun: Boolean(req.body?.dryRun),
@@ -1933,6 +2358,14 @@ export function createApiRouter(): express.Router {
   // Explicit JSON 404 for unknown API paths
   router.use((_req, res) => {
     res.status(404).json({ error: 'Route API introuvable.' });
+  });
+
+  // Fail-closed JSON error handler for async route rejections (e.g., AUDIT_LOG_FAILURE)
+  router.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('Unhandled API route error:', err);
+    if (res.headersSent) return;
+    const message = err instanceof Error ? err.message : 'Erreur interne du serveur.';
+    res.status(500).json({ error: message });
   });
 
   return router;

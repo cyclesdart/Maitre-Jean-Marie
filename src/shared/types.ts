@@ -158,6 +158,8 @@ export interface TransmissionRecord {
   saleProofReference?: string | null;
   saleProofDocumentId?: string | null;
   saleValidationState?: SaleValidationState;
+  saleExternalVerificationStatus?: string | null;
+  saleExternalVerificationNote?: string | null;
   packageSummary: string;
   createdAt: string;
   updatedAt: string;

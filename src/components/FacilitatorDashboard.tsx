@@ -547,7 +547,7 @@ export function FacilitatorDashboard({
                             onChange={(e) => setSaleProofDocId(e.target.value)}
                             className="border border-[#D8D5CD] bg-white px-2.5 py-1.5 text-xs"
                           >
-                            <option value="">Document validé (optionnel)</option>
+                            <option value="">Document justificatif validé (requis pour vente)</option>
                             {selectedCase.documents
                               .filter((d) => d.validationState === 'HUMAN_VALIDATED')
                               .map((d) => (

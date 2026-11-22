@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { createConfiguredExpressApp } from './server/app';
-import { getClamavConfig, getRuntimeEnv, getStorageConfig, isStrictSecurityEnv, resolveSessionSecret } from './server/config';
+import {
+  getClamavConfig,
+  getRuntimeEnv,
+  getStorageConfig,
+  isDemoOrSeedBlockedEnv,
+  isStrictSecurityEnv,
+  resolveSessionSecret,
+} from './server/config';
 import { getMasterKeyRing } from './server/cryptoEnvelope';
 import { getDb, initDatabaseSchema, seedDatabaseIfEmpty } from './server/db';
 import { verifyDatabaseSchemaReady } from './server/migrations';
@@ -22,8 +29,17 @@ export function shouldAutoMigrateOnStartup(): boolean {
   return !isStrictSecurityEnv();
 }
 
+export function assertStartupSeedAllowed(): void {
+  if (process.env.SEED_ON_STARTUP === 'true' && isDemoOrSeedBlockedEnv()) {
+    throw new Error(
+      'ERREUR FATALE DÉMARRAGE : SEED_ON_STARTUP=true est strictement interdit en staging ou production (comptes et données de démonstration proscrits).'
+    );
+  }
+}
+
 async function startServer() {
   // Fail-fast on invalid/missing production secrets & storage/encryption/ClamAV TLS config
+  assertStartupSeedAllowed();
   resolveSessionSecret();
   getStorageConfig();
   getMasterKeyRing();

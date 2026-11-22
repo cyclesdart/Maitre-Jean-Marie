@@ -26,11 +26,37 @@ export function isStrictSecurityEnv(overrideEnv?: RuntimeEnv): boolean {
   if (overrideEnv) {
     return overrideEnv === 'production';
   }
+  const appEnv = getAppEnvironment();
   return (
     getRuntimeEnv() === 'production' ||
-    getAppEnvironment() === 'staging' ||
+    appEnv === 'staging' ||
+    appEnv === 'production' ||
     process.env.STAGING_STRICT === 'true'
   );
+}
+
+export function isDemoOrSeedBlockedEnv(): boolean {
+  const runtimeEnv = getRuntimeEnv();
+  const appEnv = getAppEnvironment();
+  return (
+    runtimeEnv === 'production' ||
+    appEnv === 'production' ||
+    appEnv === 'staging' ||
+    process.env.STAGING_STRICT === 'true'
+  );
+}
+
+export function getTrustProxyConfig(): boolean | number | string {
+  const raw = process.env.TRUST_PROXY?.trim();
+  if (!raw) return 1;
+  const lower = raw.toLowerCase();
+  if (lower === 'false' || lower === '0') return false;
+  if (lower === 'true') return true;
+  if (/^\d+$/.test(raw)) {
+    const hops = Number.parseInt(raw, 10);
+    return Number.isFinite(hops) && hops >= 0 ? hops : 1;
+  }
+  return raw;
 }
 
 const DEV_UNSET_SENTINELS = new Set(['fasle', 'false', 'null', 'undefined', 'none', 'unset']);
@@ -144,6 +170,10 @@ export interface DatabaseTargetConfig {
   sqlitePath?: string;
 }
 
+export const AUTHORIZED_TEST_SUPABASE_REF = 'afugxnknltuphtmhpdwn';
+export const KNOWN_STAGING_SUPABASE_REF = 'viubgqcafpvmbkxprcxv';
+export const BUILTIN_PROTECTED_SUPABASE_REFS = [KNOWN_STAGING_SUPABASE_REF] as const;
+
 export interface PostgresTargetIdentity {
   raw: string;
   protocol: string;
@@ -180,6 +210,14 @@ export function extractPostgresTargetIdentity(rawUrl: string): PostgresTargetIde
     }
   }
 
+  if (!supabaseProjectRef) {
+    const optParam = parsed.searchParams.get('options') || '';
+    const projectMatch = optParam.match(/project=([a-z0-9-]+)/i) || parsed.searchParams.get('project')?.match(/^([a-z0-9-]+)$/i);
+    if (projectMatch?.[1]) {
+      supabaseProjectRef = projectMatch[1].toLowerCase();
+    }
+  }
+
   return {
     raw: trimmed,
     protocol,
@@ -203,6 +241,34 @@ function parseSupabaseRefList(raw: string | undefined): Set<string> {
   );
 }
 
+export function getAllProtectedSupabaseRefs(extraRaw?: string, extraUrls?: Array<string | undefined>): Set<string> {
+  const refs = new Set<string>(BUILTIN_PROTECTED_SUPABASE_REFS);
+  for (const r of parseSupabaseRefList(process.env.PROTECTED_SUPABASE_REFS)) {
+    refs.add(r);
+  }
+  for (const r of parseSupabaseRefList(extraRaw)) {
+    refs.add(r);
+  }
+  const prodRef = process.env.PRODUCTION_SUPABASE_REF?.trim().toLowerCase();
+  if (prodRef) refs.add(prodRef);
+  const stagingRef = process.env.STAGING_SUPABASE_REF?.trim().toLowerCase();
+  if (stagingRef) refs.add(stagingRef);
+
+  for (const url of extraUrls ?? []) {
+    const candidate = url?.trim();
+    if (!candidate) continue;
+    try {
+      const id = extractPostgresTargetIdentity(candidate);
+      if (id.supabaseProjectRef) {
+        refs.add(id.supabaseProjectRef);
+      }
+    } catch {
+      // ignore unparseable auxiliary URLs during protected ref collection
+    }
+  }
+  return refs;
+}
+
 export function assertSafeTestDatabaseTarget(params: {
   nodeEnv: RuntimeEnv;
   appEnv?: string;
@@ -215,6 +281,7 @@ export function assertSafeTestDatabaseTarget(params: {
   protectedSupabaseRefs?: string;
   expectedTestSupabaseRef?: string;
   sqlitePath?: string;
+  requireStrictDestructiveGuards?: boolean;
 }): void {
   const effectiveAppEnv = (params.appEnv ?? process.env.APP_ENV ?? '').trim().toLowerCase();
   const effectiveStagingStrict = params.stagingStrict ?? process.env.STAGING_STRICT === 'true';
@@ -245,6 +312,10 @@ export function assertSafeTestDatabaseTarget(params: {
       throw new Error(
         'ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL doit utiliser le protocole postgres:// ou postgresql://.'
       );
+    }
+
+    if (!testIdentity.database) {
+      throw new Error('ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL ne spécifie aucun nom de base identifiable.');
     }
 
     const protectedTargets: Array<{ label: string; url?: string }> = [
@@ -280,11 +351,24 @@ export function assertSafeTestDatabaseTarget(params: {
         if (err instanceof Error && err.message.startsWith('ISOLATION TESTS VIOLÉE')) {
           throw err;
         }
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : impossible de comparer TEST_DATABASE_URL à ${target.label} (URL protégée non analysable).`
+        );
       }
     }
 
-    const protectedRefs = parseSupabaseRefList(params.protectedSupabaseRefs ?? process.env.PROTECTED_SUPABASE_REFS);
-    if (testIdentity.supabaseProjectRef && protectedRefs.has(testIdentity.supabaseProjectRef)) {
+    const explicitProtectedRefs = parseSupabaseRefList(params.protectedSupabaseRefs ?? process.env.PROTECTED_SUPABASE_REFS);
+    const allProtectedRefs = getAllProtectedSupabaseRefs(params.protectedSupabaseRefs);
+
+    if (params.requireStrictDestructiveGuards) {
+      if (explicitProtectedRefs.size === 0 || !explicitProtectedRefs.has(KNOWN_STAGING_SUPABASE_REF)) {
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : PROTECTED_SUPABASE_REFS est obligatoire et doit contenir la référence staging protégée (${KNOWN_STAGING_SUPABASE_REF}).`
+        );
+      }
+    }
+
+    if (testIdentity.supabaseProjectRef && allProtectedRefs.has(testIdentity.supabaseProjectRef)) {
       throw new Error(
         `ISOLATION TESTS VIOLÉE : TEST_DATABASE_URL cible un projet Supabase protégé (${testIdentity.supabaseProjectRef}) via PROTECTED_SUPABASE_REFS.`
       );
@@ -293,6 +377,20 @@ export function assertSafeTestDatabaseTarget(params: {
     const expectedTestRef = (params.expectedTestSupabaseRef ?? process.env.EXPECTED_TEST_SUPABASE_REF ?? '')
       .trim()
       .toLowerCase();
+
+    if (params.requireStrictDestructiveGuards) {
+      if (!expectedTestRef) {
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : EXPECTED_TEST_SUPABASE_REF est obligatoire et doit valoir "${AUTHORIZED_TEST_SUPABASE_REF}" pour tout test PG destructif.`
+        );
+      }
+      if (expectedTestRef !== AUTHORIZED_TEST_SUPABASE_REF) {
+        throw new Error(
+          `ISOLATION TESTS VIOLÉE : EXPECTED_TEST_SUPABASE_REF ("${expectedTestRef}") ne correspond pas au projet de test autorisé "${AUTHORIZED_TEST_SUPABASE_REF}".`
+        );
+      }
+    }
+
     if (expectedTestRef) {
       if (!testIdentity.supabaseProjectRef) {
         throw new Error(
@@ -340,6 +438,7 @@ export function assertDestructiveTestEnvironmentSafe(
     protectedSupabaseRefs?: string;
     expectedTestSupabaseRef?: string;
     sqlitePath?: string;
+    requireStrictDestructiveGuards?: boolean;
   }
 ): void {
   const nodeEnv = (opts?.nodeEnv ?? process.env.NODE_ENV ?? '').trim().toLowerCase();
@@ -350,6 +449,10 @@ export function assertDestructiveTestEnvironmentSafe(
     throw new Error(
       'ISOLATION TESTS VIOLÉE : les tests destructifs sont strictement interdits lorsque NODE_ENV=production, APP_ENV=staging|production ou STAGING_STRICT=true.'
     );
+  }
+
+  if (nodeEnv !== 'test') {
+    throw new Error('ISOLATION TESTS VIOLÉE : NODE_ENV=test est obligatoire pour exécuter les tests destructifs.');
   }
 
   assertSafeTestDatabaseTarget({
@@ -364,7 +467,113 @@ export function assertDestructiveTestEnvironmentSafe(
     protectedSupabaseRefs: opts?.protectedSupabaseRefs ?? process.env.PROTECTED_SUPABASE_REFS,
     expectedTestSupabaseRef: opts?.expectedTestSupabaseRef ?? process.env.EXPECTED_TEST_SUPABASE_REF,
     sqlitePath: opts?.sqlitePath,
+    requireStrictDestructiveGuards: opts?.requireStrictDestructiveGuards ?? Boolean(testDatabaseUrl),
   });
+}
+
+export function assertSafeMigrationTarget(params: {
+  action: 'up' | 'down' | 'status';
+  connectionString?: string;
+  nodeEnv?: string;
+  appEnv?: string;
+  allowStagingRollback?: boolean;
+}): void {
+  const nodeEnv = (params.nodeEnv ?? process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const appEnv = (params.appEnv ?? process.env.APP_ENV ?? nodeEnv).trim().toLowerCase();
+  const rawUrl = params.connectionString?.trim();
+
+  if (rawUrl) {
+    let identity: PostgresTargetIdentity;
+    try {
+      identity = extractPostgresTargetIdentity(rawUrl);
+    } catch {
+      throw new Error('GARDE-FOU MIGRATION : URL PostgreSQL cible malformée et non identifiable.');
+    }
+
+    const protectedRefs = getAllProtectedSupabaseRefs();
+    if (nodeEnv === 'test' && identity.supabaseProjectRef && protectedRefs.has(identity.supabaseProjectRef)) {
+      throw new Error(
+        `GARDE-FOU MIGRATION : exécution en NODE_ENV=test interdite sur un projet Supabase protégé (${identity.supabaseProjectRef}).`
+      );
+    }
+
+    if (params.action === 'down') {
+      const prodRef = process.env.PRODUCTION_SUPABASE_REF?.trim().toLowerCase();
+      if (appEnv === 'production' || (prodRef && identity.supabaseProjectRef === prodRef)) {
+        throw new Error('GARDE-FOU MIGRATION : migrate:down est strictement interdit sur la base de production.');
+      }
+      const allowStagingRollback = params.allowStagingRollback ?? process.env.ALLOW_STAGING_ROLLBACK === 'true';
+      if (
+        (appEnv === 'staging' || identity.supabaseProjectRef === KNOWN_STAGING_SUPABASE_REF) &&
+        !allowStagingRollback
+      ) {
+        throw new Error(
+          'GARDE-FOU MIGRATION : migrate:down bloqué sur staging (exige une validation explicite ALLOW_STAGING_ROLLBACK=true hors CI).'
+        );
+      }
+    }
+  } else if (params.action === 'down' && (appEnv === 'production' || appEnv === 'staging')) {
+    throw new Error('GARDE-FOU MIGRATION : migrate:down sans cible explicite interdit en staging/production.');
+  }
+}
+
+export async function verifyPgServerTestTargetIdentity(
+  pgDb: {
+    dialect: string;
+    queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
+  },
+  rawTestUrl: string
+): Promise<{ dbName: string; dbUser: string; projectRef: string }> {
+  if (pgDb.dialect !== 'postgres') {
+    throw new Error('ISOLATION TESTS VIOLÉE : verifyPgServerTestTargetIdentity exige une connexion PostgreSQL.');
+  }
+  const identity = extractPostgresTargetIdentity(rawTestUrl);
+  const expectedRef = (process.env.EXPECTED_TEST_SUPABASE_REF || '').trim().toLowerCase();
+  if (expectedRef !== AUTHORIZED_TEST_SUPABASE_REF || identity.supabaseProjectRef !== AUTHORIZED_TEST_SUPABASE_REF) {
+    throw new Error(
+      `ISOLATION TESTS VIOLÉE : identité projet attendue "${AUTHORIZED_TEST_SUPABASE_REF}", reçue "${identity.supabaseProjectRef || 'inconnue'}".`
+    );
+  }
+  const meta = await pgDb.queryOne<{
+    db_name: string;
+    db_user: string;
+    app_name: string | null;
+    pg_version: string;
+  }>(
+    "SELECT current_database() AS db_name, current_user AS db_user, current_setting('application_name', true) AS app_name, version() AS pg_version"
+  );
+  if (!meta || !meta.db_name || !meta.db_user) {
+    throw new Error('ISOLATION TESTS VIOLÉE : impossible de vérifier l’identité du serveur PostgreSQL cible.');
+  }
+  const combined = `${meta.db_name} ${meta.db_user} ${meta.app_name || ''}`.toLowerCase();
+  if (/staging|prod(uction)?/.test(combined) || combined.includes(KNOWN_STAGING_SUPABASE_REF)) {
+    throw new Error(
+      `ISOLATION TESTS VIOLÉE : métadonnées serveur PostgreSQL suspectes (${meta.db_user}@${meta.db_name}). Abandon immédiat.`
+    );
+  }
+  // Optional database-level environment marker table check (fail-closed if tagged staging/production)
+  const markerExists = await pgDb.queryOne<{ present: boolean }>(
+    "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'lrp_environment_guard') AS present"
+  );
+  if (markerExists?.present) {
+    const marker = await pgDb.queryOne<{ env_name: string; project_ref: string | null }>(
+      'SELECT env_name, project_ref FROM public.lrp_environment_guard LIMIT 1'
+    );
+    if (
+      marker &&
+      (marker.env_name.toLowerCase() !== 'test' ||
+        (marker.project_ref && marker.project_ref.toLowerCase() !== AUTHORIZED_TEST_SUPABASE_REF))
+    ) {
+      throw new Error(
+        `ISOLATION TESTS VIOLÉE : table lrp_environment_guard protège cet environnement (${marker.env_name} / ${marker.project_ref || 'non défini'}).`
+      );
+    }
+  }
+  return {
+    dbName: String(meta.db_name),
+    dbUser: String(meta.db_user),
+    projectRef: identity.supabaseProjectRef,
+  };
 }
 
 export function getDatabaseTargetConfig(): DatabaseTargetConfig {
@@ -387,13 +596,13 @@ export function getDatabaseTargetConfig(): DatabaseTargetConfig {
   if (env === 'test') {
     const testPg = process.env.TEST_DATABASE_URL?.trim();
     if (testPg) {
-      assertSafeTestDatabaseTarget({
+      assertDestructiveTestEnvironmentSafe(testPg, {
         nodeEnv: env,
-        testDatabaseUrl: testPg,
         prodDatabaseUrl: process.env.DATABASE_URL?.trim(),
         stagingDatabaseUrl: process.env.STAGING_DATABASE_URL?.trim(),
         migrationDatabaseUrl: process.env.MIGRATION_DATABASE_URL?.trim(),
         stagingMigrationDatabaseUrl: process.env.STAGING_MIGRATION_DATABASE_URL?.trim(),
+        requireStrictDestructiveGuards: true,
       });
       return { dialect: 'postgres', connectionString: testPg };
     }

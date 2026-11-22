@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import argon2 from 'argon2';
 import type { NextFunction, Request, Response } from 'express';
 import type { UserRole } from '../src/shared/types';
-import { getRuntimeEnv, resolveSessionSecret } from './config';
-import { getDb } from './db';
+import { KNOWN_USER_ROLES } from './authz';
+import { getRuntimeEnv, isStrictSecurityEnv, resolveSessionSecret } from './config';
+import { getDb, type DbClient } from './db';
 
 export interface AuthenticatedRequest extends Request {
   user?: {
@@ -214,9 +215,13 @@ async function resolveVerifiedUserFromRequest(req: AuthenticatedRequest): Promis
     role: string;
     token_version: number;
     deleted_at: string | null;
-  }>('SELECT id, email, full_name, role, token_version, deleted_at FROM users WHERE id = ?', [verified.id]);
+    disabled_at: string | null;
+  }>('SELECT id, email, full_name, role, token_version, deleted_at, disabled_at FROM users WHERE id = ?', [verified.id]);
 
-  if (!dbUser || dbUser.deleted_at) {
+  if (!dbUser || dbUser.deleted_at || dbUser.disabled_at) {
+    return null;
+  }
+  if (!KNOWN_USER_ROLES.has(dbUser.role as UserRole)) {
     return null;
   }
   if (Number(dbUser.token_version ?? 1) !== verified.tokenVersion) {
@@ -262,7 +267,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
 export function requireRole(...roles: UserRole[]) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
     await requireAuth(req, res, () => {
-      if (!req.user || !roles.includes(req.user.role)) {
+      if (!req.user || !KNOWN_USER_ROLES.has(req.user.role) || !roles.includes(req.user.role)) {
         res.status(403).json({
           error: 'Accès refusé : droits insuffisants pour cette opération.',
         });
@@ -304,36 +309,111 @@ export async function resetLoginFailures(userId: string): Promise<void> {
   );
 }
 
-// Sliding-window in-memory rate limiter with periodic pruning
+// Distributed database-backed rate limiter (with synchronous test epoch isolation)
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+let rateLimitTestEpoch = 0;
+
+function checkInMemoryRateLimit(key: string, maxRequests: number, windowMs: number): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (now > v.resetAt) rateBuckets.delete(k);
+    }
+  }
+  const bucket = rateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true };
+  }
+  if (bucket.count >= maxRequests) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  }
+  bucket.count += 1;
+  return { allowed: true };
+}
 
 export function rateLimit(maxRequests: number, windowMs: number, scopeKey = 'global') {
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const now = Date.now();
-    if (rateBuckets.size > 5000) {
-      for (const [k, v] of rateBuckets.entries()) {
-        if (now > v.resetAt) rateBuckets.delete(k);
+    const nowIso = new Date(now).toISOString();
+    const nextResetIso = new Date(now + windowMs).toISOString();
+    const epochSuffix = getRuntimeEnv() === 'test' ? `:e${rateLimitTestEpoch}` : '';
+    const key = `${req.ip || 'local'}:${scopeKey}:${req.baseUrl}${epochSuffix}`;
+
+    try {
+      const db = getDb();
+      const decision = await db.transaction(async (tx) => {
+        if (tx.dialect === 'postgres') {
+          await tx.execute('SELECT pg_advisory_xact_lock(hashtext(?))', [`rl:${key}`]);
+        }
+
+        const existing = await tx.queryOne<{ window_reset_at: string; hit_count: number }>(
+          'SELECT window_reset_at, hit_count FROM rate_limit_buckets WHERE bucket_key = ?',
+          [key]
+        );
+
+        if (!existing || new Date(existing.window_reset_at).getTime() <= now) {
+          await tx.execute(
+            `INSERT INTO rate_limit_buckets (bucket_key, window_reset_at, hit_count, updated_at)
+             VALUES (?, ?, 1, ?)
+             ON CONFLICT (bucket_key) DO UPDATE SET
+               window_reset_at = EXCLUDED.window_reset_at,
+               hit_count = 1,
+               updated_at = EXCLUDED.updated_at`,
+            [key, nextResetIso, nowIso]
+          );
+          return { allowed: true as const };
+        }
+
+        const hits = Number(existing.hit_count ?? 0);
+        if (hits >= maxRequests) {
+          const resetMs = new Date(existing.window_reset_at).getTime();
+          return {
+            allowed: false as const,
+            retryAfterSec: Math.max(1, Math.ceil((resetMs - now) / 1000)),
+          };
+        }
+
+        await tx.execute('UPDATE rate_limit_buckets SET hit_count = hit_count + 1, updated_at = ? WHERE bucket_key = ?', [
+          nowIso,
+          key,
+        ]);
+        return { allowed: true as const };
+      });
+
+      if (!decision.allowed) {
+        res.setHeader('Retry-After', String(decision.retryAfterSec));
+        res.status(429).json({ error: 'Trop de requêtes. Veuillez patienter avant de réessayer.' });
+        return;
       }
-    }
-    const key = `${req.ip || 'local'}:${scopeKey}:${req.baseUrl}`;
-    const bucket = rateBuckets.get(key);
-    if (!bucket || now > bucket.resetAt) {
-      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
       next();
-      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const missingTable = /no such table|does not exist|relation .* does not exist/i.test(msg);
+      if (missingTable && !isStrictSecurityEnv()) {
+        const memDecision = checkInMemoryRateLimit(key, maxRequests, windowMs);
+        if (!memDecision.allowed) {
+          res.setHeader('Retry-After', String(memDecision.retryAfterSec ?? 1));
+          res.status(429).json({ error: 'Trop de requêtes. Veuillez patienter avant de réessayer.' });
+          return;
+        }
+        next();
+        return;
+      }
+      console.error('Rate limit storage error:', err);
+      res.status(503).json({ error: 'Service de limitation de débit indisponible.' });
     }
-    if (bucket.count >= maxRequests) {
-      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
-      res.status(429).json({ error: 'Trop de requêtes. Veuillez patienter avant de réessayer.' });
-      return;
-    }
-    bucket.count += 1;
-    next();
   };
 }
 
-export function clearRateLimitBucketsForTests(): void {
+export async function clearRateLimitBucketsForTests(): Promise<void> {
   rateBuckets.clear();
+  rateLimitTestEpoch += 1;
+  try {
+    await getDb().execute('DELETE FROM rate_limit_buckets');
+  } catch {
+    // Ignore when called before test DB schema initialization
+  }
 }
 
 export function sanitizeContentDispositionFilename(rawName: string): string {
@@ -388,9 +468,13 @@ export async function writeAuditLog(params: {
   resourceId?: string | null;
   ipAddress?: string | null;
   details?: Record<string, unknown>;
+  critical?: boolean;
+  client?: DbClient;
 }): Promise<void> {
+  const isCritical = params.critical !== false;
+  const targetDb = params.client ?? getDb();
   try {
-    await getDb().execute(
+    await targetDb.execute(
       'INSERT INTO audit_logs (id, actor_user_id, actor_role, action, resource_type, resource_id, ip_address, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         `aud-${crypto.randomUUID().slice(0, 8)}`,
@@ -406,5 +490,10 @@ export async function writeAuditLog(params: {
     );
   } catch (err) {
     console.error('Failed to write audit log:', err);
+    if (isCritical) {
+      throw new Error(
+        `AUDIT_LOG_FAILURE: impossible de journaliser l'opération critique ${params.action} (${err instanceof Error ? err.message : 'erreur DB'}).`
+      );
+    }
   }
 }

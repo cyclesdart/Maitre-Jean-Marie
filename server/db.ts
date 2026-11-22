@@ -1,10 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import type { ConnectionOptions } from 'node:tls';
-import { getDatabaseTargetConfig, getRuntimeEnv, isStrictSecurityEnv, type DatabaseTargetConfig } from './config';
+import {
+  getDatabaseTargetConfig,
+  getRuntimeEnv,
+  isDemoOrSeedBlockedEnv,
+  type DatabaseTargetConfig,
+} from './config';
 import { runMigrationsUp } from './migrations';
 import { hashPassword } from './security';
 
@@ -75,6 +81,9 @@ function normalizeSqliteRow<T>(row: Record<string, unknown> | undefined): T | nu
 }
 
 function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
+  let txMutex: Promise<void> = Promise.resolve();
+  const activeTxStore = new AsyncLocalStorage<boolean>();
+
   const client: DbClient = {
     dialect: 'sqlite',
     async queryAll<T>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -93,14 +102,25 @@ function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
       sqliteDb.exec(sql);
     },
     async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      if (activeTxStore.getStore() === true) {
+        return fn(client);
+      }
+      let release!: () => void;
+      const waitPrev = txMutex;
+      txMutex = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await waitPrev;
       sqliteDb.exec('BEGIN IMMEDIATE');
       try {
-        const result = await fn(client);
+        const result = await activeTxStore.run(true, () => fn(client));
         sqliteDb.exec('COMMIT');
         return result;
       } catch (err) {
         sqliteDb.exec('ROLLBACK');
         throw err;
+      } finally {
+        release();
       }
     },
   };
@@ -261,10 +281,12 @@ export function buildPgPoolConfig(
 ): BuiltPgPoolConfig {
   const env = opts?.env ?? process.env;
   const runtimeEnv = (env.NODE_ENV || getRuntimeEnv()).toLowerCase();
+  const appEnv = (env.APP_ENV || '').trim().toLowerCase();
   const strict =
     opts?.strictSecurity ??
     ((runtimeEnv === 'production' ||
-      (env.APP_ENV || '').trim().toLowerCase() === 'staging' ||
+      appEnv === 'staging' ||
+      appEnv === 'production' ||
       env.STAGING_STRICT === 'true') &&
       runtimeEnv !== 'test');
 
@@ -440,6 +462,11 @@ export async function initDatabaseSchema(targetDb: DbAdapter = getDb()): Promise
 }
 
 export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promise<void> {
+  if (isDemoOrSeedBlockedEnv()) {
+    throw new Error(
+      'SÉCURITÉ DONNÉES : seedDatabaseIfEmpty() (comptes et données de démonstration) est strictement interdit en staging ou production.'
+    );
+  }
   const precheckUsers = await targetDb.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
   if (Number(precheckUsers?.cnt ?? 0) > 0) return;
 

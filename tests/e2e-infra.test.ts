@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { createConfiguredExpressApp } from '../server/app';
-import { assertDestructiveTestEnvironmentSafe, getStorageConfig } from '../server/config';
+import { assertDestructiveTestEnvironmentSafe, getStorageConfig, verifyPgServerTestTargetIdentity } from '../server/config';
 import { createDbAdapter, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { runMigrationsUp } from '../server/migrations';
 import { getEncryptedObject } from '../server/storage';
@@ -49,6 +49,7 @@ test('E2E INFRA RÉELLE: PostgreSQL (lrp-test) + ClamAV réel + AES-256-GCM + Sc
   const baseUrl = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
 
   try {
+    await verifyPgServerTestTargetIdentity(pgDb, testPgUrl!);
     await runMigrationsUp(pgDb);
     await seedDatabaseIfEmpty(pgDb);
 

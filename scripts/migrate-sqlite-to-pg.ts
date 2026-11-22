@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertSafeMigrationTarget, isDemoOrSeedBlockedEnv } from '../server/config';
 import { createDbAdapter, type DbAdapter } from '../server/db';
 import { runMigrationsUp } from '../server/migrations';
 
@@ -13,6 +14,7 @@ export const TABLE_COPY_ORDER = [
   'professional_accounts',
   'consent_records',
   'cases',
+  'case_assignments',
   'tasks',
   'case_people',
   'case_properties',
@@ -37,7 +39,19 @@ export const TABLE_COPY_ORDER = [
   'orphan_file_candidates',
   'transmission_attempts',
   'sale_proof_history',
+  'rate_limit_buckets',
 ];
+
+const DEMO_USER_IDS = new Set([
+  'user-nadia',
+  'user-marc',
+  'user-sophie',
+  'facilitator-jm',
+  'admin-m432hz',
+  'pro-notaire',
+]);
+
+const DEMO_EMAIL_REGEX = /@(exemple\.(gp|mq|fr)|facilitation-patrimoine\.fr|m432hz\.io|notaires\.exemple\.fr)$/i;
 
 export interface SqliteToPgSummaryRow {
   sourceCount: number;
@@ -45,14 +59,30 @@ export interface SqliteToPgSummaryRow {
   targetCount: number;
 }
 
+export async function assertSourceFreeOfDemoAccountsForStrictEnv(sourceDb: DbAdapter): Promise<void> {
+  if (!isDemoOrSeedBlockedEnv()) return;
+  const users = await sourceDb.queryAll<{ id: string; email: string }>('SELECT id, email FROM users');
+  const demoHits = users.filter((u) => DEMO_USER_IDS.has(String(u.id)) || DEMO_EMAIL_REGEX.test(String(u.email)));
+  if (demoHits.length > 0) {
+    throw new Error(
+      `SÉCURITÉ STAGING/PROD : la base SQLite source contient ${demoHits.length} compte(s) de démonstration interdits en environnement staging ou production (${demoHits.map((d) => d.id).join(', ')}).`
+    );
+  }
+}
+
 export async function migrateSqliteToPostgres(params: {
   sourceDb: DbAdapter;
   targetDb: DbAdapter;
   dryRun?: boolean;
+  allowDemoSeedData?: boolean;
 }): Promise<Record<string, SqliteToPgSummaryRow>> {
-  const { sourceDb, targetDb, dryRun = false } = params;
+  const { sourceDb, targetDb, dryRun = false, allowDemoSeedData = false } = params;
   await runMigrationsUp(sourceDb);
   await runMigrationsUp(targetDb);
+
+  if (!allowDemoSeedData) {
+    await assertSourceFreeOfDemoAccountsForStrictEnv(sourceDb);
+  }
 
   const summary: Record<string, SqliteToPgSummaryRow> = {};
 
@@ -117,6 +147,8 @@ async function main() {
   if (!pgUrl || !/^postgres(ql)?:\/\//i.test(pgUrl)) {
     throw new Error('DATABASE_URL / MIGRATION_DATABASE_URL PostgreSQL valide requis pour la migration.');
   }
+
+  assertSafeMigrationTarget({ action: 'up', connectionString: pgUrl });
 
   const sourceDb = createDbAdapter({ dialect: 'sqlite', sqlitePath });
   const targetDb = createDbAdapter({ dialect: 'postgres', connectionString: pgUrl });

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { migrateSqliteToPostgres, TABLE_COPY_ORDER } from '../scripts/migrate-sqlite-to-pg';
-import { assertDestructiveTestEnvironmentSafe } from '../server/config';
+import { assertDestructiveTestEnvironmentSafe, verifyPgServerTestTargetIdentity } from '../server/config';
 import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
@@ -13,6 +13,8 @@ import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMe
 const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
 
 const APP_TABLES_REVERSE_ORDER = [
+  'rate_limit_buckets',
+  'case_assignments',
   'sale_proof_history',
   'transmission_attempts',
   'orphan_file_candidates',
@@ -71,29 +73,30 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-pg-mig-'));
 
   try {
-    // 1. Pool connection check
+    // 1. Pool connection & strict server-side TEST identity verification before ANY destructive DDL
     const healthy = await pgDb.healthCheck();
     assert.equal(healthy, true, 'PostgreSQL test pool must respond to SELECT 1');
+    await verifyPgServerTestTargetIdentity(pgDb, testPgUrl);
 
     // Reset ONLY application tables inside public (never DROP SCHEMA public CASCADE on Supabase)
     await resetApplicationTablesOnly(pgDb);
 
     // 2. Clean migrations from empty application state
     const upClean = await runMigrationsUp(pgDb);
-    assert.deepEqual(upClean.applied, ['001', '002']);
+    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005']);
 
     // 3. Idempotence check
     const upIdempotent = await runMigrationsUp(pgDb);
     assert.deepEqual(upIdempotent.applied, []);
-    assert.deepEqual(upIdempotent.skipped, ['001', '002']);
+    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005']);
 
-    // 4. Full up -> down -> down -> up cycle (002 -> 001 -> clean -> 001 -> 002)
-    const down002 = await rollbackLastMigration(pgDb);
-    assert.equal(down002.rolledBack, '002');
-    const down001 = await rollbackLastMigration(pgDb);
-    assert.equal(down001.rolledBack, '001');
+    // 4. Full up -> down -> up cycle (005 -> ... -> 001 -> clean -> 001..005)
+    for (const ver of ['005', '004', '003', '002', '001']) {
+      const rolled = await rollbackLastMigration(pgDb);
+      assert.equal(rolled.rolledBack, ver);
+    }
     const upReapplied = await runMigrationsUp(pgDb);
-    assert.deepEqual(upReapplied.applied, ['001', '002']);
+    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005']);
 
     // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
     const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
@@ -113,7 +116,7 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     assert.equal(readiness.ready, true);
     assert.equal(readiness.pending.length, 0);
 
-    // 4c. Verify all 32 application tables + schema_migrations exist in public schema
+    // 4c. Verify all 34 application tables + schema_migrations exist in public schema and have RLS enabled
     const tableRows = await pgDb.queryAll<{ table_name: string }>(
       "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
     );
@@ -122,11 +125,16 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       assert.ok(presentTables.has(expectedTable), `Table attendue manquante dans PostgreSQL : ${expectedTable}`);
     }
 
-    // 5. Verify all 24 performance indexes exist
+    const rlsDisabled = await pgDb.queryAll<{ tablename: string }>(
+      "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = false AND tablename <> 'lrp_environment_guard'"
+    );
+    assert.equal(rlsDisabled.length, 0, `Tables sans RLS actif : ${rlsDisabled.map((r) => r.tablename).join(', ')}`);
+
+    // 5. Verify all 29 performance indexes exist
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
     );
-    assert.equal(idxRows.length, 24, `Attendu 24 index idx_*, trouvé ${idxRows.length}`);
+    assert.equal(idxRows.length, 29, `Attendu 29 index idx_*, trouvé ${idxRows.length}`);
 
     // 6. Verify foreign key constraints & transaction rollback on error
     await assert.rejects(

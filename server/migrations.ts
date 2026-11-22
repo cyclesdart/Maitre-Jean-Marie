@@ -48,16 +48,156 @@ export function loadMigrationFiles(dialect: 'postgres' | 'sqlite'): MigrationFil
 }
 
 function splitSqlStatements(sql: string): string[] {
-  return sql
-    .split(/;\s*(?:\r?\n|$)/)
-    .map((s) =>
-      s
-        .split(/\r?\n/)
-        .filter((line) => !line.trim().startsWith('--'))
-        .join('\n')
-        .trim()
-    )
-    .filter((s) => s.length > 0);
+  const statements: string[] = [];
+  let current = '';
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  let prevWord = '';
+  let prevPrevWord = '';
+  let sawTriggerHeader = false;
+  let inTriggerBlock = false;
+  let triggerCaseDepth = 0;
+  let triggerEnded = false;
+
+  const resetStatementState = () => {
+    prevWord = '';
+    prevPrevWord = '';
+    sawTriggerHeader = false;
+    inTriggerBlock = false;
+    triggerCaseDepth = 0;
+    triggerEnded = false;
+  };
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        if (current.trim().length > 0) current += '\n';
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inSingleQuote) {
+      current += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          current += "'";
+          i += 1;
+        } else {
+          inSingleQuote = false;
+        }
+      }
+      continue;
+    }
+
+    if (inDoubleQuote) {
+      current += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inDoubleQuote = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingleQuote = true;
+      current += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      current += ch;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) {
+        j += 1;
+      }
+      const rawWord = sql.slice(i, j);
+      const word = rawWord.toUpperCase();
+      current += rawWord;
+      i = j - 1;
+
+      if (!inTriggerBlock) {
+        if (
+          word === 'TRIGGER' &&
+          (prevWord === 'CREATE' ||
+            (prevPrevWord === 'CREATE' && (prevWord === 'TEMP' || prevWord === 'TEMPORARY')))
+        ) {
+          sawTriggerHeader = true;
+        } else if (sawTriggerHeader && word === 'BEGIN') {
+          inTriggerBlock = true;
+          sawTriggerHeader = false;
+          triggerCaseDepth = 0;
+          triggerEnded = false;
+        }
+      } else {
+        if (word === 'CASE') {
+          triggerCaseDepth += 1;
+        } else if (word === 'END') {
+          if (triggerCaseDepth > 0) {
+            triggerCaseDepth -= 1;
+          } else {
+            triggerEnded = true;
+          }
+        }
+      }
+
+      prevPrevWord = prevWord;
+      prevWord = word;
+      continue;
+    }
+
+    current += ch;
+
+    if (ch === ';') {
+      if (!inTriggerBlock || triggerEnded) {
+        const stmt = current.trim().replace(/;+\s*$/, '').trim();
+        if (stmt.length > 0) statements.push(stmt);
+        current = '';
+        resetStatementState();
+      }
+    }
+  }
+
+  const tail = current.trim().replace(/;+\s*$/, '').trim();
+  if (tail.length > 0) {
+    statements.push(tail);
+  }
+  return statements;
 }
 
 async function ensureMigrationsTable(db: DbClient): Promise<void> {

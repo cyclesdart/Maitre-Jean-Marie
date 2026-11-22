@@ -12,11 +12,19 @@ import type {
   SaleProofType,
   SaleValidationState,
   TransmissionRecord,
+  UserRole,
 } from '../src/shared/types';
 import {
   calculateCompletenessScore,
   generateRequirementsForCase,
 } from '../src/shared/workflow';
+import {
+  authorizeCaseAccess,
+  getFacilitatorScope,
+  getProfessionalScope,
+  isActorAccountActive,
+  KNOWN_USER_ROLES,
+} from './authz';
 import { getDb, type DbClient } from './db';
 
 function mapCaseRow(row: Record<string, unknown>): CaseSummary {
@@ -48,7 +56,15 @@ function mapCaseRow(row: Record<string, unknown>): CaseSummary {
 
 export async function listCasesForActor(actor: { id: string; role: string }): Promise<CaseSummary[]> {
   const db = getDb();
-  if (actor.role === 'facilitator' || actor.role === 'admin') {
+  if (!KNOWN_USER_ROLES.has(actor.role as UserRole)) {
+    return [];
+  }
+  const activeCheck = await isActorAccountActive(actor.id, db);
+  if (!activeCheck.active) {
+    return [];
+  }
+
+  if (actor.role === 'admin') {
     const rows = await db.queryAll<Record<string, unknown>>(`
       SELECT c.*, u.full_name as owner_name, u.email as owner_email
       FROM cases c
@@ -58,6 +74,70 @@ export async function listCasesForActor(actor: { id: string; role: string }): Pr
     return rows.map(mapCaseRow);
   }
 
+  if (actor.role === 'facilitator') {
+    const facScope = await getFacilitatorScope(actor.id, db);
+    if (!facScope.eligible) {
+      return [];
+    }
+    if (facScope.restrictedScope) {
+      const rows = await db.queryAll<Record<string, unknown>>(
+        `SELECT DISTINCT c.*, u.full_name as owner_name, u.email as owner_email
+         FROM cases c
+         JOIN users u ON u.id = c.owner_user_id
+         JOIN case_assignments ca ON ca.case_id = c.id
+         WHERE ca.actor_role = 'facilitator'
+           AND ca.scope_status = 'ACTIVE'
+           AND ca.assignee_user_id = ?
+         ORDER BY c.updated_at DESC`,
+        [actor.id]
+      );
+      return rows.map(mapCaseRow);
+    }
+
+    const rows = await db.queryAll<Record<string, unknown>>(`
+      SELECT c.*, u.full_name as owner_name, u.email as owner_email
+      FROM cases c
+      JOIN users u ON u.id = c.owner_user_id
+      ORDER BY c.updated_at DESC
+    `);
+    return rows.map(mapCaseRow);
+  }
+
+  if (actor.role === 'professional') {
+    const proScope = await getProfessionalScope(actor.id, db);
+    if (!proScope.eligible) {
+      return [];
+    }
+    if (proScope.organizationId) {
+      const rows = await db.queryAll<Record<string, unknown>>(
+        `SELECT DISTINCT c.*, u.full_name as owner_name, u.email as owner_email
+         FROM cases c
+         JOIN users u ON u.id = c.owner_user_id
+         JOIN case_assignments ca ON ca.case_id = c.id
+         WHERE ca.actor_role = 'professional'
+           AND ca.scope_status = 'ACTIVE'
+           AND (ca.assignee_user_id = ? OR ca.organization_id = ?)
+         ORDER BY c.updated_at DESC`,
+        [actor.id, proScope.organizationId]
+      );
+      return rows.map(mapCaseRow);
+    }
+
+    const rows = await db.queryAll<Record<string, unknown>>(
+      `SELECT DISTINCT c.*, u.full_name as owner_name, u.email as owner_email
+       FROM cases c
+       JOIN users u ON u.id = c.owner_user_id
+       JOIN case_assignments ca ON ca.case_id = c.id
+       WHERE ca.actor_role = 'professional'
+         AND ca.scope_status = 'ACTIVE'
+         AND ca.assignee_user_id = ?
+       ORDER BY c.updated_at DESC`,
+      [actor.id]
+    );
+    return rows.map(mapCaseRow);
+  }
+
+  // Standard user: strictly their own cases
   const rows = await db.queryAll<Record<string, unknown>>(
     `SELECT c.*, u.full_name as owner_name, u.email as owner_email
      FROM cases c
@@ -219,6 +299,12 @@ export async function getCaseDetail(caseId: string, client?: DbClient): Promise<
       saleProofReference: t.sale_proof_reference ? String(t.sale_proof_reference) : null,
       saleProofDocumentId: t.sale_proof_document_id ? String(t.sale_proof_document_id) : null,
       saleValidationState: (t.sale_validation_state ? String(t.sale_validation_state) : 'NONE') as SaleValidationState,
+      saleExternalVerificationStatus: t.sale_external_verification_status
+        ? String(t.sale_external_verification_status)
+        : null,
+      saleExternalVerificationNote: t.sale_external_verification_note
+        ? String(t.sale_external_verification_note)
+        : null,
       packageSummary: String(t.package_summary),
       createdAt: String(t.created_at),
       updatedAt: String(t.updated_at),
@@ -504,23 +590,26 @@ export async function retrieveRagSources(params: {
   let authorizedCaseSummary: string | null = null;
   if (params.actor && params.caseId) {
     const c = await getCaseDetail(params.caseId);
-    const isAllowed =
-      c &&
-      (c.ownerUserId === params.actor.id ||
-        params.actor.role === 'facilitator' ||
-        params.actor.role === 'admin');
-    if (isAllowed && c) {
-      const missing = c.requirements.filter((r) => r.status === 'MISSING' || r.status === 'REJECTED');
-      const exceptions = c.requirements.filter((r) => r.status === 'EXCEPTION_REVIEW');
-      authorizedCaseSummary = `Dossier ${c.reference} (${c.title}) — Territoire : ${c.territory} (${c.commune}). Score de complétude : ${c.completenessScore} %. Étape : ${c.workflowStage}. Pièces manquantes (${missing.length}) : ${
-        missing.map((m) => m.title).join(', ') || 'aucune'
-      }. Exceptions IA à vérifier : ${exceptions.length}.`;
-
-      topSources.unshift({
-        sourceType: 'DOSSIER',
-        title: `Dossier autorisé ${c.reference}`,
-        excerpt: authorizedCaseSummary,
+    if (c) {
+      const authz = await authorizeCaseAccess({
+        actor: { id: params.actor.id, role: params.actor.role as UserRole },
+        caseId: c.id,
+        ownerUserId: c.ownerUserId,
+        action: 'read',
       });
+      if (authz.allowed) {
+        const missing = c.requirements.filter((r) => r.status === 'MISSING' || r.status === 'REJECTED');
+        const exceptions = c.requirements.filter((r) => r.status === 'EXCEPTION_REVIEW');
+        authorizedCaseSummary = `Dossier ${c.reference} (${c.title}) — Territoire : ${c.territory} (${c.commune}). Score de complétude : ${c.completenessScore} %. Étape : ${c.workflowStage}. Pièces manquantes (${missing.length}) : ${
+          missing.map((m) => m.title).join(', ') || 'aucune'
+        }. Exceptions IA à vérifier : ${exceptions.length}.`;
+
+        topSources.unshift({
+          sourceType: 'DOSSIER',
+          title: `Dossier autorisé ${c.reference}`,
+          excerpt: authorizedCaseSummary,
+        });
+      }
     }
   } else if (params.actor && !params.caseId) {
     const owned = await listCasesForActor(params.actor);
