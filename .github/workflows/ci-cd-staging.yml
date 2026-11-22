@@ -6,6 +6,12 @@ on:
       - main
       - staging
   workflow_dispatch:
+    inputs:
+      run_staging_deploy:
+        description: 'Autoriser les migrations Supabase staging et le déploiement Netlify'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-${{ github.ref }}
@@ -97,6 +103,7 @@ jobs:
 
   migrate-and-deploy-staging:
     name: Migrate Supabase Staging & Deploy
+    if: github.event_name == 'push' || inputs.run_staging_deploy == true
     needs: [verify-and-build, pg-integration-tests]
     runs-on: ubuntu-latest
     environment: staging
