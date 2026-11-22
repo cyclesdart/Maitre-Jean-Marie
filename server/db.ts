@@ -398,6 +398,7 @@ export function createDbAdapter(overrideConfig?: DatabaseTargetConfig): DbAdapte
   fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
   const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: typeof import('node:sqlite').DatabaseSync };
   const sqliteDb: DatabaseSync = new DatabaseSync(sqlitePath);
+  sqliteDb.exec('PRAGMA busy_timeout = 5000;');
   sqliteDb.exec('PRAGMA journal_mode = WAL;');
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
   const base = createSqliteClient(sqliteDb);
@@ -439,69 +440,73 @@ export async function initDatabaseSchema(targetDb: DbAdapter = getDb()): Promise
 }
 
 export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promise<void> {
-  const existingUsers = await targetDb.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
-  if (Number(existingUsers?.cnt ?? 0) > 0) return;
+  const precheckUsers = await targetDb.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
+  if (Number(precheckUsers?.cnt ?? 0) > 0) return;
 
   const now = '2026-11-18T10:00:00.000Z';
   const defaultPwdHash = await hashPassword('DemoPatrimoine2026!');
 
-  // 1. Case types
-  await targetDb.execute(
-    'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1)',
-    ['indivision', 'Indivision immobilière ou familiale', 'Identification des co-indivisaires, titres et parcelles.']
-  );
-  await targetDb.execute(
-    'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1)',
-    ['succession', 'Succession ouverte', 'Réunion des actes d’état civil, notoriété et inventaire patrimonial.']
-  );
-  await targetDb.execute(
-    'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1)',
-    ['vente', 'Projet de vente en indivision', 'Préparation complète du dossier avant signature chez le notaire.']
-  );
-  await targetDb.execute(
-    'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1)',
-    ['transmission', 'Transmission patrimoniale', 'Organisation anticipée et évaluation documentaire du patrimoine.']
-  );
-  await targetDb.execute(
-    'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1)',
-    ['patrimoine', 'Régularisation de patrimoine', 'Reconstitution des titres de propriété et relevés cadastraux.']
-  );
+  await targetDb.transaction(async (tx) => {
+    const existingUsers = await tx.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
+    if (Number(existingUsers?.cnt ?? 0) > 0) return;
 
-  // 2. Users (hashed with Argon2id)
-  const insertUserSql =
-    'INSERT INTO users (id, email, password_hash, full_name, role, territory, phone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
-  await targetDb.execute(insertUserSql, ['user-nadia', 'nadia.deschamps@exemple.gp', defaultPwdHash, 'Nadia Deschamps', 'user', 'Guadeloupe', '+590 690 12 34 56', now]);
-  await targetDb.execute(insertUserSql, ['user-marc', 'marc.bellony@exemple.mq', defaultPwdHash, 'Marc-Antoine Bellony', 'user', 'Martinique', '+596 696 45 78 90', now]);
-  await targetDb.execute(insertUserSql, ['user-sophie', 'sophie.laurent@exemple.fr', defaultPwdHash, 'Sophie Laurent', 'user', 'France métropolitaine', '+33 6 12 34 56 78', now]);
-  await targetDb.execute(insertUserSql, ['facilitator-jm', 'jeanmarie@facilitation-patrimoine.fr', defaultPwdHash, 'Maître Jean-Marie', 'facilitator', 'Guadeloupe', '+590 590 00 11 22', now]);
-  await targetDb.execute(insertUserSql, ['admin-m432hz', 'ops@m432hz.io', defaultPwdHash, 'M432Hz Opérateur', 'admin', 'France métropolitaine', '+33 1 80 00 00 00', now]);
-  await targetDb.execute(insertUserSql, ['pro-notaire', 'office.caraibes@notaires.exemple.fr', defaultPwdHash, 'Étude Notariale Caraïbes', 'professional', 'Guadeloupe', '+590 590 88 99 00', now]);
+    // 1. Case types (idempotent in case of prior partial seed)
+    await tx.execute(
+      'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING',
+      ['indivision', 'Indivision immobilière ou familiale', 'Identification des co-indivisaires, titres et parcelles.']
+    );
+    await tx.execute(
+      'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING',
+      ['succession', 'Succession ouverte', 'Réunion des actes d’état civil, notoriété et inventaire patrimonial.']
+    );
+    await tx.execute(
+      'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING',
+      ['vente', 'Projet de vente en indivision', 'Préparation complète du dossier avant signature chez le notaire.']
+    );
+    await tx.execute(
+      'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING',
+      ['transmission', 'Transmission patrimoniale', 'Organisation anticipée et évaluation documentaire du patrimoine.']
+    );
+    await tx.execute(
+      'INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING',
+      ['patrimoine', 'Régularisation de patrimoine', 'Reconstitution des titres de propriété et relevés cadastraux.']
+    );
 
-  await targetDb.execute(
+    // 2. Users (hashed with Argon2id)
+    const insertUserSql =
+      'INSERT INTO users (id, email, password_hash, full_name, role, territory, phone, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+  await tx.execute(insertUserSql, ['user-nadia', 'nadia.deschamps@exemple.gp', defaultPwdHash, 'Nadia Deschamps', 'user', 'Guadeloupe', '+590 690 12 34 56', now]);
+  await tx.execute(insertUserSql, ['user-marc', 'marc.bellony@exemple.mq', defaultPwdHash, 'Marc-Antoine Bellony', 'user', 'Martinique', '+596 696 45 78 90', now]);
+  await tx.execute(insertUserSql, ['user-sophie', 'sophie.laurent@exemple.fr', defaultPwdHash, 'Sophie Laurent', 'user', 'France métropolitaine', '+33 6 12 34 56 78', now]);
+  await tx.execute(insertUserSql, ['facilitator-jm', 'jeanmarie@facilitation-patrimoine.fr', defaultPwdHash, 'Maître Jean-Marie', 'facilitator', 'Guadeloupe', '+590 590 00 11 22', now]);
+  await tx.execute(insertUserSql, ['admin-m432hz', 'ops@m432hz.io', defaultPwdHash, 'M432Hz Opérateur', 'admin', 'France métropolitaine', '+33 1 80 00 00 00', now]);
+  await tx.execute(insertUserSql, ['pro-notaire', 'office.caraibes@notaires.exemple.fr', defaultPwdHash, 'Étude Notariale Caraïbes', 'professional', 'Guadeloupe', '+590 590 88 99 00', now]);
+
+  await tx.execute(
     'INSERT INTO profiles (user_id, preferred_territory, city, notes, updated_at) VALUES (?, ?, ?, ?, ?)',
     ['user-nadia', 'Guadeloupe', 'Les Abymes', 'Dossier familial prioritaire concernant une maison individuelle et parcelle.', now]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO facilitators (id, user_id, display_name, title, organization, active) VALUES (?, ?, ?, ?, ?, 1)',
     ['fac-1', 'facilitator-jm', 'Maître Jean-Marie', 'Facilitateur Patrimonial', 'Cabinet Jean-Marie Facilitation']
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO organizations (id, name, org_type, territory, siret, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ['org-notaire-1', 'Office Notarial Pointe-à-Pitre / Les Abymes', 'Office notarial', 'Guadeloupe', '81234567800019', 'PREPARED', now]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO professional_accounts (id, user_id, organization_id, profession, office_name, commercial_active, extension_status, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)',
     ['pro-acc-1', 'pro-notaire', 'org-notaire-1', 'Notaire', 'Étude Notariale Caraïbes', 'PRÉPARÉ POUR EXTENSION', now]
   );
 
   const insertConsentSql =
     'INSERT INTO consent_records (id, user_id, purpose, granted, policy_version, recorded_at) VALUES (?, ?, ?, 1, ?, ?)';
-  await targetDb.execute(insertConsentSql, ['cons-1', 'user-nadia', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
-  await targetDb.execute(insertConsentSql, ['cons-2', 'user-marc', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
-  await targetDb.execute(insertConsentSql, ['cons-3', 'user-sophie', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
+  await tx.execute(insertConsentSql, ['cons-1', 'user-nadia', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
+  await tx.execute(insertConsentSql, ['cons-2', 'user-marc', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
+  await tx.execute(insertConsentSql, ['cons-3', 'user-sophie', 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]);
 
   // 4. Cases
   const insertCaseSql = `
@@ -512,7 +517,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
       is_blocked, blocked_reason, facilitator_notes, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
-  await targetDb.execute(insertCaseSql, [
+  await tx.execute(insertCaseSql, [
     'case-gp-001', 'IND-2026-GP-001', 'user-nadia', 'Indivision familiale — Maison Deschamps (Les Abymes)',
     'indivision', 'Guadeloupe', 'Les Abymes', 1, 1, 4, 245000,
     'Indivision suite au décès du père en 2021. 4 héritiers identifiés, bien bâti sur parcelle cadastrale AB-412.',
@@ -520,7 +525,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'Dossier bien engagé. Il manque encore le titre de propriété original et l’acte de notoriété (ou confirmation s’il reste à établir).',
     '2026-11-10T09:00:00.000Z', '2026-11-18T11:20:00.000Z',
   ]);
-  await targetDb.execute(insertCaseSql, [
+  await tx.execute(insertCaseSql, [
     'case-mq-002', 'VEN-2026-MQ-002', 'user-marc', 'Projet de vente en indivision — Terrain Morne-Rouge',
     'vente', 'Martinique', 'Fort-de-France', 1, 0, 3, 180000,
     'Vente souhaitée d’un terrain familial entre trois frères et sœurs. Une pièce scannée présente une incertitude sur la parcelle.',
@@ -529,7 +534,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'Contacter Marc-Antoine pour confirmer le numéro exact de section cadastrale.',
     '2026-11-12T14:30:00.000Z', '2026-11-18T16:00:00.000Z',
   ]);
-  await targetDb.execute(insertCaseSql, [
+  await tx.execute(insertCaseSql, [
     'case-fr-003', 'TRN-2026-FR-003', 'user-sophie', 'Transmission anticipée — Appartement Lyon 6e',
     'transmission', 'France métropolitaine', 'Lyon', 1, 0, 2, 420000,
     'Dossier complet et validé par Maître Jean-Marie, transmis à l’office notarial destinataire.',
@@ -540,18 +545,18 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
 
   const insertPersonSql =
     'INSERT INTO case_people (id, case_id, full_name, role_in_case, share_percent, identity_verified) VALUES (?, ?, ?, ?, ?, ?)';
-  await targetDb.execute(insertPersonSql, ['p-1', 'case-gp-001', 'Nadia Deschamps', 'Demandeuse / Co-indivisaire', 25, 1]);
-  await targetDb.execute(insertPersonSql, ['p-2', 'case-gp-001', 'Lucien Deschamps', 'Co-indivisaire', 25, 1]);
-  await targetDb.execute(insertPersonSql, ['p-3', 'case-gp-001', 'Céline Deschamps', 'Co-indivisaire', 25, 0]);
-  await targetDb.execute(insertPersonSql, ['p-4', 'case-gp-001', 'Marc Deschamps', 'Co-indivisaire', 25, 0]);
-  await targetDb.execute(insertPersonSql, ['p-5', 'case-mq-002', 'Marc-Antoine Bellony', 'Demandeur / Co-indivisaire', 33.3, 1]);
-  await targetDb.execute(insertPersonSql, ['p-6', 'case-fr-003', 'Sophie Laurent', 'Donatrice', 100, 1]);
+  await tx.execute(insertPersonSql, ['p-1', 'case-gp-001', 'Nadia Deschamps', 'Demandeuse / Co-indivisaire', 25, 1]);
+  await tx.execute(insertPersonSql, ['p-2', 'case-gp-001', 'Lucien Deschamps', 'Co-indivisaire', 25, 1]);
+  await tx.execute(insertPersonSql, ['p-3', 'case-gp-001', 'Céline Deschamps', 'Co-indivisaire', 25, 0]);
+  await tx.execute(insertPersonSql, ['p-4', 'case-gp-001', 'Marc Deschamps', 'Co-indivisaire', 25, 0]);
+  await tx.execute(insertPersonSql, ['p-5', 'case-mq-002', 'Marc-Antoine Bellony', 'Demandeur / Co-indivisaire', 33.3, 1]);
+  await tx.execute(insertPersonSql, ['p-6', 'case-fr-003', 'Sophie Laurent', 'Donatrice', 100, 1]);
 
   const insertPropSql =
     'INSERT INTO case_properties (id, case_id, label, territory, commune, cadastral_ref, estimated_value_eur) VALUES (?, ?, ?, ?, ?, ?, ?)';
-  await targetDb.execute(insertPropSql, ['prop-1', 'case-gp-001', 'Maison familiale R+1', 'Guadeloupe', 'Les Abymes', 'Section AB n° 412', 245000]);
-  await targetDb.execute(insertPropSql, ['prop-2', 'case-mq-002', 'Terrain agricole et constructible', 'Martinique', 'Morne-Rouge', 'Section D n° 189', 180000]);
-  await targetDb.execute(insertPropSql, ['prop-3', 'case-fr-003', 'Appartement T4 Cours Franklin Roosevelt', 'France métropolitaine', 'Lyon', 'Section AK n° 74 (lot 12)', 420000]);
+  await tx.execute(insertPropSql, ['prop-1', 'case-gp-001', 'Maison familiale R+1', 'Guadeloupe', 'Les Abymes', 'Section AB n° 412', 245000]);
+  await tx.execute(insertPropSql, ['prop-2', 'case-mq-002', 'Terrain agricole et constructible', 'Martinique', 'Morne-Rouge', 'Section D n° 189', 180000]);
+  await tx.execute(insertPropSql, ['prop-3', 'case-fr-003', 'Appartement T4 Cours Franklin Roosevelt', 'France métropolitaine', 'Lyon', 'Section AK n° 74 (lot 12)', 420000]);
 
   const insertReqSql = `
     INSERT INTO document_requirements (id, case_id, code, title, category, why, how_to_obtain, required, status, linked_document_id, facilitator_note)
@@ -569,49 +574,49 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     ) VALUES (?, ?, 'PROPOSITION IA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `;
 
-  await targetDb.execute(insertReqSql, ['req-101', 'case-gp-001', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF recto-verso CNI ou passeport.', 1, 'HUMAN_VALIDATED', 'doc-101', 'CNI conforme.']);
-  await targetDb.execute(insertReqSql, ['req-102', 'case-gp-001', 'acte_deces', 'Acte de décès', 'succession', 'Nécessaire pour documenter la succession.', 'Demande gratuite en mairie.', 1, 'HUMAN_VALIDATED', 'doc-102', 'Acte vérifié par Maître Jean-Marie.']);
-  await targetDb.execute(insertReqSql, ['req-103', 'case-gp-001', 'livret_famille', 'Livret de famille complet', 'etat_civil', 'Établit la filiation entre héritiers.', 'Scan PDF de toutes les pages.', 1, 'HUMAN_VALIDATED', 'doc-103', null]);
-  await targetDb.execute(insertReqSql, ['req-104', 'case-gp-001', 'extrait_naissance', 'Extraits d’acte de naissance', 'etat_civil', 'Confirme l’état civil de chaque héritier.', 'Service-public.fr ou mairie.', 1, 'HUMAN_VALIDATED', 'doc-104', null]);
-  await targetDb.execute(insertReqSql, ['req-105', 'case-gp-001', 'extrait_cadastral', 'Extrait cadastral (Section AB n° 412)', 'propriete', 'Identifie la parcelle exacte en Guadeloupe.', 'cadastre.gouv.fr', 1, 'AI_PROPOSED', 'doc-105', null]);
-  await targetDb.execute(insertReqSql, ['req-106', 'case-gp-001', 'titre_propriete', 'Titre de propriété ou attestation immobilière', 'propriete', 'Prouve l’origine de propriété du bien aux Abymes.', 'Acte notarié ou relevé SPF (3233-SD).', 1, 'MISSING', null, 'Pièce prioritaire manquante.']);
-  await targetDb.execute(insertReqSql, ['req-107', 'case-gp-001', 'pieces_identite_heritiers', "Pièces d'identité des autres héritiers", 'identite', 'Requis pour tous les co-indivisaires.', 'Copie PDF recto-verso de Céline et Marc.', 1, 'MISSING', null, 'En attente de transmission familiale.']);
+  await tx.execute(insertReqSql, ['req-101', 'case-gp-001', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF recto-verso CNI ou passeport.', 1, 'HUMAN_VALIDATED', 'doc-101', 'CNI conforme.']);
+  await tx.execute(insertReqSql, ['req-102', 'case-gp-001', 'acte_deces', 'Acte de décès', 'succession', 'Nécessaire pour documenter la succession.', 'Demande gratuite en mairie.', 1, 'HUMAN_VALIDATED', 'doc-102', 'Acte vérifié par Maître Jean-Marie.']);
+  await tx.execute(insertReqSql, ['req-103', 'case-gp-001', 'livret_famille', 'Livret de famille complet', 'etat_civil', 'Établit la filiation entre héritiers.', 'Scan PDF de toutes les pages.', 1, 'HUMAN_VALIDATED', 'doc-103', null]);
+  await tx.execute(insertReqSql, ['req-104', 'case-gp-001', 'extrait_naissance', 'Extraits d’acte de naissance', 'etat_civil', 'Confirme l’état civil de chaque héritier.', 'Service-public.fr ou mairie.', 1, 'HUMAN_VALIDATED', 'doc-104', null]);
+  await tx.execute(insertReqSql, ['req-105', 'case-gp-001', 'extrait_cadastral', 'Extrait cadastral (Section AB n° 412)', 'propriete', 'Identifie la parcelle exacte en Guadeloupe.', 'cadastre.gouv.fr', 1, 'AI_PROPOSED', 'doc-105', null]);
+  await tx.execute(insertReqSql, ['req-106', 'case-gp-001', 'titre_propriete', 'Titre de propriété ou attestation immobilière', 'propriete', 'Prouve l’origine de propriété du bien aux Abymes.', 'Acte notarié ou relevé SPF (3233-SD).', 1, 'MISSING', null, 'Pièce prioritaire manquante.']);
+  await tx.execute(insertReqSql, ['req-107', 'case-gp-001', 'pieces_identite_heritiers', "Pièces d'identité des autres héritiers", 'identite', 'Requis pour tous les co-indivisaires.', 'Copie PDF recto-verso de Céline et Marc.', 1, 'MISSING', null, 'En attente de transmission familiale.']);
 
-  await targetDb.execute(insertDocSql, ['doc-101', 'case-gp-001', 'req-101', 'CNI_Nadia_Deschamps.pdf', 'seed/cni_nadia.pdf', 'application/pdf', 412000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertAnaSql, ['ana-101', 'doc-101', "Pièce d'identité", 0.96, '["Nadia Deschamps"]', '["14/05/1979"]', '["Les Abymes, Guadeloupe"]', '["CNI-971-88412"]', '[]', 'PROPOSITION IA : Ce document semble être une pièce d’identité concernant Nadia Deschamps.', 'République Française Carte Nationale d’Identité Nadia Deschamps née le 14/05/1979 aux Abymes.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-101', 'case-gp-001', 'req-101', 'CNI_Nadia_Deschamps.pdf', 'seed/cni_nadia.pdf', 'application/pdf', 412000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertAnaSql, ['ana-101', 'doc-101', "Pièce d'identité", 0.96, '["Nadia Deschamps"]', '["14/05/1979"]', '["Les Abymes, Guadeloupe"]', '["CNI-971-88412"]', '[]', 'PROPOSITION IA : Ce document semble être une pièce d’identité concernant Nadia Deschamps.', 'République Française Carte Nationale d’Identité Nadia Deschamps née le 14/05/1979 aux Abymes.', 0, null, now]);
 
-  await targetDb.execute(insertDocSql, ['doc-102', 'case-gp-001', 'req-102', 'Acte_Deces_Henri_Deschamps.pdf', 'seed/acte_deces.pdf', 'application/pdf', 298400, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertAnaSql, ['ana-102', 'doc-102', 'Acte de décès', 0.94, '["Henri Deschamps"]', '["03/11/2021"]', '["Pointe-à-Pitre, Guadeloupe"]', '["ACTE-2021-419"]', '[]', 'PROPOSITION IA : Ce document semble être un acte de décès concernant Henri Deschamps.', 'Mairie de Pointe-à-Pitre — Extrait d’acte de décès de Henri Deschamps survenu le 03/11/2021.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-102', 'case-gp-001', 'req-102', 'Acte_Deces_Henri_Deschamps.pdf', 'seed/acte_deces.pdf', 'application/pdf', 298400, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertAnaSql, ['ana-102', 'doc-102', 'Acte de décès', 0.94, '["Henri Deschamps"]', '["03/11/2021"]', '["Pointe-à-Pitre, Guadeloupe"]', '["ACTE-2021-419"]', '[]', 'PROPOSITION IA : Ce document semble être un acte de décès concernant Henri Deschamps.', 'Mairie de Pointe-à-Pitre — Extrait d’acte de décès de Henri Deschamps survenu le 03/11/2021.', 0, null, now]);
 
-  await targetDb.execute(insertDocSql, ['doc-103', 'case-gp-001', 'req-103', 'Livret_Famille_Deschamps.pdf', 'seed/livret.pdf', 'application/pdf', 1240000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertAnaSql, ['ana-103', 'doc-103', 'Livret de famille', 0.91, '["Henri Deschamps", "Nadia Deschamps", "Lucien Deschamps", "Céline Deschamps", "Marc Deschamps"]', '["18/06/1976"]', '["Les Abymes"]', '[]', '[]', 'PROPOSITION IA : Ce document semble être un livret de famille recensant 4 enfants.', 'Livret de famille Deschamps — 4 enfants inscrits.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-103', 'case-gp-001', 'req-103', 'Livret_Famille_Deschamps.pdf', 'seed/livret.pdf', 'application/pdf', 1240000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertAnaSql, ['ana-103', 'doc-103', 'Livret de famille', 0.91, '["Henri Deschamps", "Nadia Deschamps", "Lucien Deschamps", "Céline Deschamps", "Marc Deschamps"]', '["18/06/1976"]', '["Les Abymes"]', '[]', '[]', 'PROPOSITION IA : Ce document semble être un livret de famille recensant 4 enfants.', 'Livret de famille Deschamps — 4 enfants inscrits.', 0, null, now]);
 
-  await targetDb.execute(insertDocSql, ['doc-104', 'case-gp-001', 'req-104', 'Extraits_Naissance_Indivision.pdf', 'seed/naissance.pdf', 'application/pdf', 530000, 1, 'HUMAN_VALIDATED', 'M432HZ_SUPPORT', now, now]);
-  await targetDb.execute(insertAnaSql, ['ana-104', 'doc-104', 'Extrait de naissance', 0.89, '["Nadia Deschamps", "Lucien Deschamps"]', '["14/05/1979", "22/09/1982"]', '["Les Abymes"]', '[]', '[]', 'PROPOSITION IA : Ce document semble contenir des extraits d’acte de naissance.', 'Extraits d’acte de naissance délivrés par la mairie des Abymes.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-104', 'case-gp-001', 'req-104', 'Extraits_Naissance_Indivision.pdf', 'seed/naissance.pdf', 'application/pdf', 530000, 1, 'HUMAN_VALIDATED', 'M432HZ_SUPPORT', now, now]);
+  await tx.execute(insertAnaSql, ['ana-104', 'doc-104', 'Extrait de naissance', 0.89, '["Nadia Deschamps", "Lucien Deschamps"]', '["14/05/1979", "22/09/1982"]', '["Les Abymes"]', '[]', '[]', 'PROPOSITION IA : Ce document semble contenir des extraits d’acte de naissance.', 'Extraits d’acte de naissance délivrés par la mairie des Abymes.', 0, null, now]);
 
-  await targetDb.execute(insertDocSql, ['doc-105', 'case-gp-001', 'req-105', 'Plan_Cadastral_AB412.pdf', 'seed/cadastre.pdf', 'application/pdf', 684000, 1, 'AI_PROPOSED', null, null, now]);
-  await targetDb.execute(insertAnaSql, ['ana-105', 'doc-105', 'Extrait cadastral', 0.87, '[]', '["15/11/2026"]', '["Les Abymes, 97139"]', '["CAD-97101-AB412"]', '["Section AB n° 412"]', 'PROPOSITION IA : Ce document semble être un extrait cadastral pour la parcelle Section AB n° 412.', 'Extrait du plan cadastral — Commune des Abymes — Section AB n° 412 — Contenance 620 m2.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-105', 'case-gp-001', 'req-105', 'Plan_Cadastral_AB412.pdf', 'seed/cadastre.pdf', 'application/pdf', 684000, 1, 'AI_PROPOSED', null, null, now]);
+  await tx.execute(insertAnaSql, ['ana-105', 'doc-105', 'Extrait cadastral', 0.87, '[]', '["15/11/2026"]', '["Les Abymes, 97139"]', '["CAD-97101-AB412"]', '["Section AB n° 412"]', 'PROPOSITION IA : Ce document semble être un extrait cadastral pour la parcelle Section AB n° 412.', 'Extrait du plan cadastral — Commune des Abymes — Section AB n° 412 — Contenance 620 m2.', 0, null, now]);
 
-  await targetDb.execute(insertReqSql, ['req-201', 'case-mq-002', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF recto-verso.', 1, 'HUMAN_VALIDATED', 'doc-201', null]);
-  await targetDb.execute(insertReqSql, ['req-202', 'case-mq-002', 'extrait_cadastral', 'Extrait cadastral (Morne-Rouge)', 'propriete', 'Identifier la parcelle à vendre.', 'cadastre.gouv.fr', 1, 'EXCEPTION_REVIEW', 'doc-202', 'Scan partiellement illisible signalé par l’IA.']);
-  await targetDb.execute(insertReqSql, ['req-203', 'case-mq-002', 'titre_propriete', 'Titre de propriété', 'propriete', 'Indispensable avant compromis de vente.', 'Acte notarié ou relevé SPF.', 1, 'MISSING', null, null]);
-  await targetDb.execute(insertReqSql, ['req-204', 'case-mq-002', 'pieces_identite_heritiers', "Pièces d'identité des co-indivisaires", 'identite', 'Accord de tous les indivisaires requis.', 'Scan PDF de chaque co-indivisaire.', 1, 'MISSING', null, null]);
+  await tx.execute(insertReqSql, ['req-201', 'case-mq-002', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF recto-verso.', 1, 'HUMAN_VALIDATED', 'doc-201', null]);
+  await tx.execute(insertReqSql, ['req-202', 'case-mq-002', 'extrait_cadastral', 'Extrait cadastral (Morne-Rouge)', 'propriete', 'Identifier la parcelle à vendre.', 'cadastre.gouv.fr', 1, 'EXCEPTION_REVIEW', 'doc-202', 'Scan partiellement illisible signalé par l’IA.']);
+  await tx.execute(insertReqSql, ['req-203', 'case-mq-002', 'titre_propriete', 'Titre de propriété', 'propriete', 'Indispensable avant compromis de vente.', 'Acte notarié ou relevé SPF.', 1, 'MISSING', null, null]);
+  await tx.execute(insertReqSql, ['req-204', 'case-mq-002', 'pieces_identite_heritiers', "Pièces d'identité des co-indivisaires", 'identite', 'Accord de tous les indivisaires requis.', 'Scan PDF de chaque co-indivisaire.', 1, 'MISSING', null, null]);
 
-  await targetDb.execute(insertDocSql, ['doc-201', 'case-mq-002', 'req-201', 'Passeport_Marc_Bellony.pdf', 'seed/passeport_marc.pdf', 'application/pdf', 385000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertAnaSql, ['ana-201', 'doc-201', "Pièce d'identité", 0.95, '["Marc-Antoine Bellony"]', '["09/03/1981"]', '["Fort-de-France"]', '["PP-972-1920"]', '[]', 'PROPOSITION IA : Ce document semble être une pièce d’identité concernant Marc-Antoine Bellony.', 'Passeport Marc-Antoine Bellony Fort-de-France.', 0, null, now]);
+  await tx.execute(insertDocSql, ['doc-201', 'case-mq-002', 'req-201', 'Passeport_Marc_Bellony.pdf', 'seed/passeport_marc.pdf', 'application/pdf', 385000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertAnaSql, ['ana-201', 'doc-201', "Pièce d'identité", 0.95, '["Marc-Antoine Bellony"]', '["09/03/1981"]', '["Fort-de-France"]', '["PP-972-1920"]', '[]', 'PROPOSITION IA : Ce document semble être une pièce d’identité concernant Marc-Antoine Bellony.', 'Passeport Marc-Antoine Bellony Fort-de-France.', 0, null, now]);
 
-  await targetDb.execute(insertDocSql, ['doc-202', 'case-mq-002', 'req-202', 'Scan_Cadastre_Flou.pdf', 'seed/scan_flou.pdf', 'application/pdf', 142000, 1, 'EXCEPTION_REVIEW', null, null, now]);
-  await targetDb.execute(insertAnaSql, ['ana-202', 'doc-202', 'Document ambigu', 0.48, '[]', '[]', '["Morne-Rouge"]', '[]', '["Section D ?"]', 'PROPOSITION IA : Document ambigu ou partiellement illisible, vérification humaine nécessaire.', 'Scan basse résolution illisible Section D n°...', 1, 'Document illisible : numéro de parcelle tronqué sur le scan déposé.', now]);
+  await tx.execute(insertDocSql, ['doc-202', 'case-mq-002', 'req-202', 'Scan_Cadastre_Flou.pdf', 'seed/scan_flou.pdf', 'application/pdf', 142000, 1, 'EXCEPTION_REVIEW', null, null, now]);
+  await tx.execute(insertAnaSql, ['ana-202', 'doc-202', 'Document ambigu', 0.48, '[]', '[]', '["Morne-Rouge"]', '[]', '["Section D ?"]', 'PROPOSITION IA : Document ambigu ou partiellement illisible, vérification humaine nécessaire.', 'Scan basse résolution illisible Section D n°...', 1, 'Document illisible : numéro de parcelle tronqué sur le scan déposé.', now]);
 
-  await targetDb.execute(insertReqSql, ['req-301', 'case-fr-003', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF CNI.', 1, 'HUMAN_VALIDATED', 'doc-301', null]);
-  await targetDb.execute(insertReqSql, ['req-302', 'case-fr-003', 'titre_propriete', 'Titre de propriété', 'propriete', 'Justifier la propriété du bien à transmettre.', 'Acte notarié.', 1, 'HUMAN_VALIDATED', 'doc-302', null]);
-  await targetDb.execute(insertReqSql, ['req-303', 'case-fr-003', 'estimation_patrimoine', 'Estimation du patrimoine', 'patrimoine', 'Évaluer la valeur de transmission.', 'Avis de valeur.', 1, 'HUMAN_VALIDATED', 'doc-303', null]);
+  await tx.execute(insertReqSql, ['req-301', 'case-fr-003', 'piece_identite_demandeur', "Pièce d'identité du demandeur", 'identite', 'Vérifier votre identité.', 'Scan PDF CNI.', 1, 'HUMAN_VALIDATED', 'doc-301', null]);
+  await tx.execute(insertReqSql, ['req-302', 'case-fr-003', 'titre_propriete', 'Titre de propriété', 'propriete', 'Justifier la propriété du bien à transmettre.', 'Acte notarié.', 1, 'HUMAN_VALIDATED', 'doc-302', null]);
+  await tx.execute(insertReqSql, ['req-303', 'case-fr-003', 'estimation_patrimoine', 'Estimation du patrimoine', 'patrimoine', 'Évaluer la valeur de transmission.', 'Avis de valeur.', 1, 'HUMAN_VALIDATED', 'doc-303', null]);
 
-  await targetDb.execute(insertDocSql, ['doc-301', 'case-fr-003', 'req-301', 'CNI_Sophie_Laurent.pdf', 'seed/cni_sophie.pdf', 'application/pdf', 310000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertDocSql, ['doc-302', 'case-fr-003', 'req-302', 'Titre_Lyon6_Sophie_Laurent.pdf', 'seed/titre_lyon.pdf', 'application/pdf', 1540000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
-  await targetDb.execute(insertDocSql, ['doc-303', 'case-fr-003', 'req-303', 'Estimation_Lyon6_2026.pdf', 'seed/estim_lyon.pdf', 'application/pdf', 490000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertDocSql, ['doc-301', 'case-fr-003', 'req-301', 'CNI_Sophie_Laurent.pdf', 'seed/cni_sophie.pdf', 'application/pdf', 310000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertDocSql, ['doc-302', 'case-fr-003', 'req-302', 'Titre_Lyon6_Sophie_Laurent.pdf', 'seed/titre_lyon.pdf', 'application/pdf', 1540000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
+  await tx.execute(insertDocSql, ['doc-303', 'case-fr-003', 'req-303', 'Estimation_Lyon6_2026.pdf', 'seed/estim_lyon.pdf', 'application/pdf', 490000, 1, 'HUMAN_VALIDATED', 'MAITRE_JEAN_MARIE', now, now]);
 
-  await targetDb.execute(
+  await tx.execute(
     `INSERT INTO transmissions (id, case_id, recipient_name, recipient_type, recipient_email, status, sale_verified_by, package_summary, package_json, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
@@ -623,15 +628,15 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     ]
   );
 
-  await targetDb.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', ['conv-1', 'user-nadia', 'case-gp-001', now]);
+  await tx.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', ['conv-1', 'user-nadia', 'case-gp-001', now]);
   const insertMsgSql =
     'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, sources_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)';
-  await targetDb.execute(insertMsgSql, [
+  await tx.execute(insertMsgSql, [
     'msg-1', 'conv-1', 'case-gp-001', 'system', 'Suivi automatique',
     'Votre dossier est actuellement complet à 78 %. Il manque encore 2 documents (Titre de propriété et pièces d’identité des co-indivisaires).',
     1, null, '2026-11-18T08:00:00.000Z',
   ]);
-  await targetDb.execute(insertMsgSql, [
+  await tx.execute(insertMsgSql, [
     'msg-2', 'conv-1', 'case-gp-001', 'facilitator', 'Maître Jean-Marie',
     'Bonjour Nadia, votre acte de décès et votre livret de famille sont validés. Dès que vous aurez retrouvé l’attestation immobilière ou relevé du Service de la Publicité Foncière, déposez le PDF ici.',
     0, null, '2026-11-18T11:20:00.000Z',
@@ -641,7 +646,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
-  await targetDb.execute(insertArticleSql, [
+  await tx.execute(insertArticleSql, [
     'art-1', 'sortir-indivision-guadeloupe-documents-essentiels',
     'Sortir de l’indivision en Guadeloupe : les 6 documents à réunir avant de consulter un notaire',
     'Guides',
@@ -650,7 +655,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'Guadeloupe', 6, '/src/assets/images/media_indivision_guide_1795174468811.jpg',
     '["indivision", "guadeloupe", "notaire", "documents", "titre de propriété"]', '2026-11-10T10:00:00.000Z',
   ]);
-  await targetDb.execute(insertArticleSql, [
+  await tx.execute(insertArticleSql, [
     'art-2', 'indivision-martinique-retrouver-titre-propriete',
     'Martinique : comment retrouver un titre de propriété ancien ou perdu ?',
     'Cas concrets',
@@ -659,7 +664,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'Martinique', 5, '/src/assets/images/media_guadeloupe_heritage_1795174469183.jpg',
     '["martinique", "titre de propriété", "patrimoine", "succession"]', '2026-11-12T10:00:00.000Z',
   ]);
-  await targetDb.execute(insertArticleSql, [
+  await tx.execute(insertArticleSql, [
     'art-3', 'acte-de-notoriete-definition-et-delais',
     'Acte de notoriété : à quoi sert-il et qui peut l’établir ?',
     'Questions fréquentes',
@@ -668,7 +673,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'France métropolitaine', 4, '/src/assets/images/media_indivision_guide_1795174468811.jpg',
     '["acte de notoriété", "succession", "héritage", "notaire"]', '2026-11-14T10:00:00.000Z',
   ]);
-  await targetDb.execute(insertArticleSql, [
+  await tx.execute(insertArticleSql, [
     'art-4', 'interview-maitre-jean-marie-facilitation-patrimoniale',
     'Entretien avec Maître Jean-Marie : « Rendre simple pour les familles ce qui est complexe pour les professionnels »',
     'Interviews',
@@ -682,7 +687,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     INSERT INTO media_videos (id, title, series, duration_label, thumbnail_url, chapters_json, transcript, summary, published_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
-  await targetDb.execute(insertVideoSql, [
+  await tx.execute(insertVideoSql, [
     'vid-1', 'Comprendre l’indivision en 4 minutes : droits, blocages et solutions concrètes',
     'Série Fondamentaux M432Hz', '04:18', '/src/assets/images/hero_patrimoine_caribbean_1795174468990.jpg',
     JSON.stringify([
@@ -693,7 +698,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     "Transcription complète : L'indivision naît le plus souvent d'une succession lorsque plusieurs héritiers reçoivent ensemble un même bien immobilier. Pour les actes d'administration courante, la majorité des deux tiers des droits indivis suffit. En revanche, pour vendre le bien immobilier à l'amiable, l'unanimité des co-indivisaires est en principe requise, sauf procédure judiciaire spécifique. Avant toute démarche notariale, réunir l'ensemble des pièces d'état civil et le titre de propriété évite des mois d'attente.",
     'Décryptage clair des règles de majorité en indivision et de l’impact d’un dossier documentaire complet.', '2026-11-15T10:00:00.000Z',
   ]);
-  await targetDb.execute(insertVideoSql, [
+  await tx.execute(insertVideoSql, [
     'vid-2', 'Préparer une vente en indivision entre la Guadeloupe et l’Hexagone',
     'Série Territoires & Patrimoine', '06:05', '/src/assets/images/media_guadeloupe_heritage_1795174469183.jpg',
     JSON.stringify([
@@ -705,12 +710,12 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     'Retour d’expérience sur la coordination à distance des co-indivisaires et la vérification cadastrale.', '2026-11-17T10:00:00.000Z',
   ]);
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO partnerships (id, partner_name, partner_type, territory, status, agreement_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ['part-1', 'Réseau Conseil Patrimoine Outre-Mer (étude de partenariat)', 'Partenaire patrimonial', 'Guadeloupe & Martinique', 'À VALIDER', 'Cadre contractuel en cours de revue juridique et déontologique.', now]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     `INSERT INTO remuneration_config (id, model_name, m432hz_percent, facilitator_percent, legal_validation_status, legal_disclaimer, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [
@@ -721,42 +726,43 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     ]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO financial_events (id, case_id, partner_id, event_label, status, gross_amount_eur, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ['fin-1', 'case-fr-003', 'part-1', 'Hypothèse dossier transmis — TRN-2026-FR-003 (soumis à validation)', 'POTENTIEL', 900, now]
   );
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO revenue_allocations (id, financial_event_id, recipient_entity, share_percent, amount_eur, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ['alloc-1a', 'fin-1', 'M432Hz', 50, 450, now]
   );
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO revenue_allocations (id, financial_event_id, recipient_entity, share_percent, amount_eur, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ['alloc-1b', 'fin-1', 'MAÎTRE JEAN-MARIE', 50, 450, now]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO financial_events (id, case_id, partner_id, event_label, status, gross_amount_eur, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ['fin-2', 'case-gp-001', 'part-1', 'Hypothèse dossier en préparation — IND-2026-GP-001', 'POTENTIEL', 700, now]
   );
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO revenue_allocations (id, financial_event_id, recipient_entity, share_percent, amount_eur, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ['alloc-2a', 'fin-2', 'M432Hz', 50, 350, now]
   );
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO revenue_allocations (id, financial_event_id, recipient_entity, share_percent, amount_eur, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ['alloc-2b', 'fin-2', 'MAÎTRE JEAN-MARIE', 50, 350, now]
   );
 
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO audit_logs (id, actor_user_id, actor_role, action, resource_type, resource_id, ip_address, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ['aud-1', 'admin-m432hz', 'admin', 'PLATFORM_INITIALIZED', 'system', 'platform', '127.0.0.1', JSON.stringify({ note: 'Base relationnelle et données initiales initialisées.' }), now]
   );
-  await targetDb.execute(
+  await tx.execute(
     'INSERT INTO analytics_events (id, event_type, actor_user_id, case_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ['ev-1', 'CASE_CREATED', 'user-nadia', 'case-gp-001', JSON.stringify({ territory: 'Guadeloupe', caseType: 'indivision' }), '2026-11-10T09:00:00.000Z']
   );
-  await targetDb.execute(
-    'INSERT INTO analytics_events (id, event_type, actor_user_id, case_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ['ev-2', 'DOCUMENT_UPLOADED', 'user-nadia', 'case-gp-001', JSON.stringify({ docType: 'Extrait cadastral' }), '2026-11-18T10:00:00.000Z']
-  );
+    await tx.execute(
+      'INSERT INTO analytics_events (id, event_type, actor_user_id, case_id, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ['ev-2', 'DOCUMENT_UPLOADED', 'user-nadia', 'case-gp-001', JSON.stringify({ docType: 'Extrait cadastral' }), '2026-11-18T10:00:00.000Z']
+    );
+  });
 }

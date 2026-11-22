@@ -13,7 +13,7 @@ export { createConfiguredExpressApp };
 const PORT =
   getRuntimeEnv() === 'production'
     ? Number(process.env.PORT || 3000)
-    : Number(process.env.DEV_PORT || 3000);
+    : Number(process.env.DEV_PORT || process.env.PORT || 3000);
 
 export function shouldAutoMigrateOnStartup(): boolean {
   if (process.env.AUTO_MIGRATE_ON_STARTUP === 'true') return true;
@@ -29,35 +29,44 @@ async function startServer() {
   getMasterKeyRing();
   getClamavConfig();
 
-  if (shouldAutoMigrateOnStartup()) {
-    await initDatabaseSchema();
-    await seedDatabaseIfEmpty();
-  } else {
-    // Lightweight read-only schema check: migrations must be executed in CI/CD before deploy
-    await verifyDatabaseSchemaReady(getDb());
-    if (process.env.SEED_ON_STARTUP === 'true') {
-      await seedDatabaseIfEmpty();
-    }
-  }
-
   const distDir = path.resolve(process.cwd(), 'dist');
   const isProd = getRuntimeEnv() === 'production' && fs.existsSync(distDir);
   const app = createConfiguredExpressApp({ isProd });
+
+  const dbSetupPromise = shouldAutoMigrateOnStartup()
+    ? (async () => {
+        await initDatabaseSchema();
+        await seedDatabaseIfEmpty();
+      })()
+    : (async () => {
+        // Lightweight read-only schema check: migrations must be executed in CI/CD before deploy
+        await verifyDatabaseSchemaReady(getDb());
+        if (process.env.SEED_ON_STARTUP === 'true') {
+          await seedDatabaseIfEmpty();
+        }
+      })();
+
+  const viteSetupPromise = isProd
+    ? Promise.resolve(null)
+    : (async () => {
+        const { createServer: createViteServer } = await import('vite');
+        return createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: process.env.DISABLE_HMR !== 'true',
+          },
+          appType: 'spa',
+        });
+      })();
+
+  const [, vite] = await Promise.all([dbSetupPromise, viteSetupPromise]);
 
   if (isProd) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
-      },
-      appType: 'spa',
-    });
+  } else if (vite) {
     app.use(vite.middlewares);
   }
 

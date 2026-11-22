@@ -525,8 +525,8 @@ export function getClamavConfig(opts?: {
   const host = readOpt('CLAMAV_HOST');
   const port = parsePositiveIntEnv(sourceEnv.CLAMAV_PORT, 3310, 1);
   const timeoutMs = parsePositiveIntEnv(sourceEnv.CLAMAV_TIMEOUT_MS, 15000, 100);
-  const tlsRaw = sourceEnv.CLAMAV_TLS?.trim().toLowerCase();
-  const tlsRejectRaw = sourceEnv.CLAMAV_TLS_REJECT_UNAUTHORIZED?.trim().toLowerCase();
+  const tlsRaw = readOpt('CLAMAV_TLS')?.toLowerCase();
+  const tlsRejectRaw = readOpt('CLAMAV_TLS_REJECT_UNAUTHORIZED')?.toLowerCase();
   const tlsCa = readOpt('CLAMAV_TLS_CA');
   const tlsCaPath = readOpt('CLAMAV_TLS_CA_PATH');
   const tlsCert = readOpt('CLAMAV_TLS_CERT');
