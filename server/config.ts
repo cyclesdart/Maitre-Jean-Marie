@@ -481,6 +481,11 @@ export function assertSafeMigrationTarget(params: {
   const nodeEnv = (params.nodeEnv ?? process.env.NODE_ENV ?? 'development').trim().toLowerCase();
   const appEnv = (params.appEnv ?? process.env.APP_ENV ?? nodeEnv).trim().toLowerCase();
   const rawUrl = params.connectionString?.trim();
+  const strictTargetEnv = appEnv === 'staging' || appEnv === 'production';
+
+  if (!rawUrl && strictTargetEnv) {
+    throw new Error('GARDE-FOU MIGRATION : une URL PostgreSQL explicite est obligatoire en staging/production.');
+  }
 
   if (rawUrl) {
     let identity: PostgresTargetIdentity;
@@ -495,6 +500,33 @@ export function assertSafeMigrationTarget(params: {
       throw new Error(
         `GARDE-FOU MIGRATION : exécution en NODE_ENV=test interdite sur un projet Supabase protégé (${identity.supabaseProjectRef}).`
       );
+    }
+
+    // Fail closed: a staging/production migration must identify the Supabase project
+    // and match the reference explicitly assigned to that environment.
+    if (strictTargetEnv && !identity.supabaseProjectRef) {
+      throw new Error('GARDE-FOU MIGRATION : impossible d’identifier le projet Supabase cible en staging/production.');
+    }
+
+    if (appEnv === 'staging') {
+      const stagingRef = (process.env.STAGING_SUPABASE_REF || KNOWN_STAGING_SUPABASE_REF).trim().toLowerCase();
+      if (stagingRef !== KNOWN_STAGING_SUPABASE_REF || identity.supabaseProjectRef !== stagingRef) {
+        throw new Error(
+          `GARDE-FOU MIGRATION : cible staging refusée (référence attendue ${KNOWN_STAGING_SUPABASE_REF}, reçue ${identity.supabaseProjectRef || 'inconnue'}).`
+        );
+      }
+    }
+
+    if (appEnv === 'production') {
+      const prodRef = (process.env.PRODUCTION_SUPABASE_REF || '').trim().toLowerCase();
+      if (!prodRef || prodRef === KNOWN_STAGING_SUPABASE_REF || prodRef === AUTHORIZED_TEST_SUPABASE_REF) {
+        throw new Error('GARDE-FOU MIGRATION : PRODUCTION_SUPABASE_REF doit être configurée avec la référence de production réelle.');
+      }
+      if (identity.supabaseProjectRef !== prodRef) {
+        throw new Error(
+          `GARDE-FOU MIGRATION : cible production refusée (référence attendue ${prodRef}, reçue ${identity.supabaseProjectRef || 'inconnue'}).`
+        );
+      }
     }
 
     if (params.action === 'down') {

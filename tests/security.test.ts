@@ -299,6 +299,41 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
     /projet Supabase protégé/
   );
 
+  const previousStagingRef = process.env.STAGING_SUPABASE_REF;
+  const previousProductionRef = process.env.PRODUCTION_SUPABASE_REF;
+  try {
+    process.env.STAGING_SUPABASE_REF = KNOWN_STAGING_SUPABASE_REF;
+    process.env.PRODUCTION_SUPABASE_REF = 'productionprojectref123';
+
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: validTestUrl, nodeEnv: 'production', appEnv: 'staging' }),
+      /cible staging refusée/
+    );
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'production' }),
+      /cible production refusée/
+    );
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: unknownRefUrl, nodeEnv: 'production', appEnv: 'production' }),
+      /impossible d’identifier le projet Supabase/
+    );
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', nodeEnv: 'production', appEnv: 'staging' }),
+      /URL PostgreSQL explicite est obligatoire/
+    );
+    assert.doesNotThrow(() =>
+      assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'staging' })
+    );
+    assert.doesNotThrow(() =>
+      assertSafeMigrationTarget({ action: 'up', connectionString: unknownRefUrl, nodeEnv: 'production', appEnv: 'production' })
+    );
+  } finally {
+    if (previousStagingRef === undefined) delete process.env.STAGING_SUPABASE_REF;
+    else process.env.STAGING_SUPABASE_REF = previousStagingRef;
+    if (previousProductionRef === undefined) delete process.env.PRODUCTION_SUPABASE_REF;
+    else process.env.PRODUCTION_SUPABASE_REF = previousProductionRef;
+  }
+
   assert.doesNotThrow(() =>
     assertDestructiveTestEnvironmentSafe(validTestUrl, {
       nodeEnv: 'test',
