@@ -325,7 +325,12 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
       assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'staging' })
     );
     assert.doesNotThrow(() =>
-      assertSafeMigrationTarget({ action: 'up', connectionString: unknownRefUrl, nodeEnv: 'production', appEnv: 'production' })
+      assertSafeMigrationTarget({
+        action: 'up',
+        connectionString: 'postgresql://postgres.productionprojectref123:PassProd123@aws-0-eu-west-1.pooler.supabase.com:5432/postgres',
+        nodeEnv: 'production',
+        appEnv: 'production',
+      })
     );
   } finally {
     if (previousStagingRef === undefined) delete process.env.STAGING_SUPABASE_REF;
