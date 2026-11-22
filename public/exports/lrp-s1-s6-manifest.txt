@@ -1,0 +1,54 @@
+# LA ROUTE DU PATRIMOINE — MANIFESTE DE SAUVEGARDE S1-S6
+Generated-UTC: 2026-11-22T21:24:01Z
+Archive-File: lrp-s1-s6-backup.zip
+Archive-Size-Bytes: 158725
+Archive-SHA256: e74d3de8459cd4153f1d8048a55fbbb83040dc38c8b8d9352c59b91c43c0386e
+Total-Files-Expected: 41
+Total-Files-Archived: 41
+Discrepancy-Count: 0
+Total-Uncompressed-Bytes: 595627
+Excluded-Directories-And-Files: node_modules/, dist/, dist-server/, data/, *.db, *.db-wal, *.db-shm, .dev-doc-kek, .dev-session-secret, .env (secrets)
+Source-Integrity-Check: PASS (41/41 original files untouched, SHA-256 and mtime_ns identical)
+
+# FILES (Index | Status | Size Bytes | SHA-256 | Path)
+01 | CREATED  |       6898 | f6360486b32d0c3abcfef4a8b53608e72a8238ce7e9f8b70afc42c0e93453837 | server/authz.ts
+02 | CREATED  |       4238 | 990c88fe4e28eb4ddc971ee8dcd39bb29561c148b558b94f199c9b6b3d635476 | migrations/pg/003_lot_s2_isolation_integrity.up.sql
+03 | CREATED  |       1230 | 7484cadcdc904a993e9b3a4cd52249df31ce4c519ef81296b552ae06cb4e77f5 | migrations/pg/003_lot_s2_isolation_integrity.down.sql
+04 | CREATED  |       3655 | 83fd7a62bab70d1b70c7d922c733486c6c833381da3bb03ca431d3911779e87d | migrations/pg/004_lot_s3_supabase_rls.up.sql
+05 | CREATED  |       2155 | adbf98b6df08d3e6e53128ba4c33f2433e40e03c2f11b3d04747d7be321cd5cf | migrations/pg/004_lot_s3_supabase_rls.down.sql
+06 | CREATED  |       1650 | a81c079c5f6c0f611fa8a795d760d62c53da7048784023331574b2d82ab4601f | migrations/pg/005_lot_s4_s5_rate_quota.up.sql
+07 | CREATED  |        427 | 68dcd649faa35df116a9e7872e5b9efb9bf7964ffa68b5257b8fd778091f2078 | migrations/pg/005_lot_s4_s5_rate_quota.down.sql
+08 | CREATED  |       5459 | 89ecb24020efca2bdfea4bd66e00a54e8e9660f3b25cf299ce45869dfe4f3b0e | migrations/sqlite/003_lot_s2_isolation_integrity.up.sql
+09 | CREATED  |        930 | 5aaa577c0120f33f42bec1ec54e3cef099e59b23c227ec79abdf4984c8502651 | migrations/sqlite/003_lot_s2_isolation_integrity.down.sql
+10 | CREATED  |        229 | 540b9acf2f71d4ced6450831d58ec6cd4d1d82b98c72337c58f9fe89f6d57ea3 | migrations/sqlite/004_lot_s3_supabase_rls.up.sql
+11 | CREATED  |         45 | e484e75f7e06401ca5e50ecbb2550bad97ba144f817a4a9c644edc4c20418440 | migrations/sqlite/004_lot_s3_supabase_rls.down.sql
+12 | CREATED  |        806 | 9583b544a9d9e4aa66f42d1219b4d9360df3516be5f16bfc0ed7194d59c7fe17 | migrations/sqlite/005_lot_s4_s5_rate_quota.up.sql
+13 | CREATED  |        182 | 531f26a45162471a3ac8932d684d26992ac0d00ed68c67375ac5151e3df14836 | migrations/sqlite/005_lot_s4_s5_rate_quota.down.sql
+14 | CREATED  |      82592 | e49c24e4090a24cc6a42e4a1d61236fb9adfbb6fff2f6ce31a61419cbbffdc0e | package-lock.json
+15 | CREATED  |      42958 | 0764930e15833f41121d60906766bffff1938f99dd953c4342b814426aa4d758 | tests/security.test.ts
+16 | CREATED  |      14118 | fef6dd0a40457dad9e426923ddfdcd385cb52e247274d7785fc9ac239ad30d38 | docs/security/SECURITY_REMEDIATION_PLAN.md
+17 | CREATED  |       3401 | 10f9bc3dbf4a7a3d8fe73790871d5be68f4bf29a027fdc54690d63089bf5d0de | docs/security/DESTRUCTIVE_TEST_GUARD.md
+18 | CREATED  |       6633 | ea8a1bffda4d0af8757fb57f31b0a4b33f30fd748b2f9e5b92fab5a549177e9d | docs/security/SUPABASE_PRIVILEGES_AUDIT.md
+19 | CREATED  |       6574 | fb6b9ce14fc5d95d60e7366895491e8c9f4dde34a4648fc4278f372aa4c539f7 | docs/security/SECURITY_TEST_MATRIX.md
+20 | CREATED  |       9419 | 91f6f987967b44ff72bb5b7603740c75ae5dd485bf46ddacfa02ab793482cb4e | docs/security/SECURITY_REMEDIATION_REPORT.md
+21 | MODIFIED |       3447 | b8586c45858d2a802413320eff9ee8755326dd226391e07909fd62e52b2f5e50 | server.ts
+22 | MODIFIED |       1682 | 971167e22bf3780d58ed530ee6b3fa907c6c10d240c9085e71a38b7ea6f7d598 | server/app.ts
+23 | MODIFIED |      34549 | 6c369548fa7e97a1f20cde7f35884579b55f9c1cd80a8d015532ac0d1dbd5b02 | server/config.ts
+24 | MODIFIED |      46184 | ee1b9802bd92a8edce1399e8de51bdb9074390d43e903a7ed6b453ec45f3abe8 | server/db.ts
+25 | MODIFIED |      11627 | bd02603b24f0a23b4e6574bd7d854fd60af99580454135dac7d73b0cbf11dfd3 | server/migrations.ts
+26 | MODIFIED |      17239 | 8f5b8486f03a90d8146e608e6f2ed80d666970c3dba5fb115cc6f021fe5fc5a6 | server/security.ts
+27 | MODIFIED |      13196 | 0d887f6d03d94569580ea78d4e62cd39d1900aacd2e0dd9e9e22a01c1452777d | server/aiQuota.ts
+28 | MODIFIED |      25360 | 709d8995b7985942d953be2fe879b399dbd9eb918c60ef92b48ae4818ea3897b | server/repository.ts
+29 | MODIFIED |      91090 | 0af10aa516992a366c0048bc3e93f0af519874b0bf7af9f8c199faeac7ecb9b0 | server/routes.ts
+30 | MODIFIED |       6457 | 0df0577ea16ecd97eeb08c7b5be27331bda7f29a3f06b6aed8ba0ac3f73cfe42 | src/shared/types.ts
+31 | MODIFIED |      20036 | 6aa2950a2dca737bed7338fd449325a50366fe395c36260f85004626d405f28a | src/shared/workflow.ts
+32 | MODIFIED |      27760 | b6f58a99259f54e1639659cbc04efec52dd06d7d9e09c73f3c78afd50e93a5cd | src/components/FacilitatorDashboard.tsx
+33 | MODIFIED |       1669 | de5e8826d576468c8b1e3c043844552426c8223b7bc615c9c62ad21d0dcf607d | scripts/migrate.ts
+34 | MODIFIED |       5567 | 27cb95c708af0507a27cc2ac8b99c3b23673325f4b025b6005b185073bfbd591 | scripts/migrate-sqlite-to-pg.ts
+35 | MODIFIED |       2705 | d908dae3cc8bed56748936c99fc8445de1ccfd46bb9f1ee44735d3b010a6f030 | package.json
+36 | MODIFIED |       5306 | 2af0d82ff4cf1091b10693076d5fd202bba34e05ee4f4de9f2b343ea6f0bd022 | .github/workflows/ci-cd-staging.yml
+37 | MODIFIED |       3668 | 92ed256b2b230501a7920a6cba66ea373389d6146f9722507e2f76950506cbb3 | .env.example
+38 | MODIFIED |       2707 | 38e7e1e3da9363cd770b26ea8e3c1cd5d087aa3f6a1bfe58e6694e4366bab407 | .env.staging.example
+39 | MODIFIED |      64918 | be49345f80fcf89cd86a5758957ebeb3164d5976274a9ad22e158353b75d501a | tests/lot0.test.ts
+40 | MODIFIED |       8759 | 5ca858b950de5cd274a07b4a052fd6add0966fdf7324e3427604495a12ce8569 | tests/pg-migrations.test.ts
+41 | MODIFIED |       8102 | bd9d85575ea49da2552f4da7253fc82440171233c20ab3f529ef02fbb71b8db3 | tests/e2e-infra.test.ts
