@@ -313,8 +313,14 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
       () => assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'production' }),
       /cible production refusée/
     );
+    // A syntactically extracted but non-authorized Supabase ref must be rejected as
+    // a production target mismatch; an actually unidentifiable host must fail identity parsing.
     assert.throws(
       () => assertSafeMigrationTarget({ action: 'up', connectionString: unknownRefUrl, nodeEnv: 'production', appEnv: 'production' }),
+      /cible production refusée/
+    );
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: unidentifiableUrl, nodeEnv: 'production', appEnv: 'production' }),
       /impossible d’identifier le projet Supabase/
     );
     assert.throws(
