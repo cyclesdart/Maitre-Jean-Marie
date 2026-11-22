@@ -74,8 +74,19 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
 
   try {
     // 1. Pool connection & strict server-side TEST identity verification before ANY destructive DDL
-    const healthy = await pgDb.healthCheck();
-    assert.equal(healthy, true, 'PostgreSQL test pool must respond to SELECT 1');
+    // Keep the real PostgreSQL connection failure visible in CI without ever
+    // printing TEST_DATABASE_URL or its password.
+    try {
+      const probe = await pgDb.queryOne<{ result: number }>('SELECT 1 AS result');
+      assert.equal(Number(probe?.result), 1, 'PostgreSQL test pool must respond to SELECT 1');
+    } catch (error) {
+      const candidate = error as { code?: unknown; message?: unknown };
+      const code = typeof candidate?.code === 'string' ? candidate.code : 'UNKNOWN';
+      let message = typeof candidate?.message === 'string' ? candidate.message : 'Erreur PostgreSQL inconnue';
+      if (testPgUrl) message = message.split(testPgUrl).join('[TEST_DATABASE_URL REDACTED]');
+      message = message.replace(/(postgres(?:ql)?:\\/\\/[^\\s]+)/gi, '[DATABASE_URL REDACTED]');
+      throw new Error(`Connexion PostgreSQL lrp-test impossible (\\${code}) : ${message}`);
+    }
     await verifyPgServerTestTargetIdentity(pgDb, testPgUrl);
 
     // Reset ONLY application tables inside public (never DROP SCHEMA public CASCADE on Supabase)
