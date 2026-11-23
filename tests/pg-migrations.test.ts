@@ -9,6 +9,7 @@ import { assertDestructiveTestEnvironmentSafe, verifyPgServerTestTargetIdentity 
 import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
+import { writeAuditLog } from '../server/security';
 
 const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
 
@@ -161,6 +162,52 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     );
     const rolledBackUser = await pgDb.queryOne('SELECT id FROM users WHERE id = ?', ['u-tx-test']);
     assert.equal(rolledBackUser, null, 'Transaction rollback must undo u-tx-test when FK fails');
+
+    // 6b. Critical business writes must roll back when their audit insert fails.
+    await pgDb.execute(
+      "INSERT INTO users (id, email, password_hash, full_name, role) VALUES (?, ?, ?, ?, ?)",
+      ['u-audit-atomicity', 'audit-atomicity@example.test', 'hash', 'Audit Atomicity', 'user']
+    );
+    await pgDb.execRaw(`
+      CREATE OR REPLACE FUNCTION public.test_fail_audit_insert() RETURNS trigger
+      LANGUAGE plpgsql AS $
+      BEGIN
+        RAISE EXCEPTION 'forced audit failure for atomicity test';
+      END;
+      $;
+      CREATE TRIGGER test_fail_audit_insert
+      BEFORE INSERT ON public.audit_logs
+      FOR EACH ROW EXECUTE FUNCTION public.test_fail_audit_insert();
+    `);
+    try {
+      await assert.rejects(
+        pgDb.transaction(async (tx) => {
+          await tx.execute('UPDATE users SET full_name = ? WHERE id = ?', ['SHOULD_ROLL_BACK', 'u-audit-atomicity']);
+          await writeAuditLog({
+            actorUserId: 'u-audit-atomicity',
+            actorRole: 'user',
+            action: 'ATOMICITY_TEST',
+            resourceType: 'user',
+            resourceId: 'u-audit-atomicity',
+            client: tx,
+          });
+        }),
+        /AUDIT_LOG_FAILURE/
+      );
+      const atomicityUser = await pgDb.queryOne<{ full_name: string }>(
+        'SELECT full_name FROM users WHERE id = ?',
+        ['u-audit-atomicity']
+      );
+      assert.equal(atomicityUser?.full_name, 'Audit Atomicity', 'PostgreSQL must roll back business write on audit failure');
+      const atomicityAudit = await pgDb.queryOne(
+        'SELECT id FROM audit_logs WHERE action = ? AND resource_id = ?',
+        ['ATOMICITY_TEST', 'u-audit-atomicity']
+      );
+      assert.equal(atomicityAudit, null, 'Failed PostgreSQL audit insert must not persist');
+    } finally {
+      await pgDb.execRaw('DROP TRIGGER IF EXISTS test_fail_audit_insert ON public.audit_logs; DROP FUNCTION IF EXISTS public.test_fail_audit_insert();');
+      await pgDb.execute('DELETE FROM users WHERE id = ?', ['u-audit-atomicity']);
+    }
 
     // 7. Isolated SQLite -> PostgreSQL migration on a copy of existing DB (or isolated populated copy)
     const sqliteCopyPath = path.join(tmpDir, 'source-copy.db');
