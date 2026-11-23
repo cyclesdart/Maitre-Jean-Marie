@@ -248,18 +248,21 @@ export function createApiRouter(): express.Router {
       // Transparent upgrade from legacy scrypt to Argon2id
       if (authCheck.needsRehash) {
         const upgradedHash = await hashPassword(String(password));
-        await db.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
-          upgradedHash,
-          new Date().toISOString(),
-          String(user.id),
-        ]);
-        await writeAuditLog({
-          actorUserId: String(user.id),
-          actorRole: String(user.role),
-          action: 'PASSWORD_REHASHED_ARGON2ID',
-          resourceType: 'user',
-          resourceId: String(user.id),
-          ipAddress: req.ip,
+        await db.transaction(async (tx) => {
+          await tx.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
+            upgradedHash,
+            new Date().toISOString(),
+            String(user.id),
+          ]);
+          await writeAuditLog({
+            actorUserId: String(user.id),
+            actorRole: String(user.role),
+            action: 'PASSWORD_REHASHED_ARGON2ID',
+            resourceType: 'user',
+            resourceId: String(user.id),
+            ipAddress: req.ip,
+            client: tx,
+          });
         });
       }
 
@@ -351,17 +354,20 @@ export function createApiRouter(): express.Router {
   });
 
   router.post('/users/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
-    await getDb().execute('UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?', [
-      new Date().toISOString(),
-      req.user!.id,
-    ]);
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'USER_LOGOUT_TOKEN_REVOKED',
-      resourceType: 'user',
-      resourceId: req.user!.id,
-      ipAddress: req.ip,
+    await getDb().transaction(async (tx) => {
+      await tx.execute('UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?', [
+        new Date().toISOString(),
+        req.user!.id,
+      ]);
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'USER_LOGOUT_TOKEN_REVOKED',
+        resourceType: 'user',
+        resourceId: req.user!.id,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
     res.json({ ok: true });
   });
@@ -506,20 +512,22 @@ export function createApiRouter(): express.Router {
       const nextTv = Number(user.token_version ?? 1) + 1;
       const now = new Date().toISOString();
 
-      await db.execute('UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?', [
-        newHash,
-        nextTv,
-        now,
-        req.user!.id,
-      ]);
-
-      await writeAuditLog({
-        actorUserId: req.user!.id,
-        actorRole: req.user!.role,
-        action: 'USER_PASSWORD_CHANGED',
-        resourceType: 'user',
-        resourceId: req.user!.id,
-        ipAddress: req.ip,
+      await db.transaction(async (tx) => {
+        await tx.execute('UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?', [
+          newHash,
+          nextTv,
+          now,
+          req.user!.id,
+        ]);
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'USER_PASSWORD_CHANGED',
+          resourceType: 'user',
+          resourceId: req.user!.id,
+          ipAddress: req.ip,
+          client: tx,
+        });
       });
 
       const freshToken = signSessionToken({
@@ -2309,26 +2317,28 @@ export function createApiRouter(): express.Router {
       res.status(400).json({ error: 'La somme M432Hz % + Maître Jean-Marie % doit être égale à 100 %.' });
       return;
     }
-    await getDb().execute(
-      `UPDATE remuneration_config
-       SET m432hz_percent = ?, facilitator_percent = ?, model_name = ?, legal_validation_status = ?, updated_at = ?
-       WHERE id = 'remun-default'`,
-      [
-        m432,
-        fac,
-        String(modelName || 'Modèle interne configurable'),
-        String(legalValidationStatus || 'À VALIDER JURIDIQUEMENT'),
-        new Date().toISOString(),
-      ]
-    );
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'REMUNERATION_CONFIG_UPDATED',
-      resourceType: 'finance',
-      details: { m432hzPercent: m432, facilitatorPercent: fac },
-      ipAddress: req.ip,
+    await getDb().transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE remuneration_config
+         SET m432hz_percent = ?, facilitator_percent = ?, model_name = ?, legal_validation_status = ?, updated_at = ?
+         WHERE id = 'remun-default'`,
+        [
+          m432,
+          fac,
+          String(modelName || 'Modèle interne configurable'),
+          String(legalValidationStatus || 'À VALIDER JURIDIQUEMENT'),
+          new Date().toISOString(),
+        ]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'REMUNERATION_CONFIG_UPDATED',
+        resourceType: 'finance',
+        details: { m432hzPercent: m432, facilitatorPercent: fac },
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
 
     res.json({ ok: true });
