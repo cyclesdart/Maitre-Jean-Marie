@@ -1142,24 +1142,25 @@ export function createApiRouter(): express.Router {
           );
 
           await recomputeCaseMetrics(caseId, tx);
+          await writeAuditLog({
+            actorUserId: req.user!.id,
+            actorRole: req.user!.role,
+            action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
+            resourceType: 'document',
+            resourceId: docId,
+            ipAddress: req.ip,
+            details: {
+              aiEngineUsed: aiResult.aiEngineUsed,
+              hasException: aiResult.hasException,
+              storageBackend: storedObject.backend,
+              scanEngine: scanResult.engine,
+              encryptionKeyId: envelope.keyId,
+            },
+            client: tx,
+          });
         });
 
         const updatedCase = await getCaseDetail(caseId);
-        await writeAuditLog({
-          actorUserId: req.user!.id,
-          actorRole: req.user!.role,
-          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
-          resourceType: 'document',
-          resourceId: docId,
-          ipAddress: req.ip,
-          details: {
-            aiEngineUsed: aiResult.aiEngineUsed,
-            hasException: aiResult.hasException,
-            storageBackend: storedObject.backend,
-            scanEngine: scanResult.engine,
-            encryptionKeyId: envelope.keyId,
-          },
-        });
 
         res.status(201).json({
           case: updatedCase,
@@ -1402,16 +1403,16 @@ export function createApiRouter(): express.Router {
       );
 
       await recomputeCaseMetrics(docCaseId, tx);
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: `DOCUMENT_${decision}`,
-      resourceType: 'document',
-      resourceId: String(documentId),
-      ipAddress: req.ip,
-      details: { caseId: docCaseId },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: `DOCUMENT_${decision}`,
+        resourceType: 'document',
+        resourceId: String(documentId),
+        ipAddress: req.ip,
+        details: { caseId: docCaseId },
+        client: tx,
+      });
     });
 
     res.json({ case: await getCaseDetail(docCaseId) });
