@@ -869,21 +869,7 @@ export function createApiRouter(): express.Router {
       ownerUserId: detail.ownerUserId,
       action: 'read',
 
-await writeAuditLog({
-          actorUserId: req.user!.id,
-          actorRole: req.user!.role,
-          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
-          resourceType: 'document',
-          resourceId: docId,
-          ipAddress: req.ip,
-          details: {
-            aiEngineUsed: aiResult.aiEngineUsed,
-            hasException: aiResult.hasException,
-            storageBackend: storedObject.backend,
-            scanEngine: scanResult.engine,
-            encryptionKeyId: envelope.keyId,
-          },
-        });
+
 
         res.status(201).json({
           case: updatedCase,
@@ -1356,6 +1342,23 @@ await writeAuditLog({
           );
 
           await recomputeCaseMetrics(caseId, tx);
+
+          await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
+          resourceType: 'document',
+          resourceId: docId,
+          ipAddress: req.ip,
+          details: {
+            aiEngineUsed: aiResult.aiEngineUsed,
+            hasException: aiResult.hasException,
+            storageBackend: storedObject.backend,
+            scanEngine: scanResult.engine,
+            encryptionKeyId: envelope.keyId,
+          },
+          client: tx,
+        });
         });
 
         const updatedCase = await getCaseDetail(caseId);
@@ -1423,10 +1426,9 @@ await writeAuditLog({
       resourceId: String(documentId),
       ipAddress: req.ip,
       details: { caseId: docCaseId },
-    })
+      client: tx,
     });
-
-    ;
+    });
 
     res.json({ case: await getCaseDetail(docCaseId) });
   });
@@ -1679,10 +1681,9 @@ await writeAuditLog({
       resourceType: 'transmission',
       resourceId: transId,
       ipAddress: req.ip,
-    })
+      client: tx,
     });
-
-    ;
+    });
 
     res.status(201).json({ case: await getCaseDetail(detail.id), structuredPackage });
   });
@@ -1798,10 +1799,9 @@ await writeAuditLog({
       resourceId: String(req.params.id),
       ipAddress: req.ip,
       details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
-    })
+      client: tx,
     });
-
-    ;
+    });
 
     res.json({
       case: await getCaseDetail(String(trans.case_id)),
@@ -1977,10 +1977,9 @@ await writeAuditLog({
         to: nextStatus,
         saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
       },
-    })
+      client: tx,
     });
-
-    ;
+    });
 
     res.json({ case: await getCaseDetail(String(trans.case_id)) });
   });
