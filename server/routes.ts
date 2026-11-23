@@ -794,14 +794,16 @@ export function createApiRouter(): express.Router {
       heirCount: Number(heirCount || 1),
       estimatedValueEur: estimatedValueEur ? Number(estimatedValueEur) : undefined,
       summary: String(summary || ''),
-    });
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'CASE_CREATED',
-      resourceType: 'case',
-      resourceId: created.id,
-      ipAddress: req.ip,
+    }, async (tx, caseId) => {
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'CASE_CREATED',
+        resourceType: 'case',
+        resourceId: caseId,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
     res.status(201).json({ case: created });
   });
