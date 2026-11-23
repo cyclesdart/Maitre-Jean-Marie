@@ -96,7 +96,6 @@ jobs:
           TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
           EXPECTED_TEST_SUPABASE_REF: afugxnknltuphtmhpdwn
           PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv,${{ vars.PRODUCTION_SUPABASE_REF }}
-          STAGING_MIGRATION_DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
           DATABASE_SSL: 'true'
           DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
