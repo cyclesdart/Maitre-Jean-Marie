@@ -1514,35 +1514,32 @@ await writeAuditLog({
 
     const db = getDb();
     const now = new Date().toISOString();
-    let conv = await db.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
-      detail.id,
-    ]);
-    if (!conv) {
-      const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
-      await db.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
-        convId,
-        detail.ownerUserId,
+    await db.transaction(async (tx) => {
+      let conv = await tx.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
         detail.id,
-        now,
       ]);
-      conv = { id: convId };
-    }
-
-    await db.execute(
-      'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
-      [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
-    );
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'FACILITATION_REMINDER_SENT',
-      resourceType: 'case',
-      resourceId: detail.id,
-      ipAddress: req.ip,
-      details: { missingCount: missingTitles.length },
+      if (!conv) {
+        const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
+        await tx.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
+          convId, detail.ownerUserId, detail.id, now,
+        ]);
+        conv = { id: convId };
+      }
+      await tx.execute(
+        'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+        [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'FACILITATION_REMINDER_SENT',
+        resourceType: 'case',
+        resourceId: detail.id,
+        ipAddress: req.ip,
+        details: { missingCount: missingTitles.length },
+        client: tx,
+      });
     });
-
     res.json({ case: await getCaseDetail(detail.id), reminderText });
   });
 
