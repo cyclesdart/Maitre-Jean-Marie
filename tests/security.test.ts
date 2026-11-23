@@ -732,10 +732,11 @@ test('SEC-S2-BIS: Cross-case requirement/document/validation/sale-proof attacks 
   );
 });
 
-test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 35 tables & SECURITY INVOKER functions', async () => {
+test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 36 tables & SECURITY INVOKER functions', async () => {
   const mig003Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/003_lot_s2_isolation_integrity.up.sql'), 'utf8');
   const mig004Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/004_lot_s3_supabase_rls.up.sql'), 'utf8');
   const mig005Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/005_lot_s4_s5_rate_quota.up.sql'), 'utf8');
+  const mig006Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/006_lot_storage_outbox.up.sql'), 'utf8');
 
   assert.match(mig004Pg, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC/i);
   assert.match(mig004Pg, /REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC/i);
@@ -743,10 +744,10 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   assert.match(mig004Pg, /ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC/i);
   assert.match(mig004Pg, /ARRAY\['anon', 'authenticated'\]/);
 
-  // All 34 application tables + schema_migrations = 35 tables must enable ROW LEVEL SECURITY across 004 + 005
-  const rlsCombined = `${mig004Pg}\n${mig005Pg}`;
+  // All 35 application tables + schema_migrations = 36 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006
+  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}`;
   const expectedTables = ['schema_migrations', ...TABLE_COPY_ORDER];
-  assert.equal(expectedTables.length, 35);
+  assert.equal(expectedTables.length, 36);
   for (const table of expectedTables) {
     assert.match(
       rlsCombined,
@@ -758,13 +759,13 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   // Trigger functions must use SECURITY INVOKER + fixed search_path and NEVER SECURITY DEFINER
   assert.match(mig003Pg, /SECURITY INVOKER/i);
   assert.match(mig003Pg, /SET search_path = pg_catalog, public/i);
-  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}`), false);
+  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}`), false);
 
-  // Verify SQLite local migration tracker recorded all 5 migrations (001..005)
+  // Verify SQLite local migration tracker recorded all 6 migrations (001..006)
   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
   assert.deepEqual(
     applied.map((r) => r.version),
-    ['001', '002', '003', '004', '005']
+    ['001', '002', '003', '004', '005', '006']
   );
 });
 

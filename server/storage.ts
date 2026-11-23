@@ -10,18 +10,15 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { getStorageConfig, type StorageConfig } from './config';
+import { getStorageConfig, redactStorageErrorMessage, type StorageConfig } from './config';
 
 export interface StoredObjectRef {
   backend: 's3' | 'local-encrypted';
   key: string;
 }
 
-function sanitizeStorageError(action: string, key: string, err: unknown): Error {
-  const rawMsg = err instanceof Error ? err.message : String(err || 'Erreur inconnue');
-  const redacted = rawMsg
-    .replace(/([?&](?:X-Amz-Credential|X-Amz-Signature|X-Amz-Security-Token|AWSAccessKeyId|Signature)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/(SCW[A-Z0-9]{12,}|AKIA[A-Z0-9]{12,})/g, '[REDACTED_KEY]');
+function sanitizeStorageError(action: string, key: string, err: unknown, cfg?: StorageConfig): Error {
+  const redacted = redactStorageErrorMessage(err, [cfg?.s3AccessKeyId, cfg?.s3SecretAccessKey]);
   return new Error(`Erreur stockage objet (${action} / ${key}) : ${redacted}`);
 }
 
@@ -67,7 +64,7 @@ export async function putEncryptedObject(
       );
       return { backend: 's3', key };
     } catch (err) {
-      throw sanitizeStorageError('PutObject', key, err);
+      throw sanitizeStorageError('PutObject', key, err, cfg);
     }
   }
 
@@ -105,7 +102,7 @@ export async function getEncryptedObject(
       const bytes = await res.Body.transformToByteArray();
       return Buffer.from(bytes);
     } catch (err) {
-      throw sanitizeStorageError('GetObject', key, err);
+      throw sanitizeStorageError('GetObject', key, err, cfg);
     }
   }
 
@@ -141,7 +138,7 @@ export async function deleteStoredObject(
       );
       return;
     } catch (err) {
-      throw sanitizeStorageError('DeleteObject', key, err);
+      throw sanitizeStorageError('DeleteObject', key, err, cfg);
     }
   }
 
@@ -236,7 +233,7 @@ export async function checkStorageHealth(overrideConfig?: StorageConfig): Promis
       return {
         backend: 's3',
         ok: false,
-        detail: err instanceof Error ? err.message : 'Bucket S3 inaccessible',
+        detail: redactStorageErrorMessage(err, [cfg.s3AccessKeyId, cfg.s3SecretAccessKey]) || 'Bucket S3 inaccessible',
       };
     }
   }

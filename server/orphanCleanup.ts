@@ -5,6 +5,7 @@ import { getStorageConfig, type StorageConfig } from './config';
 import { getDb } from './db';
 import { writeAuditLog } from './security';
 import { deleteStoredObject, listStoredObjects } from './storage';
+import { isStorageKeyReferenced } from './storageOutbox';
 
 export interface OrphanCleanupReport {
   scannedObjects: number;
@@ -29,12 +30,20 @@ export async function runControlledOrphanCleanup(options?: {
   const db = getDb();
   const cfg = options?.storageConfig ?? getStorageConfig();
 
-  // 1. Gather ALL referenced storage keys and legacy paths (including soft-deleted docs until hard erasure)
+  // 1. Gather ALL referenced storage keys/paths from active or legally retained documents & versions
   const docRows = await db.queryAll<{ storage_key: string | null; storage_path: string | null }>(
-    'SELECT storage_key, storage_path FROM documents'
+    'SELECT storage_key, storage_path FROM documents WHERE deleted_at IS NULL OR retention_until IS NOT NULL'
   );
   const verRows = await db.queryAll<{ storage_key: string | null; storage_path: string | null }>(
-    'SELECT storage_key, storage_path FROM document_versions'
+    `SELECT v.storage_key, v.storage_path
+     FROM document_versions v
+     JOIN documents d ON d.id = v.document_id
+     WHERE d.deleted_at IS NULL OR d.retention_until IS NOT NULL`
+  );
+
+  // Also protect keys currently owned by active outbox operations so orphan cleanup never races outbox retries
+  const activeOutboxRows = await db.queryAll<{ storage_key: string }>(
+    "SELECT storage_key FROM storage_operations WHERE status IN ('PENDING', 'PROCESSING')"
   );
 
   const referencedKeys = new Set<string>();
@@ -47,6 +56,17 @@ export async function runControlledOrphanCleanup(options?: {
     if (row.storage_path) {
       referencedKeys.add(String(row.storage_path));
       referencedAbsPaths.add(path.resolve(String(row.storage_path)));
+    }
+  }
+
+  const outboxProtectedKeys = new Set<string>();
+  const outboxProtectedAbsPaths = new Set<string>();
+  for (const row of activeOutboxRows) {
+    if (row.storage_key) {
+      outboxProtectedKeys.add(String(row.storage_key));
+      if (path.isAbsolute(row.storage_key)) {
+        outboxProtectedAbsPaths.add(path.resolve(String(row.storage_key)));
+      }
     }
   }
 
@@ -86,15 +106,11 @@ export async function runControlledOrphanCleanup(options?: {
   const deletedKeys: string[] = [];
   const flaggedKeys: string[] = [];
 
-  const presentKeys = new Set<string>();
-
   for (const obj of candidatesOnStorage) {
     const isLegacyAbs = path.isAbsolute(obj.key);
     const isReferenced = isLegacyAbs
       ? referencedAbsPaths.has(path.resolve(obj.key)) || referencedKeys.has(obj.key)
       : referencedKeys.has(obj.key);
-
-    presentKeys.add(obj.key);
 
     if (isReferenced) {
       const prevPending = pendingByKey.get(obj.key);
@@ -102,6 +118,13 @@ export async function runControlledOrphanCleanup(options?: {
         await db.execute("UPDATE orphan_file_candidates SET status = 'RESTORED' WHERE id = ?", [prevPending.id]);
         restoredReferences += 1;
       }
+      continue;
+    }
+
+    const handledByOutbox = isLegacyAbs
+      ? outboxProtectedAbsPaths.has(path.resolve(obj.key)) || outboxProtectedKeys.has(obj.key)
+      : outboxProtectedKeys.has(obj.key);
+    if (handledByOutbox) {
       continue;
     }
 
@@ -132,12 +155,21 @@ export async function runControlledOrphanCleanup(options?: {
 
   for (const cand of expiredCandidates) {
     const stillReferenced =
-      referencedKeys.has(cand.storage_key) || referencedAbsPaths.has(path.resolve(cand.storage_key));
+      referencedKeys.has(cand.storage_key) ||
+      referencedAbsPaths.has(path.resolve(cand.storage_key)) ||
+      (await isStorageKeyReferenced(db, cand.storage_key));
     if (stillReferenced) {
       if (!dryRun) {
         await db.execute("UPDATE orphan_file_candidates SET status = 'RESTORED' WHERE id = ?", [cand.id]);
         restoredReferences += 1;
       }
+      continue;
+    }
+
+    const handledByOutbox =
+      outboxProtectedKeys.has(cand.storage_key) ||
+      outboxProtectedAbsPaths.has(path.resolve(cand.storage_key));
+    if (handledByOutbox) {
       continue;
     }
 

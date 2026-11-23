@@ -14,7 +14,11 @@ import {
 import { finalizeAiQuotaReservation, releaseAiQuotaReservation, reserveAiQuotaSlot } from './aiQuota';
 import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from './antivirus';
 import { authorizeCaseAccess, getFacilitatorScope, KNOWN_USER_ROLES } from './authz';
-import { getRgpdRetentionConfig, isDemoAuthEnabled } from './config';
+import {
+  getRgpdRetentionConfig,
+  isDemoAuthEnabled,
+  redactStorageErrorMessage,
+} from './config';
 import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
 import { getDb } from './db';
 import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
@@ -49,11 +53,19 @@ import {
 import {
   buildDocumentStorageKey,
   checkStorageHealth,
-  deleteStoredObject,
   generatePresignedDownloadUrl,
   getEncryptedObject,
   putEncryptedObject,
 } from './storage';
+import {
+  compensateUploadedObject,
+  enqueueStorageOperations,
+  listStorageOperationsSummary,
+  runStorageOutboxWorker,
+  summarizeStorageOperationsByIds,
+  type EnqueueStorageOperationInput,
+  type StorageOperationStatus,
+} from './storageOutbox';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -612,44 +624,120 @@ export function createApiRouter(): express.Router {
       const now = new Date();
       const nowIso = now.toISOString();
 
-      const transmittedCases = await db.queryAll<{ id: string; reference: string }>(
-        `SELECT DISTINCT c.id, c.reference
-         FROM cases c
-         JOIN transmissions t ON t.case_id = c.id
-         WHERE c.owner_user_id = ?`,
-        [userId]
-      );
-
-      const transmittedCaseIds = new Set(transmittedCases.map((c) => c.id));
-      const allOwnedCases = await db.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [userId]);
-      const draftCaseIds = allOwnedCases.filter((c) => !transmittedCaseIds.has(c.id)).map((c) => c.id);
-
-      // Gather documents from draft (non-transmitted) cases for physical storage deletion
-      const docsToDelete: { id: string; storage_backend: string; storage_key: string | null; storage_path: string }[] = [];
-      for (const cid of draftCaseIds) {
-        const docs = await db.queryAll<{
-          id: string;
-          storage_backend: string;
-          storage_key: string | null;
-          storage_path: string;
-        }>('SELECT id, storage_backend, storage_key, storage_path FROM documents WHERE case_id = ? AND deleted_at IS NULL', [
-          cid,
-        ]);
-        docsToDelete.push(...docs);
-      }
-
       const retentionCfg = getRgpdRetentionConfig();
       const retentionUntilIso = new Date(
         now.getTime() + retentionCfg.legalHoldYears * 365 * 24 * 3600 * 1000
       ).toISOString();
       const anonymizedEmail = `anonymized+${userId.replace(/[^a-zA-Z0-9_-]/g, '')}@rgpd.local`;
+      const rgpdRequestId = `rgpd-${crypto.randomUUID().slice(0, 8)}`;
 
-      if (transmittedCases.length > 0) {
-        const holdReason = `Conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) : dossier(s) transmis au professionnel (${transmittedCases
-          .map((c) => c.reference)
-          .join(', ')}).`;
+      const txOutcome = await db.transaction(async (tx) => {
+        const transmittedCases = await tx.queryAll<{ id: string; reference: string }>(
+          `SELECT DISTINCT c.id, c.reference
+           FROM cases c
+           JOIN transmissions t ON t.case_id = c.id
+           WHERE c.owner_user_id = ?`,
+          [userId]
+        );
 
-        await db.transaction(async (tx) => {
+        const transmittedCaseIds = new Set(transmittedCases.map((c) => c.id));
+        const allOwnedCases = await tx.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [userId]);
+        const draftCaseIds = allOwnedCases.filter((c) => !transmittedCaseIds.has(c.id)).map((c) => c.id);
+
+        const docsToDelete: Array<{
+          id: string;
+          case_id: string;
+          storage_backend: string;
+          storage_key: string | null;
+          storage_path: string;
+        }> = [];
+        for (const cid of draftCaseIds) {
+          const docs = await tx.queryAll<{
+            id: string;
+            case_id: string;
+            storage_backend: string;
+            storage_key: string | null;
+            storage_path: string;
+          }>(
+            'SELECT id, case_id, storage_backend, storage_key, storage_path FROM documents WHERE case_id = ? AND deleted_at IS NULL',
+            [cid]
+          );
+          docsToDelete.push(...docs);
+        }
+
+        // Collect all keys belonging to active/retained documents outside these draft docs (e.g. transmitted cases)
+        const protectedRows = await tx.queryAll<{ storage_key: string | null; storage_path: string | null }>(
+          `SELECT storage_key, storage_path
+           FROM documents
+           WHERE (deleted_at IS NULL OR retention_until IS NOT NULL)
+             AND case_id NOT IN (${draftCaseIds.length > 0 ? draftCaseIds.map(() => '?').join(', ') : "''"})`,
+          draftCaseIds
+        );
+        const protectedKeys = new Set<string>();
+        for (const row of protectedRows) {
+          if (row.storage_key) protectedKeys.add(String(row.storage_key));
+          if (row.storage_path) protectedKeys.add(String(row.storage_path));
+        }
+
+        // Soft-delete draft documents and update retained documents BEFORE collecting outbox targets
+        for (const d of docsToDelete) {
+          await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
+        }
+        for (const cid of transmittedCases.map((c) => c.id)) {
+          await tx.execute('UPDATE documents SET retention_until = ? WHERE case_id = ?', [retentionUntilIso, cid]);
+        }
+
+        const outboxInputs: EnqueueStorageOperationInput[] = [];
+        for (const d of docsToDelete) {
+          if (!d.storage_backend || d.storage_backend === 'seed') continue;
+          const primaryKey = d.storage_key || d.storage_path;
+          if (primaryKey && !protectedKeys.has(primaryKey)) {
+            outboxInputs.push({
+              operationType: 'DELETE_OBJECT',
+              backend: d.storage_backend,
+              storageKey: primaryKey,
+              documentId: d.id,
+              caseId: d.case_id,
+              rgpdRequestId,
+              reason: transmittedCases.length > 0 ? 'RGPD_ERASURE_DRAFT_DOCUMENTS' : 'RGPD_ERASURE_FULL',
+              now,
+            });
+          }
+
+          const versions = await tx.queryAll<{
+            storage_backend: string;
+            storage_key: string | null;
+            storage_path: string;
+          }>(
+            'SELECT storage_backend, storage_key, storage_path FROM document_versions WHERE document_id = ?',
+            [d.id]
+          );
+          for (const ver of versions) {
+            if (!ver.storage_backend || ver.storage_backend === 'seed') continue;
+            const verKey = ver.storage_key || ver.storage_path;
+            if (verKey && !protectedKeys.has(verKey)) {
+              outboxInputs.push({
+                operationType: 'DELETE_OBJECT',
+                backend: ver.storage_backend,
+                storageKey: verKey,
+                documentId: d.id,
+                caseId: d.case_id,
+                rgpdRequestId,
+                reason: transmittedCases.length > 0 ? 'RGPD_ERASURE_DRAFT_VERSION' : 'RGPD_ERASURE_VERSION',
+                now,
+              });
+            }
+          }
+        }
+
+        const queuedOps = await enqueueStorageOperations(tx, outboxInputs);
+        const initialPhysicalStatus = queuedOps.length === 0 ? 'COMPLETED' : 'PENDING';
+
+        if (transmittedCases.length > 0) {
+          const holdReason = `Conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) : dossier(s) transmis au professionnel (${transmittedCases
+            .map((c) => c.reference)
+            .join(', ')}).`;
+
           await tx.execute(
             `UPDATE users
              SET email = ?, full_name = 'Utilisateur anonymisé (RGPD)', phone = NULL,
@@ -658,23 +746,25 @@ export function createApiRouter(): express.Router {
              WHERE id = ?`,
             [anonymizedEmail, nowIso, retentionUntilIso, nowIso, userId]
           );
-          await tx.execute('UPDATE profiles SET city = NULL, notes = NULL, updated_at = ? WHERE user_id = ?', [nowIso, userId]);
-          for (const d of docsToDelete) {
-            await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
-          }
-          for (const cid of transmittedCases.map((c) => c.id)) {
-            await tx.execute('UPDATE documents SET retention_until = ? WHERE case_id = ?', [retentionUntilIso, cid]);
-          }
+          await tx.execute('UPDATE profiles SET city = NULL, notes = NULL, updated_at = ? WHERE user_id = ?', [
+            nowIso,
+            userId,
+          ]);
+
           await tx.execute(
             `INSERT INTO rgpd_requests (id, user_id, request_type, status, legal_hold_reason, details_json, requested_at, processed_at)
              VALUES (?, ?, 'ERASURE', 'PARTIAL_LEGAL_HOLD', ?, ?, ?, ?)`,
             [
-              `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+              rgpdRequestId,
               userId,
               holdReason,
               JSON.stringify({
+                logicalErasureCompleted: true,
+                logicalErasureStatus: 'PARTIAL_LEGAL_HOLD',
+                physicalDeletionStatus: initialPhysicalStatus,
                 retainedTransmittedCases: transmittedCases.map((c) => c.reference),
                 deletedDraftDocuments: docsToDelete.length,
+                storageOperationIds: queuedOps.map((o) => o.id),
                 legalHoldYears: retentionCfg.legalHoldYears,
                 legalHoldBasis: retentionCfg.legalHoldBasis,
                 retentionUntil: retentionUntilIso,
@@ -683,46 +773,16 @@ export function createApiRouter(): express.Router {
               nowIso,
             ]
           );
-        });
 
-        for (const d of docsToDelete) {
-          if (d.storage_backend && d.storage_backend !== 'seed') {
-            await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
-              console.error('Draft storage delete failed:', err)
-            );
-          }
+          return {
+            hasLegalHold: true,
+            holdReason,
+            transmittedCases,
+            docsToDeleteCount: docsToDelete.length,
+            queuedOps,
+          };
         }
 
-        await writeAuditLog({
-          actorUserId: userId,
-          actorRole: req.user!.role,
-          action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
-          resourceType: 'user',
-          resourceId: userId,
-          ipAddress: req.ip,
-          details: {
-            retainedCases: transmittedCases.map((c) => c.reference),
-            legalHoldYears: retentionCfg.legalHoldYears,
-            retentionUntil: retentionUntilIso,
-          },
-        });
-
-        res.json({
-          status: 'PARTIAL_LEGAL_HOLD',
-          legalHoldReason: holdReason,
-          legalHoldYears: retentionCfg.legalHoldYears,
-          legalHoldBasis: retentionCfg.legalHoldBasis,
-          retentionUntil: retentionUntilIso,
-          retainedCases: transmittedCases.map((c) => c.reference),
-          deletedDraftDocuments: docsToDelete.length,
-          message:
-            'Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable.',
-        });
-        return;
-      }
-
-      // Full erasure & anonymization when no transmitted dossiers exist
-      await db.transaction(async (tx) => {
         await tx.execute(
           `UPDATE users
            SET email = ?, full_name = 'Compte supprimé (RGPD)', phone = NULL,
@@ -732,44 +792,178 @@ export function createApiRouter(): express.Router {
           [anonymizedEmail, nowIso, nowIso, nowIso, userId]
         );
         await tx.execute('DELETE FROM profiles WHERE user_id = ?', [userId]);
-        for (const d of docsToDelete) {
-          await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
-        }
         await tx.execute(
           `INSERT INTO rgpd_requests (id, user_id, request_type, status, details_json, requested_at, processed_at)
            VALUES (?, ?, 'ERASURE', 'COMPLETED', ?, ?, ?)`,
           [
-            `rgpd-${crypto.randomUUID().slice(0, 8)}`,
+            rgpdRequestId,
             userId,
-            JSON.stringify({ deletedDocuments: docsToDelete.length }),
+            JSON.stringify({
+              logicalErasureCompleted: true,
+              logicalErasureStatus: 'COMPLETED',
+              physicalDeletionStatus: initialPhysicalStatus,
+              deletedDocuments: docsToDelete.length,
+              storageOperationIds: queuedOps.map((o) => o.id),
+            }),
             nowIso,
             nowIso,
           ]
         );
+
+        return {
+          hasLegalHold: false,
+          holdReason: undefined as string | undefined,
+          transmittedCases,
+          docsToDeleteCount: docsToDelete.length,
+          queuedOps,
+        };
       });
 
-      for (const d of docsToDelete) {
-        if (d.storage_backend && d.storage_backend !== 'seed') {
-          await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
-            console.error('User storage delete failed:', err)
-          );
-        }
+      const opIds = txOutcome.queuedOps.map((o) => o.id);
+      if (opIds.length > 0) {
+        // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
+        await runStorageOutboxWorker({
+          db,
+          operationIds: opIds,
+          actorUserId: userId,
+          maxBatches: 1,
+          batchSize: Math.max(25, opIds.length),
+        });
+      }
+
+      const physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
+      const physicalDeletionStatus = physicalSummary.status;
+      const logicalErasureStatus = txOutcome.hasLegalHold ? 'PARTIAL_LEGAL_HOLD' : 'COMPLETED';
+      const overallStatus = txOutcome.hasLegalHold
+        ? 'PARTIAL_LEGAL_HOLD'
+        : physicalDeletionStatus === 'COMPLETED'
+        ? 'COMPLETED'
+        : physicalDeletionStatus === 'FAILED'
+        ? 'PHYSICAL_DELETION_FAILED'
+        : 'PENDING_STORAGE_DELETION';
+
+      if (opIds.length > 0) {
+        await db.execute(
+          `UPDATE rgpd_requests
+           SET status = ?,
+               details_json = ?,
+               processed_at = ?
+           WHERE id = ?`,
+          [
+            logicalErasureStatus,
+            JSON.stringify({
+              logicalErasureCompleted: true,
+              logicalErasureStatus,
+              physicalDeletionStatus,
+              retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
+              deletedDocuments: txOutcome.docsToDeleteCount,
+              storageOperationIds: opIds,
+              physicalDeletionCounts: {
+                total: physicalSummary.total,
+                completed: physicalSummary.completed,
+                pending: physicalSummary.pending,
+                failed: physicalSummary.failed,
+              },
+              ...(txOutcome.hasLegalHold
+                ? {
+                    legalHoldYears: retentionCfg.legalHoldYears,
+                    legalHoldBasis: retentionCfg.legalHoldBasis,
+                    retentionUntil: retentionUntilIso,
+                  }
+                : {}),
+            }),
+            new Date().toISOString(),
+            rgpdRequestId,
+          ]
+        );
       }
 
       await writeAuditLog({
         actorUserId: userId,
         actorRole: req.user!.role,
-        action: 'RGPD_ERASURE_COMPLETED',
+        action: txOutcome.hasLegalHold
+          ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
+          : physicalDeletionStatus === 'COMPLETED'
+          ? 'RGPD_ERASURE_COMPLETED'
+          : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
         resourceType: 'user',
         resourceId: userId,
         ipAddress: req.ip,
-        details: { deletedDocuments: docsToDelete.length },
+        details: {
+          rgpdRequestId,
+          logicalErasureStatus,
+          physicalDeletionStatus,
+          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
+          deletedDocuments: txOutcome.docsToDeleteCount,
+          storageOperationIds: opIds,
+          physicalCounts: {
+            total: physicalSummary.total,
+            completed: physicalSummary.completed,
+            pending: physicalSummary.pending,
+            failed: physicalSummary.failed,
+          },
+          ...(txOutcome.hasLegalHold
+            ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
+            : {}),
+        },
       });
 
-      res.json({
-        status: 'COMPLETED',
-        deletedDocuments: docsToDelete.length,
-        message: 'Compte supprimé/anonymisé, pièces brouillons effacées du stockage et session révoquée.',
+      const httpStatus = physicalDeletionStatus === 'COMPLETED' ? 200 : 202;
+      if (txOutcome.hasLegalHold) {
+        const msgSuffix =
+          physicalDeletionStatus === 'COMPLETED'
+            ? 'Les pièces brouillons ont été effacées du stockage.'
+            : physicalDeletionStatus === 'FAILED'
+            ? 'La suppression physique des pièces brouillons est en échec et placée en reprise technique.'
+            : 'La suppression physique des pièces brouillons est planifiée dans la file de traitement.';
+        res.status(httpStatus).json({
+          status: overallStatus,
+          rgpdRequestId,
+          logicalErasureCompleted: true,
+          logicalErasureStatus,
+          physicalDeletionStatus,
+          physicalDeletion: {
+            status: physicalDeletionStatus,
+            total: physicalSummary.total,
+            completed: physicalSummary.completed,
+            pending: physicalSummary.pending,
+            failed: physicalSummary.failed,
+            operationIds: opIds,
+          },
+          legalHoldReason: txOutcome.holdReason,
+          legalHoldYears: retentionCfg.legalHoldYears,
+          legalHoldBasis: retentionCfg.legalHoldBasis,
+          retentionUntil: retentionUntilIso,
+          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
+          deletedDraftDocuments: txOutcome.docsToDeleteCount,
+          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}`,
+        });
+        return;
+      }
+
+      const fullMsg =
+        physicalDeletionStatus === 'COMPLETED'
+          ? 'Compte supprimé/anonymisé, pièces brouillons effacées du stockage et session révoquée.'
+          : physicalDeletionStatus === 'FAILED'
+          ? 'Effacement logique et révocation de session effectués. La suppression physique dans le stockage a échoué et reste suivie pour intervention.'
+          : 'Effacement logique et révocation de session effectués. La suppression physique dans le stockage est en attente de reprise asynchrone.';
+
+      res.status(httpStatus).json({
+        status: overallStatus,
+        rgpdRequestId,
+        logicalErasureCompleted: true,
+        logicalErasureStatus,
+        physicalDeletionStatus,
+        physicalDeletion: {
+          status: physicalDeletionStatus,
+          total: physicalSummary.total,
+          completed: physicalSummary.completed,
+          pending: physicalSummary.pending,
+          failed: physicalSummary.failed,
+          operationIds: opIds,
+        },
+        deletedDocuments: txOutcome.docsToDeleteCount,
+        message: fullMsg,
       });
     } catch (err) {
       console.error('RGPD erasure error:', err);
@@ -884,8 +1078,10 @@ export function createApiRouter(): express.Router {
     async (req: AuthenticatedRequest, res) => {
       let storedObject: { backend: string; key: string } | null = null;
       let reservedQuotaId: string | undefined;
+      let docId: string | undefined;
+      let caseId = '';
       try {
-        const caseId = String(req.body?.caseId || '');
+        caseId = String(req.body?.caseId || '');
         const requirementId = req.body?.requirementId ? String(req.body.requirementId).trim() : null;
         const file = req.file;
 
@@ -991,18 +1187,7 @@ export function createApiRouter(): express.Router {
         }
         reservedQuotaId = quota.reservationId;
 
-        // 3. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE
-        const docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
-        const storageKey = buildDocumentStorageKey(caseId, docId, file.originalname);
-        const envelope = encryptDocumentBuffer(file.buffer, { caseId, documentId: docId });
-        storedObject = await putEncryptedObject(storageKey, envelope.ciphertext, {
-          caseId,
-          documentId: docId,
-          sha256: envelope.sha256,
-          keyId: envelope.keyId,
-        });
-
-        // 4. AI ANALYSIS
+        // 3. AI ANALYSIS BEFORE PHYSICAL OBJECT UPLOAD (avoids writing unlinked objects on AI failure)
         const existingDocNames = detail.documents.map((d) => d.fileName);
         const aiResult = await analyzeUploadedDocument({
           fileBuffer: file.buffer,
@@ -1021,6 +1206,17 @@ export function createApiRouter(): express.Router {
           });
           reservedQuotaId = undefined;
         }
+
+        // 4. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE (strictly outside SQL tx)
+        docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
+        const storageKey = buildDocumentStorageKey(caseId, docId, file.originalname);
+        const envelope = encryptDocumentBuffer(file.buffer, { caseId, documentId: docId });
+        storedObject = await putEncryptedObject(storageKey, envelope.ciphertext, {
+          caseId,
+          documentId: docId,
+          sha256: envelope.sha256,
+          keyId: envelope.keyId,
+        });
 
         const validationState = aiResult.hasException ? 'EXCEPTION_REVIEW' : 'AI_PROPOSED';
         const now = new Date().toISOString();
@@ -1152,24 +1348,26 @@ export function createApiRouter(): express.Router {
           );
 
           await recomputeCaseMetrics(caseId, tx);
+
+          await writeAuditLog({
+            actorUserId: req.user!.id,
+            actorRole: req.user!.role,
+            action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
+            resourceType: 'document',
+            resourceId: docId,
+            ipAddress: req.ip,
+            details: {
+              aiEngineUsed: aiResult.aiEngineUsed,
+              hasException: aiResult.hasException,
+              storageBackend: storedObject!.backend,
+              scanEngine: scanResult.engine,
+              encryptionKeyId: envelope.keyId,
+            },
+            client: tx,
+          });
         });
 
         const updatedCase = await getCaseDetail(caseId);
-        await writeAuditLog({
-          actorUserId: req.user!.id,
-          actorRole: req.user!.role,
-          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
-          resourceType: 'document',
-          resourceId: docId,
-          ipAddress: req.ip,
-          details: {
-            aiEngineUsed: aiResult.aiEngineUsed,
-            hasException: aiResult.hasException,
-            storageBackend: storedObject.backend,
-            scanEngine: scanResult.engine,
-            encryptionKeyId: envelope.keyId,
-          },
-        });
 
         res.status(201).json({
           case: updatedCase,
@@ -1183,10 +1381,18 @@ export function createApiRouter(): express.Router {
           await releaseAiQuotaReservation(reservedQuotaId).catch(() => undefined);
         }
         if (storedObject) {
-          await deleteStoredObject(storedObject.backend, storedObject.key).catch(() => undefined);
+          await compensateUploadedObject({
+            db: getDb(),
+            backend: storedObject.backend,
+            key: storedObject.key,
+            caseId: caseId || null,
+            documentId: docId ?? null,
+            reason: 'UPLOAD_FAILED_AFTER_PUT',
+            actorUserId: req.user?.id ?? null,
+          }).catch((compErr) => console.error('Upload compensation failed:', redactStorageErrorMessage(compErr)));
         }
-        console.error('Upload error:', err);
-        res.status(500).json({ error: err instanceof Error ? err.message : "Erreur lors de l'analyse du document." });
+        console.error('Upload error:', redactStorageErrorMessage(err));
+        res.status(500).json({ error: redactStorageErrorMessage(err) || "Erreur lors de l'analyse du document." });
       }
     }
   );
@@ -2242,6 +2448,33 @@ export function createApiRouter(): express.Router {
     const report = await runControlledOrphanCleanup({
       dryRun: Boolean(req.body?.dryRun),
       graceHours: req.body?.graceHours !== undefined ? Number(req.body.graceHours) : undefined,
+      actorUserId: req.user!.id,
+    });
+    res.json({ report });
+  });
+
+  router.get('/admin/storage/operations', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const rawStatus = req.query.status ? String(req.query.status).toUpperCase() : undefined;
+    if (rawStatus && !['PENDING', 'PROCESSING', 'COMPLETED', 'FAILED'].includes(rawStatus)) {
+      res.status(400).json({ error: 'Statut outbox invalide (PENDING, PROCESSING, COMPLETED, FAILED).' });
+      return;
+    }
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+    const summary = await listStorageOperationsSummary(getDb(), {
+      status: rawStatus as StorageOperationStatus | undefined,
+      limit: Number.isFinite(rawLimit) ? rawLimit : undefined,
+    });
+    res.json(summary);
+  });
+
+  router.post('/admin/storage/process-outbox', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const body = req.body ?? {};
+    const report = await runStorageOutboxWorker({
+      db: getDb(),
+      batchSize: body.batchSize !== undefined ? Number(body.batchSize) : undefined,
+      maxBatches: body.maxBatches !== undefined ? Number(body.maxBatches) : undefined,
+      dryRun: Boolean(body.dryRun),
+      operationIds: Array.isArray(body.operationIds) ? body.operationIds.map(String) : undefined,
       actorUserId: req.user!.id,
     });
     res.json({ report });

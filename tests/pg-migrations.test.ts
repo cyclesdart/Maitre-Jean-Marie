@@ -9,10 +9,12 @@ import { assertDestructiveTestEnvironmentSafe, verifyPgServerTestTargetIdentity 
 import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
+import { enqueueStorageOperation, runStorageOutboxWorker } from '../server/storageOutbox';
 
 const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
 
 const APP_TABLES_REVERSE_ORDER = [
+  'storage_operations',
   'rate_limit_buckets',
   'case_assignments',
   'sale_proof_history',
@@ -83,20 +85,20 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
 
     // 2. Clean migrations from empty application state
     const upClean = await runMigrationsUp(pgDb);
-    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005']);
+    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006']);
 
     // 3. Idempotence check
     const upIdempotent = await runMigrationsUp(pgDb);
     assert.deepEqual(upIdempotent.applied, []);
-    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005']);
+    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006']);
 
-    // 4. Full up -> down -> up cycle (005 -> ... -> 001 -> clean -> 001..005)
-    for (const ver of ['005', '004', '003', '002', '001']) {
+    // 4. Full up -> down -> up cycle (006 -> ... -> 001 -> clean -> 001..006)
+    for (const ver of ['006', '005', '004', '003', '002', '001']) {
       const rolled = await rollbackLastMigration(pgDb);
       assert.equal(rolled.rolledBack, ver);
     }
     const upReapplied = await runMigrationsUp(pgDb);
-    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005']);
+    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006']);
 
     // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
     const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
@@ -130,11 +132,11 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     );
     assert.equal(rlsDisabled.length, 0, `Tables sans RLS actif : ${rlsDisabled.map((r) => r.tablename).join(', ')}`);
 
-    // 5. Verify all 29 performance indexes exist
+    // 5. Verify all 33 performance indexes exist
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
     );
-    assert.equal(idxRows.length, 29, `Attendu 29 index idx_*, trouvé ${idxRows.length}`);
+    assert.equal(idxRows.length, 33, `Attendu 33 index idx_*, trouvé ${idxRows.length}`);
 
     // 6. Verify foreign key constraints & transaction rollback on error
     await assert.rejects(
@@ -201,6 +203,134 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     }
   } finally {
     await pgDb.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PostgreSQL STORAGE OUTBOX: rollback transactionnel, FOR UPDATE SKIP LOCKED concurrent, reprise crash et protection objets référencés', async (t) => {
+  assertDestructiveTestEnvironmentSafe(testPgUrl);
+
+  if (!testPgUrl) {
+    t.skip('TEST_DATABASE_URL non configuré : validation réelle PostgreSQL storage_operations bloquée par configuration (aucun faux succès).');
+    return;
+  }
+
+  const pgDb1 = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
+  const pgDb2 = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-pg-outbox-'));
+
+  try {
+    await verifyPgServerTestTargetIdentity(pgDb1, testPgUrl);
+    await runMigrationsUp(pgDb1);
+    await pgDb1.execute('DELETE FROM storage_operations');
+
+    // 1. Outbox enqueue inside a failing business transaction must roll back completely
+    const rolledKey = `cases/case-pg-rb/docs/doc-rb/rolled_${crypto.randomUUID().slice(0, 6)}.enc`;
+    await assert.rejects(
+      pgDb1.transaction(async (tx) => {
+        await enqueueStorageOperation(tx, {
+          operationType: 'DELETE_OBJECT',
+          backend: 'local-encrypted',
+          storageKey: rolledKey,
+        });
+        await tx.execute(
+          "INSERT INTO cases (id, reference, owner_user_id, title, case_type, territory, commune, workflow_stage) VALUES ('c-outbox-rb', 'REF-OB-RB', 'missing-user', 'Bad', 'indivision', 'Guadeloupe', 'Les Abymes', 'COLLECTE')"
+        );
+      })
+    );
+    const rolledOp = await pgDb1.queryOne('SELECT id FROM storage_operations WHERE storage_key = ?', [rolledKey]);
+    assert.equal(rolledOp, null, 'Rollback transaction métier doit annuler insertion outbox PostgreSQL');
+
+    // 2. Concurrent FOR UPDATE SKIP LOCKED with 2 distinct PostgreSQL pools -> zero double execution
+    const keys: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const k = `cases/case-pg-conc/docs/d${i}/file_${i}_${crypto.randomUUID().slice(0, 6)}.enc`;
+      keys.push(k);
+      await enqueueStorageOperation(pgDb1, {
+        operationType: 'DELETE_OBJECT',
+        backend: 'local-encrypted',
+        storageKey: k,
+      });
+    }
+
+    const executionsByKey = new Map<string, number>();
+    const makeTrackingDeleteFn = () => async (_backend: string, key: string) => {
+      executionsByKey.set(key, (executionsByKey.get(key) ?? 0) + 1);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+
+    const [rep1, rep2] = await Promise.all([
+      runStorageOutboxWorker({
+        db: pgDb1,
+        workerId: 'pg-worker-1',
+        batchSize: 2,
+        maxBatches: 5,
+        deleteFn: makeTrackingDeleteFn(),
+      }),
+      runStorageOutboxWorker({
+        db: pgDb2,
+        workerId: 'pg-worker-2',
+        batchSize: 2,
+        maxBatches: 5,
+        deleteFn: makeTrackingDeleteFn(),
+      }),
+    ]);
+
+    assert.equal(rep1.completed + rep2.completed, 6);
+    assert.equal(rep1.lockLost + rep2.lockLost, 0);
+    for (const k of keys) {
+      assert.equal(executionsByKey.get(k), 1, `Aucune double exécution autorisée sur ${k}`);
+    }
+
+    // 3. Stale lock reclaim after simulated crash in PROCESSING
+    const staleKey = `cases/case-pg-stale/docs/d-stale/stale_${crypto.randomUUID().slice(0, 6)}.enc`;
+    const staleEnq = await enqueueStorageOperation(pgDb1, {
+      operationType: 'DELETE_OBJECT',
+      backend: 'local-encrypted',
+      storageKey: staleKey,
+    });
+    assert.ok(staleEnq);
+    await pgDb1.execute(
+      `UPDATE storage_operations
+       SET status = 'PROCESSING', attempts = 1, locked_at = ?, locked_by = 'crashed-pg-worker'
+       WHERE id = ?`,
+      [new Date(Date.now() - 3600_000).toISOString(), staleEnq.operation.id]
+    );
+    const reclaimReport = await runStorageOutboxWorker({
+      db: pgDb1,
+      lockTimeoutMs: 60_000,
+      deleteFn: async () => undefined,
+    });
+    assert.equal(reclaimReport.reclaimedToPending, 1);
+    assert.equal(reclaimReport.completed, 1);
+
+    // 4. Referenced object in PostgreSQL documents MUST NEVER be deleted by outbox worker
+    const activeDoc = await pgDb1.queryOne<{ id: string; storage_key: string | null; storage_path: string }>(
+      'SELECT id, storage_key, storage_path FROM documents WHERE deleted_at IS NULL LIMIT 1'
+    );
+    if (activeDoc) {
+      const refKey = activeDoc.storage_key || activeDoc.storage_path;
+      let refDeleted = false;
+      const refEnq = await enqueueStorageOperation(pgDb1, {
+        operationType: 'DELETE_OBJECT',
+        backend: 'local-encrypted',
+        storageKey: refKey,
+        documentId: activeDoc.id,
+      });
+      assert.ok(refEnq);
+      const refRep = await runStorageOutboxWorker({
+        db: pgDb1,
+        operationIds: [refEnq.operation.id],
+        deleteFn: async () => {
+          refDeleted = true;
+        },
+      });
+      assert.equal(refDeleted, false);
+      assert.equal(refRep.abortedReferenced, 1);
+    }
+  } finally {
+    await pgDb1.close();
+    await pgDb2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -872,3 +872,55 @@ export function getRgpdRetentionConfig(): RgpdRetentionConfig {
     'Article 17(3)(b) et (e) du RGPD — obligation légale et constatation, exercice ou défense de droits en justice (dossiers déjà transmis à un officier public ou notaire).';
   return { legalHoldYears, legalHoldBasis };
 }
+
+export interface StorageOutboxConfig {
+  batchSize: number;
+  maxAttempts: number;
+  baseBackoffMs: number;
+  maxBackoffMs: number;
+  lockTimeoutMs: number;
+}
+
+export function getStorageOutboxConfig(): StorageOutboxConfig {
+  return {
+    batchSize: Math.min(200, parsePositiveIntEnv(process.env.STORAGE_OUTBOX_BATCH_SIZE, 25, 1)),
+    maxAttempts: Math.min(50, parsePositiveIntEnv(process.env.STORAGE_OUTBOX_MAX_ATTEMPTS, 5, 1)),
+    baseBackoffMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_BASE_BACKOFF_MS, 1000, 50),
+    maxBackoffMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_MAX_BACKOFF_MS, 300000, 500),
+    lockTimeoutMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_LOCK_TIMEOUT_MS, 60000, 1000),
+  };
+}
+
+export function redactStorageErrorMessage(err: unknown, extraSecrets: Array<string | undefined> = []): string {
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Erreur stockage inconnue');
+  let sanitized = rawMsg
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[REDACTED]')
+    .replace(/([?&](?:X-Amz-Credential|X-Amz-Signature|X-Amz-Security-Token|AWSAccessKeyId|Signature|token|secret|password|key)=)[^&\s'"]+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)([^/\s:@]+):([^@\s/]+)@/gi, '$1[REDACTED]:[REDACTED]@')
+    .replace(/(SCW[A-Z0-9]{10,}|AKIA[A-Z0-9]{10,}|ASIA[A-Z0-9]{10,})/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+
+  const secretsToScrub = [
+    ...extraSecrets,
+    process.env.S3_ACCESS_KEY_ID,
+    process.env.S3_SECRET_ACCESS_KEY,
+    process.env.DATABASE_URL,
+    process.env.MIGRATION_DATABASE_URL,
+    process.env.TEST_DATABASE_URL,
+    process.env.SESSION_SECRET,
+    process.env.DOC_ENCRYPTION_MASTER_KEY,
+    process.env.GEMINI_API_KEY,
+  ];
+
+  for (const secret of secretsToScrub) {
+    if (!secret) continue;
+    const trimmed = secret.trim();
+    if (trimmed.length >= 6 && sanitized.includes(trimmed)) {
+      sanitized = sanitized.split(trimmed).join('[REDACTED]');
+    }
+  }
+
+  return sanitized.slice(0, 500);
+}
+
