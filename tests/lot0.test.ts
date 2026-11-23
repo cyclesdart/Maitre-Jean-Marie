@@ -58,7 +58,7 @@ import {
 import { rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { TABLE_COPY_ORDER } from '../scripts/migrate-sqlite-to-pg';
 import { runControlledOrphanCleanup } from '../server/orphanCleanup';
-import { clearRateLimitBucketsForTests, hashPassword, resetSessionSecretCacheForTests } from '../server/security';
+import { clearRateLimitBucketsForTests, hashPassword, resetSessionSecretCacheForTests, writeAuditLog } from '../server/security';
 import { createConfiguredExpressApp } from '../server';
 
 function makeMinimalPdf(textContent: string): Buffer {
@@ -1635,3 +1635,49 @@ test('24. ClamAV TLS/mTLS contract: 4 config states, SNI, CA/CA_PATH, mTLS, stri
 
 
 
+
+
+test('Critical business mutation rolls back when its transactional audit write fails', async () => {
+  const db = getDb();
+  const user = await db.queryOne<{ id: string; full_name: string }>(
+    'SELECT id, full_name FROM users WHERE email = ?',
+    ['claire.test@exemple.gp']
+  );
+  assert.ok(user, 'fixture user from authentication tests must exist');
+  const originalName = user.full_name;
+
+  await db.execRaw(`
+    CREATE TRIGGER IF NOT EXISTS test_fail_audit_insert
+    BEFORE INSERT ON audit_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'forced audit failure for atomicity test');
+    END;
+  `);
+
+  try {
+    await assert.rejects(
+      db.transaction(async (tx) => {
+        await tx.execute('UPDATE users SET full_name = ? WHERE id = ?', ['SHOULD_ROLL_BACK', user.id]);
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorRole: 'user',
+          action: 'ATOMICITY_TEST',
+          resourceType: 'user',
+          resourceId: user.id,
+          client: tx,
+        });
+      }),
+      /AUDIT_LOG_FAILURE/
+    );
+
+    const after = await db.queryOne<{ full_name: string }>('SELECT full_name FROM users WHERE id = ?', [user.id]);
+    assert.equal(after?.full_name, originalName, 'business mutation must roll back with the failed audit insert');
+    const audit = await db.queryOne<{ id: string }>(
+      'SELECT id FROM audit_logs WHERE action = ? AND resource_id = ?',
+      ['ATOMICITY_TEST', user.id]
+    );
+    assert.equal(audit, null, 'failed audit record must not persist');
+  } finally {
+    await db.execRaw('DROP TRIGGER IF EXISTS test_fail_audit_insert');
+  }
+});
