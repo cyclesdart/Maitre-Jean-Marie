@@ -2108,49 +2108,51 @@ export function createApiRouter(): express.Router {
     const now = new Date().toISOString();
     const assignmentId = `asgn-${crypto.randomUUID().slice(0, 8)}`;
 
-    if (cleanStatus === 'REVOKED') {
-      await db.execute(
-        `UPDATE case_assignments
-         SET scope_status = 'REVOKED', revoked_at = ?
-         WHERE case_id = ?
-           AND actor_role = ?
-           AND ((assignee_user_id IS NOT NULL AND assignee_user_id = ?) OR (organization_id IS NOT NULL AND organization_id = ?))`,
-        [
-          now,
-          String(caseId),
-          cleanActorRole,
-          assigneeUserId ? String(assigneeUserId) : '__none__',
-          organizationId ? String(organizationId) : '__none__',
-        ]
-      );
-    } else {
-      await db.execute(
-        `INSERT INTO case_assignments (id, case_id, assignee_user_id, organization_id, actor_role, scope_status, granted_by, created_at)
-         VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
-        [
-          assignmentId,
-          String(caseId),
-          assigneeUserId ? String(assigneeUserId) : null,
-          organizationId ? String(organizationId) : null,
-          cleanActorRole,
-          req.user!.id,
-          now,
-        ]
-      );
-    }
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: cleanStatus === 'REVOKED' ? 'CASE_ASSIGNMENT_REVOKED' : 'CASE_ASSIGNMENT_GRANTED',
-      resourceType: 'case_assignment',
-      resourceId: String(caseId),
-      ipAddress: req.ip,
-      details: {
-        assigneeUserId: assigneeUserId || null,
-        organizationId: organizationId || null,
-        actorRole: cleanActorRole,
-      },
+    await db.transaction(async (tx) => {
+      if (cleanStatus === 'REVOKED') {
+        await tx.execute(
+          `UPDATE case_assignments
+           SET scope_status = 'REVOKED', revoked_at = ?
+           WHERE case_id = ?
+             AND actor_role = ?
+             AND ((assignee_user_id IS NOT NULL AND assignee_user_id = ?) OR (organization_id IS NOT NULL AND organization_id = ?))`,
+          [
+            now,
+            String(caseId),
+            cleanActorRole,
+            assigneeUserId ? String(assigneeUserId) : '__none__',
+            organizationId ? String(organizationId) : '__none__',
+          ]
+        );
+      } else {
+        await tx.execute(
+          `INSERT INTO case_assignments (id, case_id, assignee_user_id, organization_id, actor_role, scope_status, granted_by, created_at)
+           VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          [
+            assignmentId,
+            String(caseId),
+            assigneeUserId ? String(assigneeUserId) : null,
+            organizationId ? String(organizationId) : null,
+            cleanActorRole,
+            req.user!.id,
+            now,
+          ]
+        );
+      }
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: cleanStatus === 'REVOKED' ? 'CASE_ASSIGNMENT_REVOKED' : 'CASE_ASSIGNMENT_GRANTED',
+        resourceType: 'case_assignment',
+        resourceId: String(caseId),
+        ipAddress: req.ip,
+        details: {
+          assigneeUserId: assigneeUserId || null,
+          organizationId: organizationId || null,
+          actorRole: cleanActorRole,
+        },
+        client: tx,
+      });
     });
 
     res.status(201).json({ ok: true, id: assignmentId, scopeStatus: cleanStatus });
