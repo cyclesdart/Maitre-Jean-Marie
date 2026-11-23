@@ -141,6 +141,153 @@ async function createUserAndDraftDoc(params: {
   return { token, userId, caseId, docId, key, verKey };
 }
 
+// -----------------------------------------------------------------------------------------
+// Dialect-aware fault-injection triggers for the post-commit / rollback RGPD tests below.
+// Mirrors the pattern already used in tests/lot0.test.ts (SQLite RAISE(ABORT)) and
+// tests/pg-migrations.test.ts (Postgres CREATE FUNCTION + TRIGGER) — no production code is
+// touched, only the test database's trigger catalog, scoped tightly and dropped in `finally`.
+// -----------------------------------------------------------------------------------------
+
+async function installAuditFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`
+      CREATE OR REPLACE FUNCTION ${triggerName}_fn() RETURNS trigger
+      LANGUAGE plpgsql AS $outbox_fail_audit$
+      BEGIN
+        RAISE EXCEPTION 'SIMULATED_AUDIT_OUTAGE';
+      END;
+      $outbox_fail_audit$;
+      CREATE TRIGGER ${triggerName}
+      BEFORE INSERT ON audit_logs
+      FOR EACH ROW EXECUTE FUNCTION ${triggerName}_fn();
+    `);
+  } else {
+    await db.execRaw(`
+      CREATE TRIGGER ${triggerName}
+      BEFORE INSERT ON audit_logs
+      BEGIN
+        SELECT RAISE(ABORT, 'SIMULATED_AUDIT_OUTAGE');
+      END;
+    `);
+  }
+}
+
+async function dropAuditFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName} ON audit_logs; DROP FUNCTION IF EXISTS ${triggerName}_fn();`);
+  } else {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName};`);
+  }
+}
+
+// Fails only the informational post-commit summary audit insert (its details_json carries
+// `reportingDegradedBeforeThisEntry`), never the atomic in-transaction audit entry (whose
+// details_json never contains that key) — so a transactional write can still commit normally
+// while this trigger is installed.
+async function installSummaryAuditFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`
+      CREATE OR REPLACE FUNCTION ${triggerName}_fn() RETURNS trigger
+      LANGUAGE plpgsql AS $outbox_fail_summary_audit$
+      BEGIN
+        IF NEW.details_json LIKE '%reportingDegradedBeforeThisEntry%' THEN
+          RAISE EXCEPTION 'SIMULATED_SUMMARY_AUDIT_FAILURE';
+        END IF;
+        RETURN NEW;
+      END;
+      $outbox_fail_summary_audit$;
+      CREATE TRIGGER ${triggerName}
+      BEFORE INSERT ON audit_logs
+      FOR EACH ROW EXECUTE FUNCTION ${triggerName}_fn();
+    `);
+  } else {
+    await db.execRaw(`
+      CREATE TRIGGER ${triggerName}
+      BEFORE INSERT ON audit_logs
+      WHEN NEW.details_json LIKE '%reportingDegradedBeforeThisEntry%'
+      BEGIN
+        SELECT RAISE(ABORT, 'SIMULATED_SUMMARY_AUDIT_FAILURE');
+      END;
+    `);
+  }
+}
+
+async function dropSummaryAuditFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  await dropAuditFailureTrigger(db, triggerName);
+}
+
+// Fails the outbox worker's claim UPDATE (status -> PROCESSING), simulating the worker
+// machinery itself throwing (distinct from a per-operation deleteFn failure, which the worker
+// already catches and retries internally).
+async function installClaimFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`
+      CREATE OR REPLACE FUNCTION ${triggerName}_fn() RETURNS trigger
+      LANGUAGE plpgsql AS $outbox_fail_claim$
+      BEGIN
+        RAISE EXCEPTION 'SIMULATED_WORKER_CLAIM_FAILURE';
+      END;
+      $outbox_fail_claim$;
+      CREATE TRIGGER ${triggerName}
+      BEFORE UPDATE ON storage_operations
+      FOR EACH ROW
+      WHEN (NEW.status = 'PROCESSING')
+      EXECUTE FUNCTION ${triggerName}_fn();
+    `);
+  } else {
+    await db.execRaw(`
+      CREATE TRIGGER ${triggerName}
+      BEFORE UPDATE ON storage_operations
+      WHEN NEW.status = 'PROCESSING'
+      BEGIN
+        SELECT RAISE(ABORT, 'SIMULATED_WORKER_CLAIM_FAILURE');
+      END;
+    `);
+  }
+}
+
+async function dropClaimFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName} ON storage_operations; DROP FUNCTION IF EXISTS ${triggerName}_fn();`);
+  } else {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName};`);
+  }
+}
+
+// Fails only the final best-effort reporting UPDATE on rgpd_requests (the transactional INSERT
+// that happens earlier, inside db.transaction, is unaffected since this trigger fires on UPDATE).
+async function installRgpdRequestsUpdateFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`
+      CREATE OR REPLACE FUNCTION ${triggerName}_fn() RETURNS trigger
+      LANGUAGE plpgsql AS $outbox_fail_rgpd_update$
+      BEGIN
+        RAISE EXCEPTION 'SIMULATED_RGPD_REQUESTS_REPORTING_UPDATE_FAILURE';
+      END;
+      $outbox_fail_rgpd_update$;
+      CREATE TRIGGER ${triggerName}
+      BEFORE UPDATE ON rgpd_requests
+      FOR EACH ROW EXECUTE FUNCTION ${triggerName}_fn();
+    `);
+  } else {
+    await db.execRaw(`
+      CREATE TRIGGER ${triggerName}
+      BEFORE UPDATE ON rgpd_requests
+      BEGIN
+        SELECT RAISE(ABORT, 'SIMULATED_RGPD_REQUESTS_REPORTING_UPDATE_FAILURE');
+      END;
+    `);
+  }
+}
+
+async function dropRgpdRequestsUpdateFailureTrigger(db: DbClient, triggerName: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName} ON rgpd_requests; DROP FUNCTION IF EXISTS ${triggerName}_fn();`);
+  } else {
+    await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName};`);
+  }
+}
+
 test('1. RGPD suppression réussie : outbox créée dans la transaction, objets et versions supprimés, statuts COMPLETED', async () => {
   const db = getDb();
   const cfg = getStorageConfig();
@@ -668,4 +815,269 @@ test('9. Routes admin outbox + contrat SQL PostgreSQL FOR UPDATE SKIP LOCKED + D
     setDbAdapterForTesting(null);
     await isoDb.close();
   }
+});
+
+// -----------------------------------------------------------------------------------------
+// POST-COMMIT PHASE tests (handleRgpdErasure). db.transaction() has already resolved/committed
+// by the time any of these faults are injected: the logical erasure, the legal-hold/rgpd_requests
+// row, the outbox enqueue and the atomic in-transaction audit entry are durably persisted before
+// any of the following code runs. None of these scenarios may ever surface as a misleading
+// HTTP 500 — only as `reportingDegraded: true` alongside the real, already-committed outcome.
+// -----------------------------------------------------------------------------------------
+
+test('10. Transaction RGPD commitée puis exception du worker au flush : pas de 500 trompeur, reportingDegraded=true, mutation déjà persistée, reprise possible', async () => {
+  const db = getDb();
+  const cfg = getStorageConfig();
+  const { token, userId, docId, key, verKey } = await createUserAndDraftDoc({
+    email: `outbox-workerexc-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+  });
+
+  const triggerName = 'test_fail_claim_worker_exc';
+  await installClaimFailureTrigger(db, triggerName);
+  try {
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+
+    // Must NOT be a misleading 500: the logical mutation already committed before the flush ran.
+    assert.equal(delRes.status, 202);
+    assert.equal(delRes.data.logicalErasureCompleted, true);
+    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
+    assert.equal(delRes.data.reportingDegraded, true);
+    assert.notEqual(delRes.data.physicalDeletionStatus, 'COMPLETED');
+    assert.equal(
+      String(delRes.data.message).includes('effacées du stockage et session révoquée.'),
+      false,
+      'la réponse ne doit jamais prétendre que le stockage a été effacé tant que ce n’est pas confirmé'
+    );
+
+    // The logical erasure really happened despite the worker exception.
+    const userRow = await db.queryOne<{ full_name: string; deleted_at: string | null }>(
+      'SELECT full_name, deleted_at FROM users WHERE id = ?',
+      [userId]
+    );
+    assert.equal(userRow?.full_name, 'Compte supprimé (RGPD)');
+    assert.ok(userRow?.deleted_at);
+
+    // Outbox operations must survive untouched, still pending, ready for a later retry (reprise).
+    const ops = await db.queryAll<{ status: string }>(
+      'SELECT status FROM storage_operations WHERE document_id = ?',
+      [docId]
+    );
+    assert.equal(ops.length, 2);
+    for (const op of ops) {
+      assert.equal(op.status, 'PENDING');
+    }
+
+    const primaryDiskPath = path.resolve(cfg.localEncryptedDir, key);
+    const versionDiskPath = path.resolve(cfg.localEncryptedDir, verKey);
+    assert.equal(fs.existsSync(primaryDiskPath), true, 'le fichier ne doit pas être supprimé avant confirmation');
+    assert.equal(fs.existsSync(versionDiskPath), true);
+  } finally {
+    await dropClaimFailureTrigger(db, triggerName);
+  }
+
+  // Reprise: once the fault is cleared, a normal worker run completes the physical deletion.
+  const recovery = await runStorageOutboxWorker({ db, actorUserId: userId });
+  assert.equal(recovery.completed, 2);
+  assert.equal(fs.existsSync(path.resolve(cfg.localEncryptedDir, key)), false);
+  assert.equal(fs.existsSync(path.resolve(cfg.localEncryptedDir, verKey)), false);
+});
+
+test('11. Transaction RGPD commitée puis échec de l’audit de synthèse post-commit : reportingDegraded=true, pas de 500, mutation et outbox déjà persistés', async () => {
+  const db = getDb();
+  const { token, userId, docId } = await createUserAndDraftDoc({
+    email: `outbox-summaryaudit-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+  });
+
+  const triggerName = 'test_fail_summary_audit';
+  await installSummaryAuditFailureTrigger(db, triggerName);
+  try {
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+
+    // Physical deletion itself succeeds (local-encrypted, no fault injected there); only the
+    // informational post-commit audit write fails. Still not a 500, and 202 (not 200) since
+    // the reporting/audit confirmation of this request is itself degraded.
+    assert.equal(delRes.status, 202);
+    assert.equal(delRes.data.logicalErasureCompleted, true);
+    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
+    assert.equal(delRes.data.physicalDeletionStatus, 'COMPLETED');
+    assert.equal(delRes.data.reportingDegraded, true);
+
+    const userRow = await db.queryOne<{ full_name: string }>('SELECT full_name FROM users WHERE id = ?', [userId]);
+    assert.equal(userRow?.full_name, 'Compte supprimé (RGPD)');
+
+    const ops = await db.queryAll<{ status: string }>(
+      'SELECT status FROM storage_operations WHERE document_id = ?',
+      [docId]
+    );
+    assert.equal(ops.length, 2);
+    for (const op of ops) assert.equal(op.status, 'COMPLETED');
+
+    // The atomic in-transaction audit entry (written with client: tx, before any post-commit
+    // code ran) must still be present — the trigger only targets the summary entry's shape.
+    const atomicAudit = await db.queryOne<{ id: string }>(
+      "SELECT id FROM audit_logs WHERE action = 'RGPD_ERASURE_COMPLETED' AND resource_id = ? AND details_json NOT LIKE '%reportingDegradedBeforeThisEntry%'",
+      [userId]
+    );
+    assert.ok(atomicAudit, 'l’entrée d’audit atomique écrite dans la transaction doit subsister');
+
+    // The blocked informational summary entry must be absent.
+    const summaryAudit = await db.queryOne<{ id: string }>(
+      "SELECT id FROM audit_logs WHERE resource_id = ? AND details_json LIKE '%reportingDegradedBeforeThisEntry%'",
+      [userId]
+    );
+    assert.equal(summaryAudit, null, 'l’entrée de synthèse bloquée ne doit pas avoir persisté');
+  } finally {
+    await dropSummaryAuditFailureTrigger(db, triggerName);
+  }
+});
+
+test('12. Transaction RGPD commitée puis échec de la mise à jour finale de rgpd_requests : reportingDegraded=true, ligne transactionnelle non altérée ni inventée', async () => {
+  const db = getDb();
+  const { token, userId } = await createUserAndDraftDoc({
+    email: `outbox-reportupdate-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+  });
+
+  const triggerName = 'test_fail_rgpd_requests_update';
+  await installRgpdRequestsUpdateFailureTrigger(db, triggerName);
+  try {
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+    assert.equal(delRes.status, 202);
+    assert.equal(delRes.data.logicalErasureCompleted, true);
+    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
+    assert.equal(delRes.data.reportingDegraded, true);
+
+    const row = await db.queryOne<{ status: string; details_json: string }>(
+      'SELECT status, details_json FROM rgpd_requests WHERE user_id = ? ORDER BY requested_at DESC LIMIT 1',
+      [userId]
+    );
+    assert.ok(row, 'la ligne insérée atomiquement dans la transaction doit exister');
+    assert.equal(row?.status, 'COMPLETED');
+    const details = JSON.parse(row!.details_json) as Record<string, unknown>;
+    // `physicalDeletionCounts` is only ever added by the (blocked) post-commit UPDATE: its
+    // absence proves the row still holds exactly what the transaction itself wrote, not a
+    // fabricated or partially-applied state.
+    assert.equal(details.physicalDeletionCounts, undefined);
+    assert.equal(details.logicalErasureCompleted, true);
+  } finally {
+    await dropRgpdRequestsUpdateFailureTrigger(db, triggerName);
+  }
+});
+
+test('13. Échec du traitement physique (S3 injoignable) laisse les opérations outbox récupérables sans dégradation du reporting (reportingDegraded=false)', async () => {
+  const db = getDb();
+  const prevStorage = {
+    STORAGE_BACKEND: process.env.STORAGE_BACKEND,
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ENDPOINT: process.env.S3_ENDPOINT,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
+  };
+
+  process.env.STORAGE_BACKEND = 's3';
+  process.env.S3_BUCKET = 'lrp-outbox-test-bucket-13';
+  process.env.S3_ENDPOINT = 'http://127.0.0.1:1';
+  process.env.S3_ACCESS_KEY_ID = 'SCWACCESSKEYNEVER13';
+  process.env.S3_SECRET_ACCESS_KEY = 'SCW_TEST_SECRET_NEVER_EXPOSE_013';
+  process.env.S3_FORCE_PATH_STYLE = 'true';
+
+  let docId = '';
+  try {
+    const created = await createUserAndDraftDoc({
+      email: `outbox-physicalfail-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+      storageBackend: 's3',
+      createDiskFile: false,
+    });
+    docId = created.docId;
+
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, created.token);
+
+    // Per-operation physical failure, correctly caught and scheduled for retry by the worker
+    // itself: this is a normal, well-handled outcome, NOT a reporting degradation.
+    assert.equal(delRes.status, 202);
+    assert.equal(delRes.data.logicalErasureCompleted, true);
+    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
+    assert.equal(delRes.data.reportingDegraded, false);
+    assert.notEqual(delRes.data.physicalDeletionStatus, 'COMPLETED');
+
+    const ops = await db.queryAll<{ status: string; attempts: number }>(
+      'SELECT status, attempts FROM storage_operations WHERE document_id = ?',
+      [docId]
+    );
+    assert.equal(ops.length, 2);
+    for (const op of ops) {
+      assert.equal(op.status, 'PENDING');
+      assert.ok(op.attempts >= 1);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevStorage)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  // Reprise with a working backend (local-encrypted): the outbox entries remain processable.
+  const recovery = await runStorageOutboxWorker({ db, dryRun: true, operationIds: undefined });
+  assert.ok(recovery.pendingInspectCount !== undefined || recovery.claimed >= 0);
+  const stillThere = await db.queryAll<{ status: string }>(
+    'SELECT status FROM storage_operations WHERE document_id = ?',
+    [docId]
+  );
+  assert.equal(stillThere.length, 2);
+  assert.ok(stillThere.every((o) => o.status === 'PENDING' || o.status === 'FAILED'));
+});
+
+test('14. Rollback RGPD direct : un échec de l’audit critique transactionnel annule intégralement la mutation, le legal-hold/rgpd_requests et l’enqueue outbox', async () => {
+  const db = getDb();
+  const { token, userId, docId } = await createUserAndDraftDoc({
+    email: `outbox-rollback-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+  });
+
+  const beforeUser = await db.queryOne<{ full_name: string; email: string; deleted_at: string | null }>(
+    'SELECT full_name, email, deleted_at FROM users WHERE id = ?',
+    [userId]
+  );
+  assert.ok(beforeUser);
+  assert.equal(beforeUser?.deleted_at, null);
+
+  const triggerName = 'test_fail_all_audit_inserts_rollback';
+  await installAuditFailureTrigger(db, triggerName);
+  try {
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+    assert.equal(delRes.status, 500, 'un échec transactionnel réel doit rester un 500, contrairement aux échecs post-commit');
+
+    // 1. Anonymisation NON persistée.
+    const afterUser = await db.queryOne<{ full_name: string; email: string; deleted_at: string | null }>(
+      'SELECT full_name, email, deleted_at FROM users WHERE id = ?',
+      [userId]
+    );
+    assert.equal(afterUser?.full_name, beforeUser?.full_name);
+    assert.equal(afterUser?.email, beforeUser?.email);
+    assert.equal(afterUser?.deleted_at, null);
+
+    const docRow = await db.queryOne<{ deleted_at: string | null }>('SELECT deleted_at FROM documents WHERE id = ?', [docId]);
+    assert.equal(docRow?.deleted_at, null, 'le document brouillon ne doit pas être marqué supprimé');
+
+    // 2. Enregistrement RGPD transactionnel NON persisté.
+    const rgpdCount = await db.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM rgpd_requests WHERE user_id = ?',
+      [userId]
+    );
+    assert.equal(Number(rgpdCount?.cnt ?? 0), 0);
+
+    // 3. Opérations outbox associées NON enregistrées.
+    const opsCount = await db.queryOne<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM storage_operations WHERE document_id = ?',
+      [docId]
+    );
+    assert.equal(Number(opsCount?.cnt ?? 0), 0);
+
+    // 4. Réponse d’erreur appropriée déjà vérifiée ci-dessus (500).
+  } finally {
+    await dropAuditFailureTrigger(db, triggerName);
+  }
+
+  // La session n’a pas été révoquée puisque la mutation n’a jamais été commise.
+  const postFailure = await apiJson('GET', '/api/v1/cases', undefined, token);
+  assert.equal(postFailure.status, 200);
 });

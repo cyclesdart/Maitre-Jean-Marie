@@ -842,18 +842,57 @@ export function createApiRouter(): express.Router {
       });
 
       const opIds = txOutcome.queuedOps.map((o) => o.id);
+
+      // -----------------------------------------------------------------------
+      // POST-COMMIT PHASE. db.transaction() above only resolves after a
+      // successful COMMIT, so txOutcome is already durably persisted (logical
+      // erasure, legal-hold/rgpd_requests row, outbox enqueue, atomic audit
+      // entry with client: tx). Nothing below this line may ever be reported
+      // to the caller as if that mutation had failed: a failure here is a
+      // physical-flush or reporting degradation, never a transactional
+      // rollback. Each step is isolated so one failing step cannot mask the
+      // already-committed outcome or the others.
+      // -----------------------------------------------------------------------
+      let reportingDegraded = false;
+
       if (opIds.length > 0) {
-        // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
-        await runStorageOutboxWorker({
-          db,
-          operationIds: opIds,
-          actorUserId: userId,
-          maxBatches: 1,
-          batchSize: Math.max(25, opIds.length),
-        });
+        try {
+          // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
+          await runStorageOutboxWorker({
+            db,
+            operationIds: opIds,
+            actorUserId: userId,
+            maxBatches: 1,
+            batchSize: Math.max(25, opIds.length),
+          });
+        } catch (flushErr) {
+          reportingDegraded = true;
+          console.error(
+            'RGPD erasure: post-commit storage outbox flush failed (logical erasure already committed):',
+            flushErr
+          );
+        }
       }
 
-      const physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
+      let physicalSummary: Awaited<ReturnType<typeof summarizeStorageOperationsByIds>>;
+      try {
+        physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
+      } catch (summaryErr) {
+        reportingDegraded = true;
+        console.error(
+          'RGPD erasure: post-commit storage operations summary failed (logical erasure already committed):',
+          summaryErr
+        );
+        physicalSummary = {
+          status: 'PENDING',
+          total: opIds.length,
+          completed: 0,
+          pending: opIds.length,
+          failed: 0,
+          operations: [],
+        };
+      }
+
       const physicalDeletionStatus = physicalSummary.status;
       const logicalErasureStatus = txOutcome.hasLegalHold ? 'PARTIAL_LEGAL_HOLD' : 'COMPLETED';
       const overallStatus = txOutcome.hasLegalHold
@@ -865,72 +904,105 @@ export function createApiRouter(): express.Router {
         : 'PENDING_STORAGE_DELETION';
 
       if (opIds.length > 0) {
-        await db.execute(
-          `UPDATE rgpd_requests
-           SET status = ?,
-               details_json = ?,
-               processed_at = ?
-           WHERE id = ?`,
-          [
-            logicalErasureStatus,
-            JSON.stringify({
-              logicalErasureCompleted: true,
+        try {
+          await db.execute(
+            `UPDATE rgpd_requests
+             SET status = ?,
+                 details_json = ?,
+                 processed_at = ?
+             WHERE id = ?`,
+            [
               logicalErasureStatus,
-              physicalDeletionStatus,
-              retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
-              deletedDocuments: txOutcome.docsToDeleteCount,
-              storageOperationIds: opIds,
-              physicalDeletionCounts: {
-                total: physicalSummary.total,
-                completed: physicalSummary.completed,
-                pending: physicalSummary.pending,
-                failed: physicalSummary.failed,
-              },
-              ...(txOutcome.hasLegalHold
-                ? {
-                    legalHoldYears: retentionCfg.legalHoldYears,
-                    legalHoldBasis: retentionCfg.legalHoldBasis,
-                    retentionUntil: retentionUntilIso,
-                  }
-                : {}),
-            }),
-            new Date().toISOString(),
+              JSON.stringify({
+                logicalErasureCompleted: true,
+                logicalErasureStatus,
+                physicalDeletionStatus,
+                retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
+                deletedDocuments: txOutcome.docsToDeleteCount,
+                storageOperationIds: opIds,
+                physicalDeletionCounts: {
+                  total: physicalSummary.total,
+                  completed: physicalSummary.completed,
+                  pending: physicalSummary.pending,
+                  failed: physicalSummary.failed,
+                },
+                ...(txOutcome.hasLegalHold
+                  ? {
+                      legalHoldYears: retentionCfg.legalHoldYears,
+                      legalHoldBasis: retentionCfg.legalHoldBasis,
+                      retentionUntil: retentionUntilIso,
+                    }
+                  : {}),
+              }),
+              new Date().toISOString(),
+              rgpdRequestId,
+            ]
+          );
+        } catch (reportingUpdateErr) {
+          // Do NOT fabricate a different persisted state here: the transactional rgpd_requests
+          // row (inserted inside db.transaction above, atomic with the mutation) stands as-is.
+          // Only flag that this best-effort reporting refresh did not land.
+          reportingDegraded = true;
+          console.error(
+            'RGPD erasure: post-commit rgpd_requests reporting update failed (logical erasure already committed):',
+            reportingUpdateErr
+          );
+        }
+      }
+
+      // Informational summary entry only: the atomic, rollback-guaranteed audit trail for the
+      // mutation itself was already written with client: tx inside the transaction above (see
+      // the writeAuditLog calls above, using the default critical=true, which DO throw and roll
+      // back the transaction on failure). THIS entry is written after that commit, so its own
+      // failure can no longer protect anything by throwing — there is nothing left to roll back.
+      // We deliberately keep writeAuditLog's default critical=true contract (it still throws
+      // AUDIT_LOG_FAILURE and logs to console on failure, exactly as for every other caller) but
+      // catch that failure locally instead of letting it escalate to the handler's outer catch,
+      // which would otherwise produce a misleading HTTP 500 for a mutation that already
+      // succeeded. The failure is surfaced explicitly via `reportingDegraded` in the response.
+      try {
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: req.user!.role,
+          action: txOutcome.hasLegalHold
+            ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
+            : physicalDeletionStatus === 'COMPLETED'
+            ? 'RGPD_ERASURE_COMPLETED'
+            : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          details: {
             rgpdRequestId,
-          ]
+            logicalErasureStatus,
+            physicalDeletionStatus,
+            reportingDegradedBeforeThisEntry: reportingDegraded,
+            retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
+            deletedDocuments: txOutcome.docsToDeleteCount,
+            storageOperationIds: opIds,
+            physicalCounts: {
+              total: physicalSummary.total,
+              completed: physicalSummary.completed,
+              pending: physicalSummary.pending,
+              failed: physicalSummary.failed,
+            },
+            ...(txOutcome.hasLegalHold
+              ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
+              : {}),
+          },
+        });
+      } catch (summaryAuditErr) {
+        reportingDegraded = true;
+        console.error(
+          'RGPD erasure: post-commit summary audit write failed (logical erasure already committed):',
+          summaryAuditErr
         );
       }
 
-      await writeAuditLog({
-        actorUserId: userId,
-        actorRole: req.user!.role,
-        action: txOutcome.hasLegalHold
-          ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
-          : physicalDeletionStatus === 'COMPLETED'
-          ? 'RGPD_ERASURE_COMPLETED'
-          : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: req.ip,
-        details: {
-          rgpdRequestId,
-          logicalErasureStatus,
-          physicalDeletionStatus,
-          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
-          deletedDocuments: txOutcome.docsToDeleteCount,
-          storageOperationIds: opIds,
-          physicalCounts: {
-            total: physicalSummary.total,
-            completed: physicalSummary.completed,
-            pending: physicalSummary.pending,
-            failed: physicalSummary.failed,
-          },
-          ...(txOutcome.hasLegalHold
-            ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
-            : {}),
-        },
-      });
-
-      const httpStatus = physicalDeletionStatus === 'COMPLETED' ? 200 : 202;
+      const httpStatus = physicalDeletionStatus === 'COMPLETED' && !reportingDegraded ? 200 : 202;
+      const reportingSuffix = reportingDegraded
+        ? ' Le suivi technique de cette opération a rencontré une erreur après validation ; l’effacement demandé a néanmoins été appliqué et reste suivi pour reprise.'
+        : '';
       if (txOutcome.hasLegalHold) {
         const msgSuffix =
           physicalDeletionStatus === 'COMPLETED'
@@ -944,6 +1016,7 @@ export function createApiRouter(): express.Router {
           logicalErasureCompleted: true,
           logicalErasureStatus,
           physicalDeletionStatus,
+          reportingDegraded,
           physicalDeletion: {
             status: physicalDeletionStatus,
             total: physicalSummary.total,
@@ -958,7 +1031,7 @@ export function createApiRouter(): express.Router {
           retentionUntil: retentionUntilIso,
           retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
           deletedDraftDocuments: txOutcome.docsToDeleteCount,
-          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}`,
+          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}${reportingSuffix}`,
         });
         return;
       }
@@ -976,6 +1049,7 @@ export function createApiRouter(): express.Router {
         logicalErasureCompleted: true,
         logicalErasureStatus,
         physicalDeletionStatus,
+        reportingDegraded,
         physicalDeletion: {
           status: physicalDeletionStatus,
           total: physicalSummary.total,
@@ -985,7 +1059,7 @@ export function createApiRouter(): express.Router {
           operationIds: opIds,
         },
         deletedDocuments: txOutcome.docsToDeleteCount,
-        message: fullMsg,
+        message: `${fullMsg}${reportingSuffix}`,
       });
     } catch (err) {
       console.error('RGPD erasure error:', err);
