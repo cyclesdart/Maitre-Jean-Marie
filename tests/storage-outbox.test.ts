@@ -27,6 +27,7 @@ import {
   seedDatabaseIfEmpty,
   setDbAdapterForTesting,
   translatePlaceholdersToPg,
+  type DbAdapter,
   type DbClient,
 } from '../server/db';
 import { runControlledOrphanCleanup } from '../server/orphanCleanup';
@@ -286,6 +287,53 @@ async function dropRgpdRequestsUpdateFailureTrigger(db: DbClient, triggerName: s
   } else {
     await db.execRaw(`DROP TRIGGER IF EXISTS ${triggerName};`);
   }
+}
+
+// summarizeStorageOperationsByIds only ever issues a plain SELECT, which no SQL trigger can
+// intercept in either SQLite or PostgreSQL (BEFORE/AFTER triggers fire on INSERT/UPDATE/DELETE,
+// never on SELECT). To exercise its failure path through the real HTTP route without touching
+// production code, this wraps the live DbAdapter at the infrastructure boundary: every call is
+// delegated unchanged to the real adapter (same connection/pool, real transactions, real tx
+// clients handed to db.transaction callbacks) except the one exact query shape used by
+// summarizeStorageOperationsByIds, which is made to throw. This is not a mock of business logic
+// — every table, transaction and route still runs for real; only that single read is faulted.
+function wrapDbWithQueryAllFailure(
+  realDb: DbAdapter,
+  shouldFail: (sql: string) => boolean,
+  errorMessage: string
+): DbAdapter {
+  return {
+    dialect: realDb.dialect,
+    poolerMode: realDb.poolerMode,
+    async queryAll<T>(sql: string, params?: unknown[]): Promise<T[]> {
+      if (shouldFail(sql)) {
+        throw new Error(errorMessage);
+      }
+      return realDb.queryAll<T>(sql, params);
+    },
+    queryOne: (sql, params) => realDb.queryOne(sql, params),
+    execute: (sql, params) => realDb.execute(sql, params),
+    execRaw: (sql) => realDb.execRaw(sql),
+    transaction: (fn) => realDb.transaction(fn),
+    withDedicatedSession: realDb.withDedicatedSession
+      ? (fn) => realDb.withDedicatedSession!(fn)
+      : undefined,
+    healthCheck: () => realDb.healthCheck(),
+    close: () => realDb.close(),
+    targetDescription: () => realDb.targetDescription(),
+  };
+}
+
+// The exact query text summarizeStorageOperationsByIds issues (server/storageOutbox.ts):
+// `SELECT * FROM storage_operations WHERE id IN (...) ORDER BY created_at ASC`. This shape is
+// unique to that function: claimStorageOperationsBatch's own id-filtered SELECT always orders by
+// `next_attempt_at ASC, created_at ASC`, and listStorageOperationsSummary never filters by id.
+function isSummarizeStorageOperationsQuery(sql: string): boolean {
+  return (
+    sql.includes('FROM storage_operations WHERE id IN') &&
+    sql.includes('ORDER BY created_at ASC') &&
+    !sql.includes('next_attempt_at')
+  );
 }
 
 test('1. RGPD suppression réussie : outbox créée dans la transaction, objets et versions supprimés, statuts COMPLETED', async () => {
@@ -963,8 +1011,9 @@ test('12. Transaction RGPD commitée puis échec de la mise à jour finale de rg
   }
 });
 
-test('13. Échec du traitement physique (S3 injoignable) laisse les opérations outbox récupérables sans dégradation du reporting (reportingDegraded=false)', async () => {
+test('13. Échec du traitement physique (S3 injoignable) laisse les opérations outbox en PENDING/retry sans dégradation du reporting (reportingDegraded=false), puis reprise réelle une fois la cible atteignable', async () => {
   const db = getDb();
+  const cfg = getStorageConfig();
   const prevStorage = {
     STORAGE_BACKEND: process.env.STORAGE_BACKEND,
     S3_BUCKET: process.env.S3_BUCKET,
@@ -974,6 +1023,9 @@ test('13. Échec du traitement physique (S3 injoignable) laisse les opérations 
     S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
   };
 
+  // No real S3 bucket is ever contacted here: this endpoint is unroutable on purpose, and no
+  // dedicated S3 test bucket is configured in this environment, so this test never attempts a
+  // genuine S3 round-trip — only the local fault path and, below, a local-encrypted recovery.
   process.env.STORAGE_BACKEND = 's3';
   process.env.S3_BUCKET = 'lrp-outbox-test-bucket-13';
   process.env.S3_ENDPOINT = 'http://127.0.0.1:1';
@@ -982,6 +1034,7 @@ test('13. Échec du traitement physique (S3 injoignable) laisse les opérations 
   process.env.S3_FORCE_PATH_STYLE = 'true';
 
   let docId = '';
+  let userId = '';
   try {
     const created = await createUserAndDraftDoc({
       email: `outbox-physicalfail-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
@@ -989,6 +1042,7 @@ test('13. Échec du traitement physique (S3 injoignable) laisse les opérations 
       createDiskFile: false,
     });
     docId = created.docId;
+    userId = created.userId;
 
     const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, created.token);
 
@@ -1000,8 +1054,8 @@ test('13. Échec du traitement physique (S3 injoignable) laisse les opérations 
     assert.equal(delRes.data.reportingDegraded, false);
     assert.notEqual(delRes.data.physicalDeletionStatus, 'COMPLETED');
 
-    const ops = await db.queryAll<{ status: string; attempts: number }>(
-      'SELECT status, attempts FROM storage_operations WHERE document_id = ?',
+    const ops = await db.queryAll<{ id: string; status: string; attempts: number; storage_key: string }>(
+      'SELECT id, status, attempts, storage_key FROM storage_operations WHERE document_id = ?',
       [docId]
     );
     assert.equal(ops.length, 2);
@@ -1016,15 +1070,44 @@ test('13. Échec du traitement physique (S3 injoignable) laisse les opérations 
     }
   }
 
-  // Reprise with a working backend (local-encrypted): the outbox entries remain processable.
-  const recovery = await runStorageOutboxWorker({ db, dryRun: true, operationIds: undefined });
-  assert.ok(recovery.pendingInspectCount !== undefined || recovery.claimed >= 0);
-  const stillThere = await db.queryAll<{ status: string }>(
-    'SELECT status FROM storage_operations WHERE document_id = ?',
+  // Real reprise: the underlying obstacle (unreachable S3 endpoint) is now fixed — the exact
+  // same durably-enqueued rows are repointed to a backend that is genuinely reachable in this
+  // test environment (local-encrypted, never a real S3 bucket), with the files they expect to
+  // delete actually present on disk, then a normal (non-dry-run) worker run is required to
+  // complete them for real.
+  const opsBeforeRecovery = await db.queryAll<{ id: string; storage_key: string }>(
+    'SELECT id, storage_key FROM storage_operations WHERE document_id = ?',
     [docId]
   );
-  assert.equal(stillThere.length, 2);
-  assert.ok(stillThere.every((o) => o.status === 'PENDING' || o.status === 'FAILED'));
+  assert.equal(opsBeforeRecovery.length, 2);
+  for (const op of opsBeforeRecovery) {
+    await putEncryptedObject(op.storage_key, Buffer.from('recovered-payload'), {
+      caseId: 'case-recovery-13',
+      documentId: docId,
+    });
+    await db.execute('UPDATE storage_operations SET backend = ?, status = ?, next_attempt_at = ? WHERE id = ?', [
+      'local-encrypted',
+      'PENDING',
+      new Date().toISOString(),
+      op.id,
+    ]);
+  }
+
+  const recovery = await runStorageOutboxWorker({ db, actorUserId: userId });
+  assert.equal(recovery.completed, 2, 'les deux opérations doivent réellement être complétées, pas seulement inspectées');
+
+  const afterRecovery = await db.queryAll<{ status: string; completed_at: string | null }>(
+    'SELECT status, completed_at FROM storage_operations WHERE document_id = ?',
+    [docId]
+  );
+  assert.equal(afterRecovery.length, 2);
+  for (const op of afterRecovery) {
+    assert.equal(op.status, 'COMPLETED');
+    assert.ok(op.completed_at);
+  }
+  for (const op of opsBeforeRecovery) {
+    assert.equal(fs.existsSync(path.resolve(cfg.localEncryptedDir, op.storage_key)), false);
+  }
 });
 
 test('14. Rollback RGPD direct : un échec de l’audit critique transactionnel annule intégralement la mutation, le legal-hold/rgpd_requests et l’enqueue outbox', async () => {
@@ -1080,4 +1163,61 @@ test('14. Rollback RGPD direct : un échec de l’audit critique transactionnel 
   // La session n’a pas été révoquée puisque la mutation n’a jamais été commise.
   const postFailure = await apiJson('GET', '/api/v1/cases', undefined, token);
   assert.equal(postFailure.status, 200);
+});
+
+test('15. Transaction RGPD commitée puis échec du résumé physique post-commit (summarizeStorageOperationsByIds) : reportingDegraded=true, 202, jamais COMPLETED sans confirmation, fallback PENDING cohérent', async () => {
+  const realDb = getDb() as DbAdapter;
+  const { token, userId, docId } = await createUserAndDraftDoc({
+    email: `outbox-summaryfetchfail-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
+  });
+
+  const wrapped = wrapDbWithQueryAllFailure(
+    realDb,
+    isSummarizeStorageOperationsQuery,
+    'SIMULATED_STORAGE_OPERATIONS_SUMMARY_FETCH_FAILURE'
+  );
+
+  setDbAdapterForTesting(wrapped);
+  try {
+    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
+
+    // Pas de 500 trompeur : la mutation transactionnelle (anonymisation, rgpd_requests, enqueue
+    // outbox, audit atomique) est déjà commise avant que cette requête SELECT n'échoue.
+    assert.equal(delRes.status, 202);
+    assert.equal(delRes.data.logicalErasureCompleted, true);
+    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
+    assert.equal(delRes.data.reportingDegraded, true);
+
+    // Le statut physique ne devient jamais COMPLETED sans confirmation réelle : puisque la
+    // lecture de confirmation a elle-même échoué, le code de repli (routes.ts) retombe sur
+    // PENDING, jamais sur un COMPLETED qu'il ne peut pas prouver.
+    assert.equal(delRes.data.physicalDeletionStatus, 'PENDING');
+    assert.equal(
+      String(delRes.data.message).includes('effacées du stockage et session révoquée.'),
+      false,
+      'la réponse ne doit jamais prétendre que le stockage a été effacé tant que ce n’est pas confirmé'
+    );
+  } finally {
+    setDbAdapterForTesting(null);
+  }
+
+  // Effacement transactionnel réellement conservé en base (pas seulement le statut HTTP) : la
+  // requête défaillante n'a jamais touché la transaction métier elle-même.
+  const userRow = await realDb.queryOne<{ full_name: string; deleted_at: string | null }>(
+    'SELECT full_name, deleted_at FROM users WHERE id = ?',
+    [userId]
+  );
+  assert.equal(userRow?.full_name, 'Compte supprimé (RGPD)');
+  assert.ok(userRow?.deleted_at);
+
+  // L'enqueue outbox effectué dans la même transaction a bien été conservé. Le flush
+  // synchrone (non intercepté par ce test) a réellement complété les deux opérations : le
+  // repli PENDING renvoyé au client est donc délibérément prudent (jamais optimiste) face à
+  // l'incertitude introduite par l'échec du résumé, même quand la réalité est déjà meilleure.
+  const ops = await realDb.queryAll<{ status: string }>(
+    'SELECT status FROM storage_operations WHERE document_id = ?',
+    [docId]
+  );
+  assert.equal(ops.length, 2);
+  assert.ok(ops.every((o) => o.status === 'COMPLETED'));
 });

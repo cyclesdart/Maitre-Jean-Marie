@@ -869,7 +869,7 @@ export function createApiRouter(): express.Router {
           reportingDegraded = true;
           console.error(
             'RGPD erasure: post-commit storage outbox flush failed (logical erasure already committed):',
-            flushErr
+            redactStorageErrorMessage(flushErr)
           );
         }
       }
@@ -881,7 +881,7 @@ export function createApiRouter(): express.Router {
         reportingDegraded = true;
         console.error(
           'RGPD erasure: post-commit storage operations summary failed (logical erasure already committed):',
-          summaryErr
+          redactStorageErrorMessage(summaryErr)
         );
         physicalSummary = {
           status: 'PENDING',
@@ -945,7 +945,7 @@ export function createApiRouter(): express.Router {
           reportingDegraded = true;
           console.error(
             'RGPD erasure: post-commit rgpd_requests reporting update failed (logical erasure already committed):',
-            reportingUpdateErr
+            redactStorageErrorMessage(reportingUpdateErr)
           );
         }
       }
@@ -995,7 +995,7 @@ export function createApiRouter(): express.Router {
         reportingDegraded = true;
         console.error(
           'RGPD erasure: post-commit summary audit write failed (logical erasure already committed):',
-          summaryAuditErr
+          redactStorageErrorMessage(summaryAuditErr)
         );
       }
 
