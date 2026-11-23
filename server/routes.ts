@@ -1658,15 +1658,15 @@ export function createApiRouter(): express.Router {
         await tx.execute('UPDATE cases SET facilitator_notes = ? WHERE id = ?', [String(facilitatorNotes), detail.id]);
       }
       await recomputeCaseMetrics(detail.id, tx);
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'CASE_TRANSMITTED',
-      resourceType: 'transmission',
-      resourceId: transId,
-      ipAddress: req.ip,
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'CASE_TRANSMITTED',
+        resourceType: 'transmission',
+        resourceId: transId,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
 
     res.status(201).json({ case: await getCaseDetail(detail.id), structuredPackage });
@@ -1774,16 +1774,16 @@ export function createApiRouter(): express.Router {
           now,
         ]
       );
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: `SALE_PROOF_${stage}`,
-      resourceType: 'transmission',
-      resourceId: String(req.params.id),
-      ipAddress: req.ip,
-      details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: `SALE_PROOF_${stage}`,
+        resourceType: 'transmission',
+        resourceId: String(req.params.id),
+        ipAddress: req.ip,
+        details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
+        client: tx,
+      });
     });
 
     res.json({
@@ -1947,20 +1947,20 @@ export function createApiRouter(): express.Router {
           String(req.params.id),
         ]);
       }
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
-      resourceType: 'transmission',
-      resourceId: String(req.params.id),
-      ipAddress: req.ip,
-      details: {
-        from: trans.status,
-        to: nextStatus,
-        saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
-      },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
+        resourceType: 'transmission',
+        resourceId: String(req.params.id),
+        ipAddress: req.ip,
+        details: {
+          from: trans.status,
+          to: nextStatus,
+          saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
+        },
+        client: tx,
+      });
     });
 
     res.json({ case: await getCaseDetail(String(trans.case_id)) });
