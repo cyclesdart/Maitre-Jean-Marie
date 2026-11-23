@@ -1,0 +1,3268 @@
+# LA ROUTE DU PATRIMOINE — Storage Object Lifecycle Outbox
+# Target branch : fix/storage-object-lifecycle-outbox
+# Base commit   : 88fe1f936a9ce368102e261f38ae74530ebd07d0
+# Generated UTC : 2026-11-23T10:15:39Z
+# Files covered : 22 (8 created, 14 modified)
+#
+# Note sur server/storage.ts :
+#   Le fichier server/storage.ts ne figurait pas dans l'archive de sauvegarde S1-S6.
+#   21/22 fichiers disposent d'un diff exact contre la reference pre-lot.
+#   Si 'git apply' rejette un hunk sur server/storage.ts contre 88fe1f93,
+#   executer 'git apply --reject lrp-storage-outbox.patch' puis copier server/storage.ts
+#   depuis lrp-storage-outbox-delivery.zip.
+
+diff --git a/migrations/pg/006_lot_storage_outbox.up.sql b/migrations/pg/006_lot_storage_outbox.up.sql
+new file mode 100644
+index 0000000..7a10228
+--- /dev/null
++++ b/migrations/pg/006_lot_storage_outbox.up.sql
+@@ -0,0 +1,53 @@
++-- Migration 006 (PostgreSQL): Durable Storage Object Lifecycle Outbox
++
++CREATE TABLE IF NOT EXISTS storage_operations (
++  id TEXT PRIMARY KEY,
++  operation_type TEXT NOT NULL CHECK(operation_type IN ('DELETE_OBJECT', 'COMPENSATE_UPLOAD_DELETE', 'MIGRATION_DELETE_SOURCE')),
++  backend TEXT NOT NULL CHECK(backend IN ('s3', 'local-encrypted', 'local')),
++  storage_key TEXT NOT NULL,
++  document_id TEXT,
++  case_id TEXT,
++  rgpd_request_id TEXT,
++  reason TEXT,
++  status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
++  attempts INTEGER NOT NULL DEFAULT 0,
++  max_attempts INTEGER NOT NULL DEFAULT 5,
++  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++  locked_at TIMESTAMPTZ,
++  locked_by TEXT,
++  last_error TEXT,
++  completed_at TIMESTAMPTZ,
++  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
++);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_poll
++  ON storage_operations(status, next_attempt_at ASC, created_at ASC);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_locked
++  ON storage_operations(status, locked_at);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_key
++  ON storage_operations(backend, storage_key);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_rgpd
++  ON storage_operations(rgpd_request_id);
++
++CREATE UNIQUE INDEX IF NOT EXISTS uq_storage_ops_active_target
++  ON storage_operations(operation_type, backend, storage_key)
++  WHERE status IN ('PENDING', 'PROCESSING');
++
++-- Apply S3 least-privilege & RLS lockdown immediately to new table
++REVOKE ALL ON TABLE public.storage_operations FROM PUBLIC;
++DO $$
++DECLARE
++  role_name TEXT;
++BEGIN
++  FOREACH role_name IN ARRAY ARRAY['anon', 'authenticated'] LOOP
++    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
++      EXECUTE format('REVOKE ALL ON TABLE public.storage_operations FROM %I', role_name);
++    END IF;
++  END LOOP;
++END
++$$;
++ALTER TABLE public.storage_operations ENABLE ROW LEVEL SECURITY;
+diff --git a/migrations/pg/006_lot_storage_outbox.down.sql b/migrations/pg/006_lot_storage_outbox.down.sql
+new file mode 100644
+index 0000000..aeb9c75
+--- /dev/null
++++ b/migrations/pg/006_lot_storage_outbox.down.sql
+@@ -0,0 +1,8 @@
++-- Rollback Migration 006 (PostgreSQL)
++
++DROP INDEX IF EXISTS uq_storage_ops_active_target;
++DROP INDEX IF EXISTS idx_storage_operations_rgpd;
++DROP INDEX IF EXISTS idx_storage_operations_key;
++DROP INDEX IF EXISTS idx_storage_operations_locked;
++DROP INDEX IF EXISTS idx_storage_operations_poll;
++DROP TABLE IF EXISTS storage_operations CASCADE;
+diff --git a/migrations/sqlite/006_lot_storage_outbox.up.sql b/migrations/sqlite/006_lot_storage_outbox.up.sql
+new file mode 100644
+index 0000000..16b5761
+--- /dev/null
++++ b/migrations/sqlite/006_lot_storage_outbox.up.sql
+@@ -0,0 +1,38 @@
++-- Migration 006 (SQLite): Durable Storage Object Lifecycle Outbox
++
++CREATE TABLE IF NOT EXISTS storage_operations (
++  id TEXT PRIMARY KEY,
++  operation_type TEXT NOT NULL CHECK(operation_type IN ('DELETE_OBJECT', 'COMPENSATE_UPLOAD_DELETE', 'MIGRATION_DELETE_SOURCE')),
++  backend TEXT NOT NULL CHECK(backend IN ('s3', 'local-encrypted', 'local')),
++  storage_key TEXT NOT NULL,
++  document_id TEXT,
++  case_id TEXT,
++  rgpd_request_id TEXT,
++  reason TEXT,
++  status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED')),
++  attempts INTEGER NOT NULL DEFAULT 0,
++  max_attempts INTEGER NOT NULL DEFAULT 5,
++  next_attempt_at TEXT NOT NULL,
++  locked_at TEXT,
++  locked_by TEXT,
++  last_error TEXT,
++  completed_at TEXT,
++  created_at TEXT NOT NULL,
++  updated_at TEXT NOT NULL
++);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_poll
++  ON storage_operations(status, next_attempt_at ASC, created_at ASC);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_locked
++  ON storage_operations(status, locked_at);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_key
++  ON storage_operations(backend, storage_key);
++
++CREATE INDEX IF NOT EXISTS idx_storage_operations_rgpd
++  ON storage_operations(rgpd_request_id);
++
++CREATE UNIQUE INDEX IF NOT EXISTS uq_storage_ops_active_target
++  ON storage_operations(operation_type, backend, storage_key)
++  WHERE status IN ('PENDING', 'PROCESSING');
+diff --git a/migrations/sqlite/006_lot_storage_outbox.down.sql b/migrations/sqlite/006_lot_storage_outbox.down.sql
+new file mode 100644
+index 0000000..d41461c
+--- /dev/null
++++ b/migrations/sqlite/006_lot_storage_outbox.down.sql
+@@ -0,0 +1,8 @@
++-- Rollback Migration 006 (SQLite)
++
++DROP INDEX IF EXISTS uq_storage_ops_active_target;
++DROP INDEX IF EXISTS idx_storage_operations_rgpd;
++DROP INDEX IF EXISTS idx_storage_operations_key;
++DROP INDEX IF EXISTS idx_storage_operations_locked;
++DROP INDEX IF EXISTS idx_storage_operations_poll;
++DROP TABLE IF EXISTS storage_operations;
+diff --git a/server/storageOutbox.ts b/server/storageOutbox.ts
+new file mode 100644
+index 0000000..78df9b7
+--- /dev/null
++++ b/server/storageOutbox.ts
+@@ -0,0 +1,829 @@
++import crypto from 'node:crypto';
++import path from 'node:path';
++import {
++  getStorageConfig,
++  getStorageOutboxConfig,
++  redactStorageErrorMessage,
++  type StorageConfig,
++} from './config';
++import { getDb, type DbClient } from './db';
++import { writeAuditLog } from './security';
++import { deleteStoredObject } from './storage';
++
++export type StorageOperationType = 'DELETE_OBJECT' | 'COMPENSATE_UPLOAD_DELETE' | 'MIGRATION_DELETE_SOURCE';
++export type StorageOperationBackend = 's3' | 'local-encrypted' | 'local';
++export type StorageOperationStatus = 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
++
++export interface StorageOperationRecord {
++  id: string;
++  operationType: StorageOperationType;
++  backend: StorageOperationBackend;
++  storageKey: string;
++  documentId: string | null;
++  caseId: string | null;
++  rgpdRequestId: string | null;
++  reason: string | null;
++  status: StorageOperationStatus;
++  attempts: number;
++  maxAttempts: number;
++  nextAttemptAt: string;
++  lockedAt: string | null;
++  lockedBy: string | null;
++  lastError: string | null;
++  completedAt: string | null;
++  createdAt: string;
++  updatedAt: string;
++}
++
++export interface EnqueueStorageOperationInput {
++  operationType: StorageOperationType;
++  backend: string;
++  storageKey: string;
++  documentId?: string | null;
++  caseId?: string | null;
++  rgpdRequestId?: string | null;
++  reason?: string | null;
++  maxAttempts?: number;
++  attempts?: number;
++  nextAttemptAt?: string;
++  lastError?: string | null;
++  now?: Date;
++}
++
++export interface StorageOutboxWorkerOptions {
++  db?: DbClient;
++  storageConfig?: StorageConfig;
++  batchSize?: number;
++  maxBatches?: number;
++  maxAttempts?: number;
++  baseBackoffMs?: number;
++  maxBackoffMs?: number;
++  lockTimeoutMs?: number;
++  workerId?: string;
++  now?: Date;
++  dryRun?: boolean;
++  actorUserId?: string | null;
++  operationIds?: string[];
++  deleteFn?: (backend: string, key: string, cfg?: StorageConfig) => Promise<void>;
++  onBeforeExecute?: (op: StorageOperationRecord) => Promise<void>;
++}
++
++export interface StorageOutboxWorkerReport {
++  workerId: string;
++  dryRun: boolean;
++  reclaimedToPending: number;
++  reclaimedToFailed: number;
++  claimed: number;
++  completed: number;
++  retried: number;
++  failed: number;
++  abortedReferenced: number;
++  lockLost: number;
++  pendingInspectCount?: number;
++  operationIds: string[];
++  errors: Array<{ operationId: string; storageKey: string; status: StorageOperationStatus; error: string }>;
++}
++
++function mapStorageOperationRow(row: Record<string, unknown>): StorageOperationRecord {
++  return {
++    id: String(row.id),
++    operationType: String(row.operation_type) as StorageOperationType,
++    backend: String(row.backend) as StorageOperationBackend,
++    storageKey: String(row.storage_key),
++    documentId: row.document_id ? String(row.document_id) : null,
++    caseId: row.case_id ? String(row.case_id) : null,
++    rgpdRequestId: row.rgpd_request_id ? String(row.rgpd_request_id) : null,
++    reason: row.reason ? String(row.reason) : null,
++    status: String(row.status) as StorageOperationStatus,
++    attempts: Number(row.attempts ?? 0),
++    maxAttempts: Number(row.max_attempts ?? 5),
++    nextAttemptAt: String(row.next_attempt_at),
++    lockedAt: row.locked_at ? String(row.locked_at) : null,
++    lockedBy: row.locked_by ? String(row.locked_by) : null,
++    lastError: row.last_error ? String(row.last_error) : null,
++    completedAt: row.completed_at ? String(row.completed_at) : null,
++    createdAt: String(row.created_at),
++    updatedAt: String(row.updated_at),
++  };
++}
++
++export function normalizeStorageBackend(rawBackend: string | null | undefined): StorageOperationBackend | null {
++  if (!rawBackend) return null;
++  const trimmed = rawBackend.trim().toLowerCase();
++  if (trimmed === 's3' || trimmed === 'local-encrypted' || trimmed === 'local') {
++    return trimmed;
++  }
++  return null;
++}
++
++/**
++ * Checks whether a storage key/path is still referenced by ANY active or legally retained
++ * document or document version in the database.
++ */
++export async function isStorageKeyReferenced(db: DbClient, storageKey: string): Promise<boolean> {
++  const candidates = [storageKey];
++  if (path.isAbsolute(storageKey)) {
++    const resolved = path.resolve(storageKey);
++    if (resolved !== storageKey) {
++      candidates.push(resolved);
++    }
++  }
++
++  for (const candidate of candidates) {
++    const activeDoc = await db.queryOne<{ id: string }>(
++      `SELECT id
++       FROM documents
++       WHERE (deleted_at IS NULL OR retention_until IS NOT NULL)
++         AND (storage_key = ? OR storage_path = ?)
++       LIMIT 1`,
++      [candidate, candidate]
++    );
++    if (activeDoc) return true;
++
++    const activeVersion = await db.queryOne<{ id: string }>(
++      `SELECT v.id
++       FROM document_versions v
++       JOIN documents d ON d.id = v.document_id
++       WHERE (d.deleted_at IS NULL OR d.retention_until IS NOT NULL)
++         AND (v.storage_key = ? OR v.storage_path = ?)
++       LIMIT 1`,
++      [candidate, candidate]
++    );
++    if (activeVersion) return true;
++  }
++
++  return false;
++}
++
++export async function enqueueStorageOperation(
++  dbOrTx: DbClient,
++  input: EnqueueStorageOperationInput
++): Promise<{ operation: StorageOperationRecord; deduplicated: boolean } | null> {
++  const backend = normalizeStorageBackend(input.backend);
++  if (!backend || !input.storageKey.trim()) {
++    return null;
++  }
++
++  const outboxCfg = getStorageOutboxConfig();
++  const now = input.now ?? new Date();
++  const nowIso = now.toISOString();
++  const opId = `sop-${crypto.randomUUID().slice(0, 12)}`;
++  const maxAttempts = Math.max(1, Math.trunc(input.maxAttempts ?? outboxCfg.maxAttempts));
++  const attempts = Math.max(0, Math.trunc(input.attempts ?? 0));
++  const nextAttemptAt = input.nextAttemptAt ?? nowIso;
++  const redactedErr = input.lastError ? redactStorageErrorMessage(input.lastError) : null;
++
++  const insertRes = await dbOrTx.execute(
++    `INSERT INTO storage_operations (
++       id, operation_type, backend, storage_key, document_id, case_id, rgpd_request_id, reason,
++       status, attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
++     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
++     ON CONFLICT DO NOTHING`,
++    [
++      opId,
++      input.operationType,
++      backend,
++      input.storageKey,
++      input.documentId ?? null,
++      input.caseId ?? null,
++      input.rgpdRequestId ?? null,
++      input.reason ?? null,
++      attempts,
++      maxAttempts,
++      nextAttemptAt,
++      redactedErr,
++      nowIso,
++      nowIso,
++    ]
++  );
++
++  if (insertRes.rowCount > 0) {
++    const created = await dbOrTx.queryOne<Record<string, unknown>>(
++      'SELECT * FROM storage_operations WHERE id = ?',
++      [opId]
++    );
++    if (created) {
++      return { operation: mapStorageOperationRow(created), deduplicated: false };
++    }
++  }
++
++  const existing = await dbOrTx.queryOne<Record<string, unknown>>(
++    `SELECT * FROM storage_operations
++     WHERE operation_type = ? AND backend = ? AND storage_key = ? AND status IN ('PENDING', 'PROCESSING')
++     LIMIT 1`,
++    [input.operationType, backend, input.storageKey]
++  );
++  if (!existing) {
++    throw new Error(`Impossible de créer ou retrouver l'opération de stockage pour ${input.storageKey}.`);
++  }
++  return { operation: mapStorageOperationRow(existing), deduplicated: true };
++}
++
++export async function enqueueStorageOperations(
++  dbOrTx: DbClient,
++  inputs: EnqueueStorageOperationInput[]
++): Promise<StorageOperationRecord[]> {
++  const results: StorageOperationRecord[] = [];
++  const seenKeys = new Set<string>();
++
++  for (const item of inputs) {
++    const backend = normalizeStorageBackend(item.backend);
++    if (!backend || !item.storageKey.trim()) continue;
++    const dedupKey = `${item.operationType}:${backend}:${item.storageKey}`;
++    if (seenKeys.has(dedupKey)) continue;
++    seenKeys.add(dedupKey);
++
++    const enqueued = await enqueueStorageOperation(dbOrTx, item);
++    if (enqueued) {
++      results.push(enqueued.operation);
++    }
++  }
++  return results;
++}
++
++export async function compensateUploadedObject(params: {
++  db?: DbClient;
++  storageConfig?: StorageConfig;
++  backend: string;
++  key: string;
++  caseId?: string | null;
++  documentId?: string | null;
++  reason?: string;
++  actorUserId?: string | null;
++  deleteFn?: (backend: string, key: string, cfg?: StorageConfig) => Promise<void>;
++}): Promise<{
++  action: 'DELETED' | 'ENQUEUED' | 'ABORTED_REFERENCED';
++  operationId?: string;
++  error?: string;
++}> {
++  const db = params.db ?? getDb();
++  const cfg = params.storageConfig ?? getStorageConfig();
++  const outboxCfg = getStorageOutboxConfig();
++  const deleteFn = params.deleteFn ?? deleteStoredObject;
++
++  // Never delete an object that is still referenced by an active/retained document in DB
++  if (await isStorageKeyReferenced(db, params.key)) {
++    await writeAuditLog({
++      actorUserId: params.actorUserId ?? null,
++      action: 'UPLOAD_COMPENSATION_ABORTED_REFERENCED',
++      resourceType: 'storage',
++      resourceId: params.documentId ?? null,
++      details: { backend: params.backend, storageKey: params.key, caseId: params.caseId ?? null },
++      critical: false,
++      client: db,
++    });
++    return { action: 'ABORTED_REFERENCED' };
++  }
++
++  try {
++    await deleteFn(params.backend, params.key, cfg);
++    await writeAuditLog({
++      actorUserId: params.actorUserId ?? null,
++      action: 'UPLOAD_COMPENSATED_DELETED',
++      resourceType: 'storage',
++      resourceId: params.documentId ?? null,
++      details: { backend: params.backend, storageKey: params.key, reason: params.reason ?? 'SQL_TX_FAILED' },
++      critical: false,
++      client: db,
++    });
++    return { action: 'DELETED' };
++  } catch (deleteErr) {
++    const redactedErr = redactStorageErrorMessage(deleteErr, [cfg.s3AccessKeyId, cfg.s3SecretAccessKey]);
++    const now = new Date();
++    const nextAttemptAt = new Date(now.getTime() + outboxCfg.baseBackoffMs).toISOString();
++    const enqueued = await enqueueStorageOperation(db, {
++      operationType: 'COMPENSATE_UPLOAD_DELETE',
++      backend: params.backend,
++      storageKey: params.key,
++      documentId: params.documentId ?? null,
++      caseId: params.caseId ?? null,
++      reason: params.reason ?? 'UPLOAD_SQL_COMPENSATION',
++      attempts: 1,
++      maxAttempts: outboxCfg.maxAttempts,
++      nextAttemptAt,
++      lastError: redactedErr,
++      now,
++    });
++
++    await writeAuditLog({
++      actorUserId: params.actorUserId ?? null,
++      action: 'UPLOAD_COMPENSATION_ENQUEUED',
++      resourceType: 'storage',
++      resourceId: enqueued?.operation.id ?? params.documentId ?? null,
++      details: {
++        backend: params.backend,
++        storageKey: params.key,
++        reason: params.reason ?? 'UPLOAD_SQL_COMPENSATION',
++        error: redactedErr,
++      },
++      critical: false,
++      client: db,
++    });
++
++    return {
++      action: 'ENQUEUED',
++      operationId: enqueued?.operation.id,
++      error: redactedErr,
++    };
++  }
++}
++
++export async function reclaimStaleStorageOperations(
++  db: DbClient,
++  opts?: { now?: Date; lockTimeoutMs?: number }
++): Promise<{ reclaimedToPending: number; reclaimedToFailed: number }> {
++  const outboxCfg = getStorageOutboxConfig();
++  const now = opts?.now ?? new Date();
++  const nowIso = now.toISOString();
++  const lockTimeoutMs = opts?.lockTimeoutMs ?? outboxCfg.lockTimeoutMs;
++  const staleBeforeIso = new Date(now.getTime() - lockTimeoutMs).toISOString();
++
++  return db.transaction(async (tx) => {
++    const staleRows = await tx.queryAll<Record<string, unknown>>(
++      `SELECT id, attempts, max_attempts, last_error
++       FROM storage_operations
++       WHERE status = 'PROCESSING' AND locked_at IS NOT NULL AND locked_at <= ?`,
++      [staleBeforeIso]
++    );
++
++    let reclaimedToPending = 0;
++    let reclaimedToFailed = 0;
++
++    for (const row of staleRows) {
++      const id = String(row.id);
++      const attempts = Number(row.attempts ?? 0);
++      const maxAttempts = Number(row.max_attempts ?? outboxCfg.maxAttempts);
++
++      if (attempts >= maxAttempts) {
++        const res = await tx.execute(
++          `UPDATE storage_operations
++           SET status = 'FAILED',
++               locked_at = NULL,
++               locked_by = NULL,
++               last_error = COALESCE(last_error, 'STALE_LOCK_MAX_ATTEMPTS_EXCEEDED'),
++               updated_at = ?
++           WHERE id = ? AND status = 'PROCESSING' AND locked_at <= ?`,
++          [nowIso, id, staleBeforeIso]
++        );
++        if (res.rowCount > 0) reclaimedToFailed += 1;
++      } else {
++        const res = await tx.execute(
++          `UPDATE storage_operations
++           SET status = 'PENDING',
++               locked_at = NULL,
++               locked_by = NULL,
++               next_attempt_at = ?,
++               last_error = COALESCE(last_error, 'RECLAIMED_AFTER_STALE_LOCK'),
++               updated_at = ?
++           WHERE id = ? AND status = 'PROCESSING' AND locked_at <= ?`,
++          [nowIso, nowIso, id, staleBeforeIso]
++        );
++        if (res.rowCount > 0) reclaimedToPending += 1;
++      }
++    }
++
++    return { reclaimedToPending, reclaimedToFailed };
++  });
++}
++
++export async function claimStorageOperationsBatch(
++  db: DbClient,
++  opts: {
++    workerId: string;
++    batchSize: number;
++    now: Date;
++    operationIds?: string[];
++  }
++): Promise<StorageOperationRecord[]> {
++  const nowIso = opts.now.toISOString();
++  const cleanIds = (opts.operationIds ?? []).map((id) => id.trim()).filter(Boolean);
++  if (opts.operationIds && cleanIds.length === 0) {
++    return [];
++  }
++
++  return db.transaction(async (tx) => {
++    if (tx.dialect === 'postgres') {
++      const params: unknown[] = [nowIso];
++      let idFilterSql = '';
++      if (cleanIds.length > 0) {
++        const idPlaceholders = cleanIds.map(() => '?').join(', ');
++        idFilterSql = `AND id IN (${idPlaceholders})`;
++        params.push(...cleanIds);
++      }
++      params.push(opts.batchSize, nowIso, opts.workerId, nowIso);
++
++      const claimed = await tx.queryAll<Record<string, unknown>>(
++        `WITH cte AS (
++           SELECT id
++           FROM storage_operations
++           WHERE status = 'PENDING'
++             AND next_attempt_at <= ?
++             ${idFilterSql}
++           ORDER BY next_attempt_at ASC, created_at ASC
++           LIMIT ?
++           FOR UPDATE SKIP LOCKED
++         )
++         UPDATE storage_operations
++         SET status = 'PROCESSING',
++             attempts = attempts + 1,
++             locked_at = ?,
++             locked_by = ?,
++             updated_at = ?
++         FROM cte
++         WHERE storage_operations.id = cte.id
++         RETURNING storage_operations.*`,
++        params
++      );
++      return claimed.map(mapStorageOperationRow);
++    }
++
++    // SQLite: transaction() already holds txMutex + BEGIN IMMEDIATE
++    const selectParams: unknown[] = [nowIso];
++    let idFilterSql = '';
++    if (cleanIds.length > 0) {
++      const idPlaceholders = cleanIds.map(() => '?').join(', ');
++      idFilterSql = `AND id IN (${idPlaceholders})`;
++      selectParams.push(...cleanIds);
++    }
++    selectParams.push(opts.batchSize);
++
++    const candidates = await tx.queryAll<{ id: string }>(
++      `SELECT id
++       FROM storage_operations
++       WHERE status = 'PENDING'
++         AND next_attempt_at <= ?
++         ${idFilterSql}
++       ORDER BY next_attempt_at ASC, created_at ASC
++       LIMIT ?`,
++      selectParams
++    );
++
++    if (candidates.length === 0) {
++      return [];
++    }
++
++    const claimedIds: string[] = [];
++    for (const c of candidates) {
++      const upd = await tx.execute(
++        `UPDATE storage_operations
++         SET status = 'PROCESSING',
++             attempts = attempts + 1,
++             locked_at = ?,
++             locked_by = ?,
++             updated_at = ?
++         WHERE id = ? AND status = 'PENDING'`,
++        [nowIso, opts.workerId, nowIso, c.id]
++      );
++      if (upd.rowCount === 1) {
++        claimedIds.push(c.id);
++      }
++    }
++
++    if (claimedIds.length === 0) {
++      return [];
++    }
++
++    const rowPlaceholders = claimedIds.map(() => '?').join(', ');
++    const rows = await tx.queryAll<Record<string, unknown>>(
++      `SELECT * FROM storage_operations WHERE id IN (${rowPlaceholders}) ORDER BY next_attempt_at ASC, created_at ASC`,
++      claimedIds
++    );
++    return rows.map(mapStorageOperationRow);
++  });
++}
++
++export function computeNextBackoffMs(attempts: number, baseBackoffMs: number, maxBackoffMs: number): number {
++  const exponent = Math.max(0, attempts - 1);
++  return Math.min(maxBackoffMs, baseBackoffMs * 2 ** exponent);
++}
++
++export async function runStorageOutboxWorker(options?: StorageOutboxWorkerOptions): Promise<StorageOutboxWorkerReport> {
++  const db = options?.db ?? getDb();
++  const cfg = options?.storageConfig ?? getStorageConfig();
++  const outboxCfg = getStorageOutboxConfig();
++  const batchSize = Math.max(1, Math.trunc(options?.batchSize ?? outboxCfg.batchSize));
++  const maxBatches = Math.max(1, Math.trunc(options?.maxBatches ?? 10));
++  const baseBackoffMs = options?.baseBackoffMs ?? outboxCfg.baseBackoffMs;
++  const maxBackoffMs = options?.maxBackoffMs ?? outboxCfg.maxBackoffMs;
++  const lockTimeoutMs = options?.lockTimeoutMs ?? outboxCfg.lockTimeoutMs;
++  const workerId = options?.workerId ?? `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
++  const deleteFn = options?.deleteFn ?? deleteStoredObject;
++  const dryRun = Boolean(options?.dryRun);
++  const effectiveNow = () => options?.now ?? new Date();
++
++  const report: StorageOutboxWorkerReport = {
++    workerId,
++    dryRun,
++    reclaimedToPending: 0,
++    reclaimedToFailed: 0,
++    claimed: 0,
++    completed: 0,
++    retried: 0,
++    failed: 0,
++    abortedReferenced: 0,
++    lockLost: 0,
++    operationIds: [],
++    errors: [],
++  };
++
++  if (dryRun) {
++    const nowIso = effectiveNow().toISOString();
++    const due = await db.queryAll<Record<string, unknown>>(
++      `SELECT id FROM storage_operations WHERE status = 'PENDING' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT ?`,
++      [nowIso, batchSize]
++    );
++    report.pendingInspectCount = due.length;
++    report.operationIds = due.map((r) => String(r.id));
++    return report;
++  }
++
++  const reclaim = await reclaimStaleStorageOperations(db, {
++    now: effectiveNow(),
++    lockTimeoutMs,
++  });
++  report.reclaimedToPending = reclaim.reclaimedToPending;
++  report.reclaimedToFailed = reclaim.reclaimedToFailed;
++
++  if (reclaim.reclaimedToPending > 0 || reclaim.reclaimedToFailed > 0) {
++    await writeAuditLog({
++      actorUserId: options?.actorUserId ?? null,
++      action: 'STORAGE_OUTBOX_RECLAIMED',
++      resourceType: 'storage',
++      details: {
++        workerId,
++        reclaimedToPending: reclaim.reclaimedToPending,
++        reclaimedToFailed: reclaim.reclaimedToFailed,
++      },
++      critical: false,
++      client: db,
++    });
++  }
++
++  for (let batchIdx = 0; batchIdx < maxBatches; batchIdx += 1) {
++    const batch = await claimStorageOperationsBatch(db, {
++      workerId,
++      batchSize,
++      now: effectiveNow(),
++      operationIds: options?.operationIds,
++    });
++
++    if (batch.length === 0) {
++      break;
++    }
++
++    report.claimed += batch.length;
++
++    for (const op of batch) {
++      report.operationIds.push(op.id);
++
++      // Guard 1 (outside SQL tx): NEVER delete any object still referenced in DB
++      const referenced = await isStorageKeyReferenced(db, op.storageKey);
++      if (referenced) {
++        const nowIso = effectiveNow().toISOString();
++        const abortMsg = 'ABORTED_REFERENCED_OBJECT: objet toujours référencé par un document actif ou conservé.';
++        const upd = await db.execute(
++          `UPDATE storage_operations
++           SET status = 'FAILED',
++               locked_at = NULL,
++               locked_by = NULL,
++               last_error = ?,
++               updated_at = ?
++           WHERE id = ? AND status = 'PROCESSING' AND locked_by = ?`,
++          [abortMsg, nowIso, op.id, workerId]
++        );
++        if (upd.rowCount === 0) {
++          report.lockLost += 1;
++        } else {
++          report.abortedReferenced += 1;
++          report.failed += 1;
++          report.errors.push({ operationId: op.id, storageKey: op.storageKey, status: 'FAILED', error: abortMsg });
++          await writeAuditLog({
++            actorUserId: options?.actorUserId ?? null,
++            action: 'STORAGE_OPERATION_BLOCKED_REFERENCED',
++            resourceType: 'storage',
++            resourceId: op.id,
++            details: { backend: op.backend, storageKey: op.storageKey, documentId: op.documentId, workerId },
++            critical: false,
++            client: db,
++          });
++        }
++        continue;
++      }
++
++      // Hook for deterministic interruption/crash testing during PROCESSING
++      if (options?.onBeforeExecute) {
++        await options.onBeforeExecute(op);
++      }
++
++      // Execute external/local storage operation strictly OUTSIDE any SQL transaction
++      try {
++        await deleteFn(op.backend, op.storageKey, cfg);
++        const nowIso = effectiveNow().toISOString();
++        const upd = await db.execute(
++          `UPDATE storage_operations
++           SET status = 'COMPLETED',
++               locked_at = NULL,
++               locked_by = NULL,
++               last_error = NULL,
++               completed_at = ?,
++               updated_at = ?
++           WHERE id = ? AND status = 'PROCESSING' AND locked_by = ?`,
++          [nowIso, nowIso, op.id, workerId]
++        );
++
++        if (upd.rowCount === 0) {
++          report.lockLost += 1;
++        } else {
++          report.completed += 1;
++          await writeAuditLog({
++            actorUserId: options?.actorUserId ?? null,
++            action: 'STORAGE_OPERATION_COMPLETED',
++            resourceType: 'storage',
++            resourceId: op.id,
++            details: {
++              operationType: op.operationType,
++              backend: op.backend,
++              storageKey: op.storageKey,
++              documentId: op.documentId,
++              attempts: op.attempts,
++              workerId,
++            },
++            critical: false,
++            client: db,
++          });
++        }
++      } catch (err) {
++        const execNow = effectiveNow();
++        const nowIso = execNow.toISOString();
++        const redactedErr = redactStorageErrorMessage(err, [cfg.s3AccessKeyId, cfg.s3SecretAccessKey]);
++        const exhausted = op.attempts >= op.maxAttempts;
++
++        if (exhausted) {
++          const upd = await db.execute(
++            `UPDATE storage_operations
++             SET status = 'FAILED',
++                 locked_at = NULL,
++                 locked_by = NULL,
++                 last_error = ?,
++                 updated_at = ?
++             WHERE id = ? AND status = 'PROCESSING' AND locked_by = ?`,
++            [redactedErr, nowIso, op.id, workerId]
++          );
++          if (upd.rowCount === 0) {
++            report.lockLost += 1;
++          } else {
++            report.failed += 1;
++            report.errors.push({ operationId: op.id, storageKey: op.storageKey, status: 'FAILED', error: redactedErr });
++            await writeAuditLog({
++              actorUserId: options?.actorUserId ?? null,
++              action: 'STORAGE_OPERATION_FAILED',
++              resourceType: 'storage',
++              resourceId: op.id,
++              details: {
++                operationType: op.operationType,
++                backend: op.backend,
++                storageKey: op.storageKey,
++                attempts: op.attempts,
++                maxAttempts: op.maxAttempts,
++                error: redactedErr,
++                workerId,
++              },
++              critical: false,
++              client: db,
++            });
++          }
++        } else {
++          const delayMs = computeNextBackoffMs(op.attempts, baseBackoffMs, maxBackoffMs);
++          const nextAttemptIso = new Date(execNow.getTime() + delayMs).toISOString();
++          const upd = await db.execute(
++            `UPDATE storage_operations
++             SET status = 'PENDING',
++                 locked_at = NULL,
++                 locked_by = NULL,
++                 next_attempt_at = ?,
++                 last_error = ?,
++                 updated_at = ?
++             WHERE id = ? AND status = 'PROCESSING' AND locked_by = ?`,
++            [nextAttemptIso, redactedErr, nowIso, op.id, workerId]
++          );
++          if (upd.rowCount === 0) {
++            report.lockLost += 1;
++          } else {
++            report.retried += 1;
++            report.errors.push({ operationId: op.id, storageKey: op.storageKey, status: 'PENDING', error: redactedErr });
++            await writeAuditLog({
++              actorUserId: options?.actorUserId ?? null,
++              action: 'STORAGE_OPERATION_RETRY_SCHEDULED',
++              resourceType: 'storage',
++              resourceId: op.id,
++              details: {
++                operationType: op.operationType,
++                backend: op.backend,
++                storageKey: op.storageKey,
++                attempts: op.attempts,
++                maxAttempts: op.maxAttempts,
++                nextAttemptAt: nextAttemptIso,
++                error: redactedErr,
++                workerId,
++              },
++              critical: false,
++              client: db,
++            });
++          }
++        }
++      }
++    }
++
++    if (batch.length < batchSize) {
++      break;
++    }
++  }
++
++  return report;
++}
++
++export async function summarizeStorageOperationsByIds(
++  db: DbClient,
++  operationIds: string[]
++): Promise<{
++  status: 'COMPLETED' | 'PENDING' | 'FAILED';
++  total: number;
++  completed: number;
++  pending: number;
++  failed: number;
++  operations: StorageOperationRecord[];
++}> {
++  const cleanIds = operationIds.map((id) => id.trim()).filter(Boolean);
++  if (cleanIds.length === 0) {
++    return {
++      status: 'COMPLETED',
++      total: 0,
++      completed: 0,
++      pending: 0,
++      failed: 0,
++      operations: [],
++    };
++  }
++
++  const placeholders = cleanIds.map(() => '?').join(', ');
++  const rows = await db.queryAll<Record<string, unknown>>(
++    `SELECT * FROM storage_operations WHERE id IN (${placeholders}) ORDER BY created_at ASC`,
++    cleanIds
++  );
++  const operations = rows.map(mapStorageOperationRow);
++  const completed = operations.filter((o) => o.status === 'COMPLETED').length;
++  const pending = operations.filter((o) => o.status === 'PENDING' || o.status === 'PROCESSING').length;
++  const failed = operations.filter((o) => o.status === 'FAILED').length;
++
++  const status: 'COMPLETED' | 'PENDING' | 'FAILED' =
++    pending > 0 ? 'PENDING' : failed > 0 ? 'FAILED' : 'COMPLETED';
++
++  return {
++    status,
++    total: operations.length,
++    completed,
++    pending,
++    failed,
++    operations,
++  };
++}
++
++export async function listStorageOperationsSummary(
++  db: DbClient,
++  opts?: { status?: StorageOperationStatus; limit?: number }
++): Promise<{
++  counts: Record<StorageOperationStatus, number>;
++  operations: StorageOperationRecord[];
++}> {
++  const countRows = await db.queryAll<{ status: StorageOperationStatus; cnt: number }>(
++    'SELECT status, COUNT(*) as cnt FROM storage_operations GROUP BY status'
++  );
++  const counts: Record<StorageOperationStatus, number> = {
++    PENDING: 0,
++    PROCESSING: 0,
++    COMPLETED: 0,
++    FAILED: 0,
++  };
++  for (const row of countRows) {
++    const s = String(row.status) as StorageOperationStatus;
++    if (s in counts) {
++      counts[s] = Number(row.cnt ?? 0);
++    }
++  }
++
++  const limit = Math.min(200, Math.max(1, Math.trunc(opts?.limit ?? 50)));
++  const rows = opts?.status
++    ? await db.queryAll<Record<string, unknown>>(
++        'SELECT * FROM storage_operations WHERE status = ? ORDER BY updated_at DESC LIMIT ?',
++        [opts.status, limit]
++      )
++    : await db.queryAll<Record<string, unknown>>(
++        'SELECT * FROM storage_operations ORDER BY updated_at DESC LIMIT ?',
++        [limit]
++      );
++
++  return {
++    counts,
++    operations: rows.map(mapStorageOperationRow),
++  };
++}
+diff --git a/scripts/process-storage-outbox.ts b/scripts/process-storage-outbox.ts
+new file mode 100644
+index 0000000..fec83bc
+--- /dev/null
++++ b/scripts/process-storage-outbox.ts
+@@ -0,0 +1,109 @@
++import 'dotenv/config';
++import { getStorageOutboxConfig, redactStorageErrorMessage } from '../server/config';
++import { createDbAdapter, setDbAdapterForTesting } from '../server/db';
++import { verifyDatabaseSchemaReady } from '../server/migrations';
++import { runStorageOutboxWorker } from '../server/storageOutbox';
++
++function parseIntArg(prefix: string): number | undefined {
++  const arg = process.argv.find((a) => a.startsWith(prefix));
++  if (!arg) return undefined;
++  const val = Number(arg.slice(prefix.length));
++  return Number.isFinite(val) ? Math.trunc(val) : undefined;
++}
++
++function parseHelp(): boolean {
++  return process.argv.includes('--help') || process.argv.includes('-h');
++}
++
++function printUsage(): void {
++  console.log(
++    [
++      'Usage: node dist-server/scripts/process-storage-outbox.mjs [options]',
++      '  --once               Exécute un cycle de traitement puis quitte (par défaut)',
++      '  --loop               Exécute en boucle continue avec --interval-ms (SIGTERM/SIGINT graceful)',
++      '  --interval-ms=<ms>   Intervalle entre cycles en mode --loop (défaut: 30000, min: 1000)',
++      '  --batch-size=<n>     Nombre max d’opérations par lot (défaut: STORAGE_OUTBOX_BATCH_SIZE)',
++      '  --max-batches=<n>    Nombre max de lots par cycle (défaut: 10)',
++      '  --dry-run            Inspecte les opérations éligibles sans modifier l’état ni supprimer',
++      '  --json               Sortie JSON structurée',
++      '  --help, -h           Affiche cette aide',
++    ].join('\n')
++  );
++}
++
++async function main(): Promise<void> {
++  if (parseHelp()) {
++    printUsage();
++    return;
++  }
++
++  const loop = process.argv.includes('--loop');
++  const dryRun = process.argv.includes('--dry-run');
++  const jsonOutput = process.argv.includes('--json');
++  const outboxCfg = getStorageOutboxConfig();
++  const batchSize = parseIntArg('--batch-size=') ?? outboxCfg.batchSize;
++  const maxBatches = parseIntArg('--max-batches=') ?? 10;
++  const intervalMs = Math.max(1000, parseIntArg('--interval-ms=') ?? 30_000);
++
++  const db = createDbAdapter();
++  setDbAdapterForTesting(db);
++
++  let stopping = false;
++  const handleStop = () => {
++    stopping = true;
++  };
++  process.on('SIGINT', handleStop);
++  process.on('SIGTERM', handleStop);
++
++  try {
++    await verifyDatabaseSchemaReady(db);
++
++    let iteration = 0;
++    do {
++      iteration += 1;
++      const report = await runStorageOutboxWorker({
++        db,
++        batchSize,
++        maxBatches,
++        dryRun,
++      });
++
++      if (jsonOutput) {
++        console.log(JSON.stringify({ iteration, report }));
++      } else {
++        console.log(
++          `[storage-outbox] cycle=${iteration} dryRun=${report.dryRun} reclaimed=${report.reclaimedToPending}/${report.reclaimedToFailed} claimed=${report.claimed} completed=${report.completed} retried=${report.retried} failed=${report.failed} abortedReferenced=${report.abortedReferenced}`
++        );
++      }
++
++      if (!loop || stopping) {
++        break;
++      }
++
++      await new Promise<void>((resolve) => {
++        const timer = setTimeout(resolve, intervalMs);
++        const pollStop = setInterval(() => {
++          if (stopping) {
++            clearTimeout(timer);
++            clearInterval(pollStop);
++            resolve();
++          }
++        }, 250);
++        pollStop.unref();
++      });
++    } while (!stopping);
++  } finally {
++    process.off('SIGINT', handleStop);
++    process.off('SIGTERM', handleStop);
++    setDbAdapterForTesting(null);
++    await db.close();
++  }
++}
++
++const isCli = process.argv[1]?.includes('process-storage-outbox');
++if (isCli) {
++  main().catch((err) => {
++    console.error('Storage outbox worker failed:', redactStorageErrorMessage(err));
++    process.exit(1);
++  });
++}
+diff --git a/tests/storage-outbox.test.ts b/tests/storage-outbox.test.ts
+new file mode 100644
+index 0000000..68d9aae
+--- /dev/null
++++ b/tests/storage-outbox.test.ts
+@@ -0,0 +1,671 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import crypto from 'node:crypto';
++import fs from 'node:fs';
++import http from 'node:http';
++import os from 'node:os';
++import path from 'node:path';
++
++const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-outbox-test-'));
++const TEST_SQLITE_PATH = path.join(TEST_ROOT, 'outbox-test.db');
++const TEST_ENCRYPTED_DIR = path.join(TEST_ROOT, 'encrypted-objects');
++
++process.env.NODE_ENV = 'test';
++process.env.SESSION_SECRET = crypto.randomBytes(48).toString('hex');
++process.env.TEST_SQLITE_PATH = TEST_SQLITE_PATH;
++process.env.LOCAL_ENCRYPTED_DIR = TEST_ENCRYPTED_DIR;
++process.env.DOC_ENCRYPTION_KEY_ID = 'kek-outbox-v1';
++process.env.DOC_ENCRYPTION_MASTER_KEY = crypto.randomBytes(32).toString('hex');
++process.env.ENABLE_DEMO_AUTH = 'false';
++
++import { createConfiguredExpressApp } from '../server';
++import { getStorageConfig, redactStorageErrorMessage } from '../server/config';
++import {
++  createDbAdapter,
++  getDb,
++  initDatabaseSchema,
++  seedDatabaseIfEmpty,
++  setDbAdapterForTesting,
++  translatePlaceholdersToPg,
++  type DbClient,
++} from '../server/db';
++import { runControlledOrphanCleanup } from '../server/orphanCleanup';
++import { clearRateLimitBucketsForTests } from '../server/security';
++import { buildDocumentStorageKey, deleteStoredObject, putEncryptedObject } from '../server/storage';
++import {
++  claimStorageOperationsBatch,
++  compensateUploadedObject,
++  enqueueStorageOperation,
++  isStorageKeyReferenced,
++  runStorageOutboxWorker,
++} from '../server/storageOutbox';
++
++let server: http.Server;
++let baseUrl = '';
++
++test.before(async () => {
++  const db = getDb();
++  await initDatabaseSchema(db);
++  await seedDatabaseIfEmpty(db);
++  const app = createConfiguredExpressApp();
++  await new Promise<void>((resolve) => {
++    server = app.listen(0, '127.0.0.1', () => {
++      const addr = server.address();
++      if (addr && typeof addr === 'object') {
++        baseUrl = `http://127.0.0.1:${addr.port}`;
++      }
++      resolve();
++    });
++  });
++});
++
++test.after(async () => {
++  if (server) {
++    await new Promise<void>((resolve) => server.close(() => resolve()));
++  }
++  await getDb().close();
++  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
++});
++
++async function apiJson(method: string, urlPath: string, body?: unknown, token?: string) {
++  const headers: Record<string, string> = {};
++  if (token) headers.Authorization = `Bearer ${token}`;
++  if (body !== undefined) headers['Content-Type'] = 'application/json';
++  const res = await fetch(`${baseUrl}${urlPath}`, {
++    method,
++    headers,
++    body: body !== undefined ? JSON.stringify(body) : undefined,
++  });
++  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
++  return { status: res.status, data };
++}
++
++async function createUserAndDraftDoc(params: {
++  email: string;
++  storageBackend?: 'local-encrypted' | 's3';
++  createDiskFile?: boolean;
++}) {
++  const db = getDb();
++  await clearRateLimitBucketsForTests();
++  const reg = await apiJson('POST', '/api/v1/users/register', {
++    email: params.email,
++    password: 'PatrimoineVault#2026!99',
++    fullName: 'Client Outbox Test',
++    territory: 'Guadeloupe',
++    consentAccepted: true,
++  });
++  assert.equal(reg.status, 201);
++  const token = String(reg.data.token);
++  const userId = String(reg.data.id);
++
++  const createdCase = await apiJson(
++    'POST',
++    '/api/v1/cases',
++    {
++      title: 'Dossier Brouillon Outbox',
++      caseType: 'indivision',
++      territory: 'Guadeloupe',
++      commune: 'Les Abymes',
++      hasRealEstate: true,
++      hasDeceasedOwner: true,
++      heirCount: 2,
++    },
++    token
++  );
++  assert.equal(createdCase.status, 201);
++  const caseId = String((createdCase.data.case as Record<string, unknown>).id);
++  const docId = `doc-ob-${crypto.randomUUID().slice(0, 8)}`;
++  const key = buildDocumentStorageKey(caseId, docId, 'titre_brouillon.pdf');
++  const verKey = `${key}.v0`;
++  const backend = params.storageBackend ?? 'local-encrypted';
++  const now = new Date().toISOString();
++
++  if (params.createDiskFile !== false && backend === 'local-encrypted') {
++    await putEncryptedObject(key, Buffer.from('encrypted-payload-primary'), { caseId, documentId: docId });
++    await putEncryptedObject(verKey, Buffer.from('encrypted-payload-v0'), { caseId, documentId: docId });
++  }
++
++  await db.execute(
++    `INSERT INTO documents (
++       id, case_id, file_name, storage_path, storage_backend, storage_key, mime_type, size_bytes, version, antivirus_status, validation_state, uploaded_at
++     ) VALUES (?, ?, 'titre_brouillon.pdf', ?, ?, ?, 'application/pdf', 128, 2, 'CLEAN', 'AI_PROPOSED', ?)`,
++    [docId, caseId, key, backend, key, now]
++  );
++  await db.execute(
++    `INSERT INTO document_versions (
++       id, document_id, version_number, storage_path, storage_backend, storage_key, size_bytes, created_at
++     ) VALUES (?, ?, 1, ?, ?, ?, 128, ?)`,
++    [`ver-ob-${crypto.randomUUID().slice(0, 8)}`, docId, verKey, backend, verKey, now]
++  );
++
++  return { token, userId, caseId, docId, key, verKey };
++}
++
++test('1. RGPD suppression réussie : outbox créée dans la transaction, objets et versions supprimés, statuts COMPLETED', async () => {
++  const db = getDb();
++  const cfg = getStorageConfig();
++  const { token, userId, docId, key, verKey } = await createUserAndDraftDoc({
++    email: `outbox-ok-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
++  });
++
++  const primaryDiskPath = path.resolve(cfg.localEncryptedDir, key);
++  const versionDiskPath = path.resolve(cfg.localEncryptedDir, verKey);
++  assert.equal(fs.existsSync(primaryDiskPath), true);
++  assert.equal(fs.existsSync(versionDiskPath), true);
++
++  const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
++  assert.equal(delRes.status, 200);
++  assert.equal(delRes.data.status, 'COMPLETED');
++  assert.equal(delRes.data.logicalErasureCompleted, true);
++  assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
++  assert.equal(delRes.data.physicalDeletionStatus, 'COMPLETED');
++
++  // Physical files and versions must be gone from storage
++  assert.equal(fs.existsSync(primaryDiskPath), false);
++  assert.equal(fs.existsSync(versionDiskPath), false);
++
++  // storage_operations must track both document key and version key as COMPLETED
++  const ops = await db.queryAll<{ id: string; status: string; storage_key: string; completed_at: string | null }>(
++    'SELECT id, status, storage_key, completed_at FROM storage_operations WHERE document_id = ?',
++    [docId]
++  );
++  assert.equal(ops.length, 2);
++  for (const op of ops) {
++    assert.equal(op.status, 'COMPLETED');
++    assert.ok(op.completed_at);
++  }
++
++  // rgpd_requests & session revocation must match
++  const rgpdRow = await db.queryOne<{ status: string; details_json: string }>(
++    'SELECT status, details_json FROM rgpd_requests WHERE user_id = ? ORDER BY requested_at DESC LIMIT 1',
++    [userId]
++  );
++  assert.equal(rgpdRow?.status, 'COMPLETED');
++  const details = JSON.parse(rgpdRow!.details_json) as Record<string, unknown>;
++  assert.equal(details.logicalErasureCompleted, true);
++  assert.equal(details.physicalDeletionStatus, 'COMPLETED');
++
++  const postDel = await apiJson('GET', '/api/v1/cases', undefined, token);
++  assert.equal(postDel.status, 401);
++});
++
++test('2. RGPD échec de suppression stockage + reprise avec backoff + rédaction des secrets dans last_error', async () => {
++  const db = getDb();
++  const prevStorage = {
++    STORAGE_BACKEND: process.env.STORAGE_BACKEND,
++    S3_BUCKET: process.env.S3_BUCKET,
++    S3_ENDPOINT: process.env.S3_ENDPOINT,
++    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
++    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
++    S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
++  };
++
++  const fakeSecret = 'SCW_TEST_SECRET_NEVER_EXPOSE_987654';
++  const fakeKeyId = 'SCWACCESSKEYNEVER99';
++
++  process.env.STORAGE_BACKEND = 's3';
++  process.env.S3_BUCKET = 'lrp-outbox-test-bucket';
++  process.env.S3_ENDPOINT = 'http://127.0.0.1:1';
++  process.env.S3_ACCESS_KEY_ID = fakeKeyId;
++  process.env.S3_SECRET_ACCESS_KEY = fakeSecret;
++  process.env.S3_FORCE_PATH_STYLE = 'true';
++
++  try {
++    const { token, userId, docId } = await createUserAndDraftDoc({
++      email: `outbox-s3fail-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
++      storageBackend: 's3',
++      createDiskFile: false,
++    });
++
++    const delRes = await apiJson('DELETE', '/api/v1/users/me', undefined, token);
++    assert.equal(delRes.status, 202);
++    assert.equal(delRes.data.status, 'PENDING_STORAGE_DELETION');
++    assert.equal(delRes.data.logicalErasureCompleted, true);
++    assert.equal(delRes.data.logicalErasureStatus, 'COMPLETED');
++    assert.equal(delRes.data.physicalDeletionStatus, 'PENDING');
++    assert.equal(
++      String(delRes.data.message).includes('effacées du stockage'),
++      false,
++      'La réponse API ne doit JAMAIS prétendre que le stockage a été effacé si la suppression a échoué'
++    );
++
++    const ops = await db.queryAll<{ status: string; attempts: number; last_error: string }>(
++      'SELECT status, attempts, last_error FROM storage_operations WHERE document_id = ?',
++      [docId]
++    );
++    assert.equal(ops.length, 2);
++    for (const op of ops) {
++      assert.equal(op.status, 'PENDING');
++      assert.equal(op.attempts, 1);
++      assert.ok(op.last_error);
++      assert.equal(op.last_error.includes(fakeSecret), false);
++      assert.equal(op.last_error.includes(fakeKeyId), false);
++    }
++
++    const rgpdRow = await db.queryOne<{ status: string; details_json: string }>(
++      'SELECT status, details_json FROM rgpd_requests WHERE user_id = ? ORDER BY requested_at DESC LIMIT 1',
++      [userId]
++    );
++    assert.equal(rgpdRow?.status, 'COMPLETED');
++    const parsedDetails = JSON.parse(rgpdRow!.details_json) as Record<string, unknown>;
++    assert.equal(parsedDetails.logicalErasureStatus, 'COMPLETED');
++    assert.equal(parsedDetails.physicalDeletionStatus, 'PENDING');
++  } finally {
++    for (const [k, v] of Object.entries(prevStorage)) {
++      if (v === undefined) delete process.env[k];
++      else process.env[k] = v;
++    }
++  }
++
++  // Worker recovery & transition to COMPLETED / FAILED with scrubbed secrets
++  const scrubbed = redactStorageErrorMessage(
++    new Error('connect failed postgres://admin:SuperSecretPass@db.internal:5432/prod?X-Amz-Signature=abc123 Authorization: Bearer tok123')
++  );
++  assert.equal(scrubbed.includes('SuperSecretPass'), false);
++  assert.equal(scrubbed.includes('abc123'), false);
++  assert.equal(scrubbed.includes('tok123'), false);
++
++  const retryCaseId = `case-retry-${crypto.randomUUID().slice(0, 6)}`;
++  const retryKey = buildDocumentStorageKey(retryCaseId, 'doc-retry', 'retry.pdf');
++  await putEncryptedObject(retryKey, Buffer.from('retry-bytes'), { caseId: retryCaseId, documentId: 'doc-retry' });
++  const diskTarget = path.resolve(getStorageConfig().localEncryptedDir, retryKey);
++
++  const enq = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: retryKey,
++    maxAttempts: 3,
++  });
++  assert.ok(enq);
++
++  const failReport = await runStorageOutboxWorker({
++    db,
++    operationIds: [enq.operation.id],
++    baseBackoffMs: 1000,
++    maxBackoffMs: 5000,
++    deleteFn: async () => {
++      throw new Error('Network error contacting https://s3.fr-par.scw.cloud/bucket?X-Amz-Credential=secret123');
++    },
++  });
++  assert.equal(failReport.retried, 1);
++  assert.equal(fs.existsSync(diskTarget), true);
++
++  const pendingRow = await db.queryOne<{ status: string; attempts: number; last_error: string }>(
++    'SELECT status, attempts, last_error FROM storage_operations WHERE id = ?',
++    [enq.operation.id]
++  );
++  assert.equal(pendingRow?.status, 'PENDING');
++  assert.equal(pendingRow?.attempts, 1);
++  assert.equal(pendingRow?.last_error?.includes('secret123'), false);
++
++  // Before next_attempt_at, worker must NOT claim early
++  const tooEarly = await runStorageOutboxWorker({
++    db,
++    operationIds: [enq.operation.id],
++    now: new Date(Date.now() + 100),
++  });
++  assert.equal(tooEarly.claimed, 0);
++
++  // Once next_attempt_at is reached, worker recovers and deletes file
++  const recover = await runStorageOutboxWorker({
++    db,
++    operationIds: [enq.operation.id],
++    now: new Date(Date.now() + 10_000),
++  });
++  assert.equal(recover.completed, 1);
++  assert.equal(fs.existsSync(diskTarget), false);
++
++  // Exhausting maxAttempts transitions status to FAILED
++  const failMax = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: `cases/max-fail/docs/d1/fail_${crypto.randomUUID().slice(0, 6)}.enc`,
++    maxAttempts: 2,
++  });
++  assert.ok(failMax);
++  await runStorageOutboxWorker({
++    db,
++    operationIds: [failMax.operation.id],
++    baseBackoffMs: 1,
++    deleteFn: async () => {
++      throw new Error('Transient error 1');
++    },
++  });
++  const secondFail = await runStorageOutboxWorker({
++    db,
++    operationIds: [failMax.operation.id],
++    now: new Date(Date.now() + 10_000),
++    deleteFn: async () => {
++      throw new Error('Terminal error 2');
++    },
++  });
++  assert.equal(secondFail.failed, 1);
++  const failedRow = await db.queryOne<{ status: string; attempts: number }>(
++    'SELECT status, attempts FROM storage_operations WHERE id = ?',
++    [failMax.operation.id]
++  );
++  assert.equal(failedRow?.status, 'FAILED');
++  assert.equal(failedRow?.attempts, 2);
++});
++
++test('3. Interruption brutale pendant PROCESSING et récupération après expiration du verrou', async () => {
++  const db = getDb();
++  const key = buildDocumentStorageKey('case-crash', 'doc-crash', 'crash.pdf');
++  await putEncryptedObject(key, Buffer.from('crash-payload'), { caseId: 'case-crash', documentId: 'doc-crash' });
++  const diskTarget = path.resolve(getStorageConfig().localEncryptedDir, key);
++
++  const enq = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: key,
++    maxAttempts: 4,
++  });
++  assert.ok(enq);
++
++  // Simulate abrupt crash (SIGKILL-like throw) right after row is claimed in PROCESSING
++  await assert.rejects(
++    runStorageOutboxWorker({
++      db,
++      operationIds: [enq.operation.id],
++      workerId: 'crashed-worker-1',
++      onBeforeExecute: async () => {
++        throw new Error('SIMULATED_PROCESS_KILL');
++      },
++    }),
++    /SIMULATED_PROCESS_KILL/
++  );
++
++  const stuck = await db.queryOne<{ status: string; locked_by: string | null; attempts: number }>(
++    'SELECT status, locked_by, attempts FROM storage_operations WHERE id = ?',
++    [enq.operation.id]
++  );
++  assert.equal(stuck?.status, 'PROCESSING');
++  assert.equal(stuck?.locked_by, 'crashed-worker-1');
++  assert.equal(stuck?.attempts, 1);
++  assert.equal(fs.existsSync(diskTarget), true);
++
++  // Active lock not yet expired must NOT be stolen prematurely
++  const noSteal = await runStorageOutboxWorker({
++    db,
++    operationIds: [enq.operation.id],
++    lockTimeoutMs: 120_000,
++    now: new Date(),
++  });
++  assert.equal(noSteal.reclaimedToPending, 0);
++  assert.equal(noSteal.claimed, 0);
++
++  // Once lockTimeoutMs expires, worker reclaims lock and completes deletion
++  const recovered = await runStorageOutboxWorker({
++    db,
++    operationIds: [enq.operation.id],
++    lockTimeoutMs: 120_000,
++    now: new Date(Date.now() + 180_000),
++  });
++  assert.equal(recovered.reclaimedToPending, 1);
++  assert.equal(recovered.completed, 1);
++  assert.equal(fs.existsSync(diskTarget), false);
++});
++
++test('4. Compensation d’upload : suppression immédiate + enfilement COMPENSATE_UPLOAD_DELETE si échec + reprise', async () => {
++  const db = getDb();
++  const cfg = getStorageConfig();
++
++  // 4a. Immediate compensatory delete succeeds
++  const keyA = buildDocumentStorageKey('case-comp', 'doc-comp-a', 'comp_a.pdf');
++  await putEncryptedObject(keyA, Buffer.from('orphan-upload-a'), { caseId: 'case-comp', documentId: 'doc-comp-a' });
++  const diskA = path.resolve(cfg.localEncryptedDir, keyA);
++  assert.equal(fs.existsSync(diskA), true);
++
++  const resA = await compensateUploadedObject({
++    db,
++    backend: 'local-encrypted',
++    key: keyA,
++    caseId: 'case-comp',
++    documentId: 'doc-comp-a',
++    reason: 'SQL_TX_ROLLED_BACK',
++  });
++  assert.equal(resA.action, 'DELETED');
++  assert.equal(fs.existsSync(diskA), false);
++
++  // 4b. Compensatory delete fails -> COMPENSATE_UPLOAD_DELETE persisted in storage_operations -> worker recovers
++  const keyB = buildDocumentStorageKey('case-comp', 'doc-comp-b', 'comp_b.pdf');
++  await putEncryptedObject(keyB, Buffer.from('orphan-upload-b'), { caseId: 'case-comp', documentId: 'doc-comp-b' });
++  const diskB = path.resolve(cfg.localEncryptedDir, keyB);
++
++  const resB = await compensateUploadedObject({
++    db,
++    backend: 'local-encrypted',
++    key: keyB,
++    caseId: 'case-comp',
++    documentId: 'doc-comp-b',
++    reason: 'SQL_TX_ROLLED_BACK',
++    deleteFn: async () => {
++      throw new Error('S3 timeout with secret SCWFAKEKEY9999999999');
++    },
++  });
++  assert.equal(resB.action, 'ENQUEUED');
++  assert.ok(resB.operationId);
++  assert.equal(fs.existsSync(diskB), true);
++
++  const queuedRow = await db.queryOne<{ operation_type: string; status: string; last_error: string }>(
++    'SELECT operation_type, status, last_error FROM storage_operations WHERE id = ?',
++    [resB.operationId]
++  );
++  assert.equal(queuedRow?.operation_type, 'COMPENSATE_UPLOAD_DELETE');
++  assert.equal(queuedRow?.status, 'PENDING');
++  assert.equal(queuedRow?.last_error?.includes('SCWFAKEKEY9999999999'), false);
++
++  const workerRep = await runStorageOutboxWorker({
++    db,
++    operationIds: [resB.operationId!],
++    now: new Date(Date.now() + 60_000),
++  });
++  assert.equal(workerRep.completed, 1);
++  assert.equal(fs.existsSync(diskB), false);
++});
++
++test('5 & 6. Un objet encore référencé n’est JAMAIS supprimé + compatibilité avec orphanCleanup', async () => {
++  const db = getDb();
++  const cfg = getStorageConfig();
++  const { docId, key } = await createUserAndDraftDoc({
++    email: `outbox-ref-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
++  });
++  const diskTarget = path.resolve(cfg.localEncryptedDir, key);
++  assert.equal(fs.existsSync(diskTarget), true);
++  assert.equal(await isStorageKeyReferenced(db, key), true);
++
++  // Even if someone erroneously enqueues DELETE_OBJECT for an active doc, worker MUST abort
++  let deleteCalled = false;
++  const bogus = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: key,
++    documentId: docId,
++  });
++  assert.ok(bogus);
++  const workerRep = await runStorageOutboxWorker({
++    db,
++    operationIds: [bogus.operation.id],
++    deleteFn: async () => {
++      deleteCalled = true;
++    },
++  });
++  assert.equal(deleteCalled, false);
++  assert.equal(workerRep.abortedReferenced, 1);
++  assert.equal(fs.existsSync(diskTarget), true);
++
++  // Compensation must also refuse deleting a referenced object
++  const compRef = await compensateUploadedObject({
++    db,
++    backend: 'local-encrypted',
++    key,
++    documentId: docId,
++  });
++  assert.equal(compRef.action, 'ABORTED_REFERENCED');
++  assert.equal(fs.existsSync(diskTarget), true);
++
++  // Orphan cleanup must NEVER flag or delete active referenced key, nor race an active outbox key
++  const unrefPendingKey = buildDocumentStorageKey('case-orphan-protect', 'doc-pend', 'pending_outbox.pdf');
++  await putEncryptedObject(unrefPendingKey, Buffer.from('protected-by-outbox'), {
++    caseId: 'case-orphan-protect',
++    documentId: 'doc-pend',
++  });
++  const pendingOutbox = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: unrefPendingKey,
++  });
++  assert.ok(pendingOutbox);
++
++  const orphanRep = await runControlledOrphanCleanup({ graceHours: 0, storageConfig: cfg });
++  assert.equal(orphanRep.flaggedKeys.includes(key), false);
++  assert.equal(orphanRep.deletedKeys.includes(key), false);
++  assert.equal(orphanRep.flaggedKeys.includes(unrefPendingKey), false, 'Clé gérée par outbox active protégée contre double traitement');
++  assert.equal(fs.existsSync(diskTarget), true);
++
++  // Clean up test outbox item
++  await runStorageOutboxWorker({ db, operationIds: [pendingOutbox.operation.id] });
++});
++
++test('7 & 8. Idempotence, déduplication et concurrence multi-workers SQLite sans double traitement', async () => {
++  const db = getDb();
++
++  // Deduplication of active operation + idempotent deletion of already-absent file
++  const missingKey = buildDocumentStorageKey('case-idem', 'doc-idem', 'absent.pdf');
++  const firstEnq = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: missingKey,
++  });
++  const dupEnq = await enqueueStorageOperation(db, {
++    operationType: 'DELETE_OBJECT',
++    backend: 'local-encrypted',
++    storageKey: missingKey,
++  });
++  assert.ok(firstEnq && dupEnq);
++  assert.equal(firstEnq.deduplicated, false);
++  assert.equal(dupEnq.deduplicated, true);
++  assert.equal(dupEnq.operation.id, firstEnq.operation.id);
++
++  const repIdem1 = await runStorageOutboxWorker({ db, operationIds: [firstEnq.operation.id] });
++  assert.equal(repIdem1.completed, 1);
++  const repIdem2 = await runStorageOutboxWorker({ db, operationIds: [firstEnq.operation.id] });
++  assert.equal(repIdem2.claimed, 0);
++
++  // Two concurrent workers against SQLite -> zero double execution across 6 files
++  const batchKeys: string[] = [];
++  const batchIds: string[] = [];
++  for (let i = 0; i < 6; i += 1) {
++    const k = buildDocumentStorageKey('case-conc', `doc-conc-${i}`, `conc_${i}.pdf`);
++    await putEncryptedObject(k, Buffer.from(`conc-${i}`), { caseId: 'case-conc', documentId: `doc-conc-${i}` });
++    const enq = await enqueueStorageOperation(db, {
++      operationType: 'DELETE_OBJECT',
++      backend: 'local-encrypted',
++      storageKey: k,
++    });
++    assert.ok(enq);
++    batchKeys.push(k);
++    batchIds.push(enq.operation.id);
++  }
++
++  const execCounts = new Map<string, number>();
++  const concurrentDelete = async (backend: string, k: string) => {
++    execCounts.set(k, (execCounts.get(k) ?? 0) + 1);
++    await new Promise((r) => setTimeout(r, 15));
++    await deleteStoredObject(backend, k);
++  };
++
++  const [w1, w2] = await Promise.all([
++    runStorageOutboxWorker({ db, workerId: 'sqlite-w1', batchSize: 2, maxBatches: 5, operationIds: batchIds, deleteFn: concurrentDelete }),
++    runStorageOutboxWorker({ db, workerId: 'sqlite-w2', batchSize: 2, maxBatches: 5, operationIds: batchIds, deleteFn: concurrentDelete }),
++  ]);
++
++  assert.equal(w1.completed + w2.completed, 6);
++  assert.equal(w1.lockLost + w2.lockLost, 0);
++  for (const k of batchKeys) {
++    assert.equal(execCounts.get(k), 1);
++  }
++});
++
++test('9. Routes admin outbox + contrat SQL PostgreSQL FOR UPDATE SKIP LOCKED + DB dédiée isolée', async () => {
++  // Non-admin rejected with 403
++  const userReg = await apiJson('POST', '/api/v1/users/register', {
++    email: `nonadmin-${crypto.randomUUID().slice(0, 6)}@exemple.gp`,
++    password: 'PatrimoineVault#2026!99',
++    fullName: 'Citoyen Standard',
++    territory: 'Guadeloupe',
++    consentAccepted: true,
++  });
++  assert.equal(userReg.status, 201);
++  const nonAdminToken = String(userReg.data.token);
++  const forbiddenList = await apiJson('GET', '/api/v1/admin/storage/operations', undefined, nonAdminToken);
++  assert.equal(forbiddenList.status, 403);
++  const forbiddenRun = await apiJson('POST', '/api/v1/admin/storage/process-outbox', {}, nonAdminToken);
++  assert.equal(forbiddenRun.status, 403);
++
++  // Admin can inspect and trigger outbox worker
++  const adminLogin = await apiJson('POST', '/api/v1/users/login', {
++    email: 'ops@m432hz.io',
++    password: 'DemoPatrimoine2026!',
++  });
++  assert.equal(adminLogin.status, 200);
++  const adminToken = String(adminLogin.data.token);
++
++  const opsList = await apiJson('GET', '/api/v1/admin/storage/operations?limit=10', undefined, adminToken);
++  assert.equal(opsList.status, 200);
++  assert.ok(opsList.data.counts);
++
++  const triggerRes = await apiJson('POST', '/api/v1/admin/storage/process-outbox', { dryRun: true }, adminToken);
++  assert.equal(triggerRes.status, 200);
++  assert.equal((triggerRes.data.report as Record<string, unknown>).dryRun, true);
++
++  // Verify PostgreSQL FOR UPDATE SKIP LOCKED SQL generation contract
++  const recordedSql: string[] = [];
++  const fakePgTx: DbClient = {
++    dialect: 'postgres',
++    async queryAll<T>(sql: string) {
++      recordedSql.push(translatePlaceholdersToPg(sql));
++      return [] as T[];
++    },
++    async queryOne<T>() {
++      return null as T | null;
++    },
++    async execute() {
++      return { rowCount: 0 };
++    },
++    async execRaw() {},
++    async transaction<T>(fn: (tx: DbClient) => Promise<T>) {
++      return fn(fakePgTx);
++    },
++  };
++
++  await claimStorageOperationsBatch(fakePgTx, {
++    workerId: 'pg-contract-worker',
++    batchSize: 5,
++    now: new Date(),
++  });
++  assert.equal(recordedSql.length, 1);
++  assert.match(recordedSql[0], /FOR UPDATE SKIP LOCKED/i);
++  assert.match(recordedSql[0], /RETURNING storage_operations\.\*/i);
++  assert.match(recordedSql[0], /\$1/);
++  assert.match(recordedSql[0], /\$5/);
++
++  // Verify isolated SQLite DB lifecycle + migration 006 up/down via standalone adapter
++  const isoPath = path.join(TEST_ROOT, 'isolated-worker.db');
++  const isoDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: isoPath });
++  setDbAdapterForTesting(isoDb);
++  try {
++    await initDatabaseSchema(isoDb);
++    const key = buildDocumentStorageKey('case-iso', 'doc-iso', 'iso.pdf');
++    await enqueueStorageOperation(isoDb, {
++      operationType: 'DELETE_OBJECT',
++      backend: 'local-encrypted',
++      storageKey: key,
++    });
++    const rep = await runStorageOutboxWorker({ db: isoDb, dryRun: true });
++    assert.equal(rep.pendingInspectCount, 1);
++  } finally {
++    setDbAdapterForTesting(null);
++    await isoDb.close();
++  }
++});
+diff --git a/docs/security/STORAGE_OUTBOX_OPERATIONS.md b/docs/security/STORAGE_OUTBOX_OPERATIONS.md
+new file mode 100644
+index 0000000..a58dde1
+--- /dev/null
++++ b/docs/security/STORAGE_OUTBOX_OPERATIONS.md
+@@ -0,0 +1,71 @@
++# Storage Object Lifecycle Outbox — Exploitation & Déploiement
++
++Ce document décrit l'architecture de l'outbox durable `storage_operations`, les scénarios de panne couverts, l'exécution manuelle/automatisée du worker et le déploiement séparé de la tâche planifiée (hors processus HTTP principal).
++
++## 1. Architecture et garantie de cohérence
++
++- **Table `storage_operations`** (migration `006_lot_storage_outbox`):
++  - Journalise de façon transactionnelle toute opération physique différée ou compensatoire (`DELETE_OBJECT`, `COMPENSATE_UPLOAD_DELETE`, `MIGRATION_DELETE_SOURCE`).
++  - Statuts : `PENDING` -> `PROCESSING` -> `COMPLETED` | `FAILED`.
++  - Déduplication active via l'index partiel unique `uq_storage_ops_active_target` sur `(operation_type, backend, storage_key)` pour `status IN ('PENDING', 'PROCESSING')`.
++- **Séparation stricte SQL / réseau S3** :
++  - Aucun appel S3/disque n'est effectué à l'intérieur d'une transaction SQL.
++  - Lors d'un effacement RGPD, la mutation utilisateur/documents et l'insertion `DELETE_OBJECT` (couvrant `documents` et `document_versions`) sont validées dans une **unique transaction SQL**.
++  - Un flush opportuniste est ensuite exécuté hors transaction ; en cas d'indisponibilité stockage, l'opération reste en `PENDING` avec backoff exponentiel et l'API retourne `202` (`logicalErasureCompleted: true`, `physicalDeletionStatus: 'PENDING' | 'FAILED'`), sans jamais déclarer à tort la suppression physique achevée.
++- **Protection des objets référencés** :
++  - Avant toute suppression physique, le worker et `compensateUploadedObject` vérifient `isStorageKeyReferenced(db, storageKey)` sur `documents` et `document_versions` (`deleted_at IS NULL OR retention_until IS NOT NULL`).
++  - `server/orphanCleanup.ts` reste actif en deuxième ligne de défense (délai de grâce 24h par défaut) et exclut les clés en cours de traitement par `storage_operations`.
++- **Concurrence multi-workers et reprise après crash** :
++  - PostgreSQL : verrouillage atomique `SELECT ... FOR UPDATE SKIP LOCKED` dans `WITH cte ... UPDATE ... RETURNING`.
++  - SQLite : mutex transactionnel applicatif + `BEGIN IMMEDIATE`.
++  - Reprise de crash (`SIGKILL`) : tout verrou `PROCESSING` expiré (`locked_at <= now - STORAGE_OUTBOX_LOCK_TIMEOUT_MS`) est réclamé vers `PENDING` (ou `FAILED` si `attempts >= max_attempts`).
++- **Rédaction des erreurs** :
++  - `redactStorageErrorMessage` neutralise URLs PostgreSQL (`postgres://...`), URLs présignées/query strings (`X-Amz-*`), credentials (`SCW*`, `AKIA*`, `ASIA*`), tokens Bearer, clés PEM et secrets configurés avant persistance dans `last_error` et dans `audit_logs`.
++
++## 2. Variables d'environnement du worker
++
++```env
++STORAGE_OUTBOX_BATCH_SIZE=25
++STORAGE_OUTBOX_MAX_ATTEMPTS=8
++STORAGE_OUTBOX_BASE_BACKOFF_MS=15000
++STORAGE_OUTBOX_MAX_BACKOFF_MS=3600000
++STORAGE_OUTBOX_LOCK_TIMEOUT_MS=300000
++```
++
++## 3. Exécution du worker (manuel / CI / production)
++
++```bash
++# Développement (un cycle puis arrêt)
++npm run worker:storage-outbox -- --once --json
++
++# Inspection sans écriture ni suppression
++npm run worker:storage-outbox -- --once --dry-run --json
++
++# Production après npm run build (aucune dépendance dev tsx)
++npm run worker:storage-outbox:prod -- --once --batch-size=50 --max-batches=10 --json
++
++# Mode démon supervisé (SIGINT/SIGTERM propre)
++npm run worker:storage-outbox:prod -- --loop --interval-ms=30000
++```
++
++Déclenchement administratif HTTP (rôle `admin` requis) :
++- `GET /api/v1/admin/storage/operations?status=PENDING&limit=50`
++- `POST /api/v1/admin/storage/process-outbox` (body optionnel : `{ "batchSize": 25, "maxBatches": 10, "dryRun": false }`)
++
++## 4. Procédure de déploiement séparée (hors serveur web)
++
++Le dépôt ne dispose d'aucun ordonnanceur intégré dans le processus web (et n'utilise pas de `setInterval` en mémoire comme garantie de reprise). Pour la reprise asynchrone continue :
++
++### Option A — Cloud Run Job + Cloud Scheduler (recommandée avec l'image Docker actuelle)
++
++1. Construire et pousser l'image applicative existante (`Dockerfile` inclut `dist-server/scripts/process-storage-outbox.mjs`).
++2. Créer un Cloud Run Job dédié exécutant :
++   `node dist-server/scripts/process-storage-outbox.mjs --once --batch-size=50 --max-batches=20 --json`
++   avec les mêmes secrets (`DATABASE_URL`, `STORAGE_BACKEND`, `S3_*`, `SESSION_SECRET`, `DOC_ENCRYPTION_MASTER_KEY`) et un service account à moindres privilèges.
++3. Planifier l'exécution via Cloud Scheduler toutes les 5 minutes (`*/5 * * * *`) sur l'API Cloud Run Jobs `:run`.
++4. Optionnel : planifier un second Cloud Run Job quotidien pour `node dist-server/scripts/cleanup-orphans.mjs` en deuxième ligne de défense.
++
++### Option B — Netlify Scheduled Function (si hébergé exclusivement sur Netlify)
++
++1. Exposer une fonction planifiée dédiée (ex. `netlify/functions/storage-outbox-cron.ts`, `schedule: "*/5 * * * *"`) important `runStorageOutboxWorker` + `verifyDatabaseSchemaReady`.
++2. Conserver un timeout court (`batchSize: 25`, `maxBatches: 3`) compatible avec le plafond d'exécution des fonctions serverless.
+diff --git a/server/config.ts b/server/config.ts
+index e14d7ce..4231eb7 100644
+--- a/server/config.ts
++++ b/server/config.ts
+@@ -872,3 +872,55 @@
+     'Article 17(3)(b) et (e) du RGPD — obligation légale et constatation, exercice ou défense de droits en justice (dossiers déjà transmis à un officier public ou notaire).';
+   return { legalHoldYears, legalHoldBasis };
+ }
++
++export interface StorageOutboxConfig {
++  batchSize: number;
++  maxAttempts: number;
++  baseBackoffMs: number;
++  maxBackoffMs: number;
++  lockTimeoutMs: number;
++}
++
++export function getStorageOutboxConfig(): StorageOutboxConfig {
++  return {
++    batchSize: Math.min(200, parsePositiveIntEnv(process.env.STORAGE_OUTBOX_BATCH_SIZE, 25, 1)),
++    maxAttempts: Math.min(50, parsePositiveIntEnv(process.env.STORAGE_OUTBOX_MAX_ATTEMPTS, 5, 1)),
++    baseBackoffMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_BASE_BACKOFF_MS, 1000, 50),
++    maxBackoffMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_MAX_BACKOFF_MS, 300000, 500),
++    lockTimeoutMs: parsePositiveIntEnv(process.env.STORAGE_OUTBOX_LOCK_TIMEOUT_MS, 60000, 1000),
++  };
++}
++
++export function redactStorageErrorMessage(err: unknown, extraSecrets: Array<string | undefined> = []): string {
++  const rawMsg = err instanceof Error ? err.message : String(err || 'Erreur stockage inconnue');
++  let sanitized = rawMsg
++    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[REDACTED]')
++    .replace(/([?&](?:X-Amz-Credential|X-Amz-Signature|X-Amz-Security-Token|AWSAccessKeyId|Signature|token|secret|password|key)=)[^&\s'"]+/gi, '$1[REDACTED]')
++    .replace(/(https?:\/\/)([^/\s:@]+):([^@\s/]+)@/gi, '$1[REDACTED]:[REDACTED]@')
++    .replace(/(SCW[A-Z0-9]{10,}|AKIA[A-Z0-9]{10,}|ASIA[A-Z0-9]{10,})/g, '[REDACTED_KEY]')
++    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]')
++    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
++
++  const secretsToScrub = [
++    ...extraSecrets,
++    process.env.S3_ACCESS_KEY_ID,
++    process.env.S3_SECRET_ACCESS_KEY,
++    process.env.DATABASE_URL,
++    process.env.MIGRATION_DATABASE_URL,
++    process.env.TEST_DATABASE_URL,
++    process.env.SESSION_SECRET,
++    process.env.DOC_ENCRYPTION_MASTER_KEY,
++    process.env.GEMINI_API_KEY,
++  ];
++
++  for (const secret of secretsToScrub) {
++    if (!secret) continue;
++    const trimmed = secret.trim();
++    if (trimmed.length >= 6 && sanitized.includes(trimmed)) {
++      sanitized = sanitized.split(trimmed).join('[REDACTED]');
++    }
++  }
++
++  return sanitized.slice(0, 500);
++}
++
+diff --git a/server/storage.ts b/server/storage.ts
+index ab13553..99bfef2 100644
+--- a/server/storage.ts
++++ b/server/storage.ts
+@@ -10,7 +10,7 @@
+   S3Client,
+ } from '@aws-sdk/client-s3';
+ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+-import { getStorageConfig, type StorageConfig } from './config';
++import { getStorageConfig, redactStorageErrorMessage, type StorageConfig } from './config';
+ 
+ export interface StoredObjectRef {
+   backend: 's3' | 'local-encrypted';
+@@ -18,11 +18,8 @@
+ }
+ 
+ function sanitizeStorageError(action: string, key: string, err: unknown, cfg?: StorageConfig): Error {
+-  let msg = err instanceof Error ? err.message : String(err);
+-  for (const s of [cfg?.s3AccessKeyId, cfg?.s3SecretAccessKey]) {
+-    if (s && s.length >= 4) msg = msg.split(s).join('[REDACTED]');
+-  }
+-  return new Error(`Erreur stockage objet (${action} / ${key}) : ${msg}`);
++  const redacted = redactStorageErrorMessage(err, [cfg?.s3AccessKeyId, cfg?.s3SecretAccessKey]);
++  return new Error(`Erreur stockage objet (${action} / ${key}) : ${redacted}`);
+ }
+ 
+ function buildS3Client(cfg: StorageConfig): S3Client {
+@@ -236,7 +233,7 @@
+       return {
+         backend: 's3',
+         ok: false,
+-        detail: err instanceof Error ? err.message : 'Bucket S3 inaccessible',
++        detail: redactStorageErrorMessage(err, [cfg.s3AccessKeyId, cfg.s3SecretAccessKey]) || 'Bucket S3 inaccessible',
+       };
+     }
+   }
+diff --git a/server/routes.ts b/server/routes.ts
+index f969b3d..867da45 100644
+--- a/server/routes.ts
++++ b/server/routes.ts
+@@ -14,7 +14,11 @@
+ import { finalizeAiQuotaReservation, releaseAiQuotaReservation, reserveAiQuotaSlot } from './aiQuota';
+ import { AntivirusUnavailableError, pingClamav, scanBufferWithClamav } from './antivirus';
+ import { authorizeCaseAccess, getFacilitatorScope, KNOWN_USER_ROLES } from './authz';
+-import { getRgpdRetentionConfig, isDemoAuthEnabled } from './config';
++import {
++  getRgpdRetentionConfig,
++  isDemoAuthEnabled,
++  redactStorageErrorMessage,
++} from './config';
+ import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
+ import { getDb } from './db';
+ import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
+@@ -49,11 +53,19 @@
+ import {
+   buildDocumentStorageKey,
+   checkStorageHealth,
+-  deleteStoredObject,
+   generatePresignedDownloadUrl,
+   getEncryptedObject,
+   putEncryptedObject,
+ } from './storage';
++import {
++  compensateUploadedObject,
++  enqueueStorageOperations,
++  listStorageOperationsSummary,
++  runStorageOutboxWorker,
++  summarizeStorageOperationsByIds,
++  type EnqueueStorageOperationInput,
++  type StorageOperationStatus,
++} from './storageOutbox';
+ 
+ const upload = multer({
+   storage: multer.memoryStorage(),
+@@ -612,44 +624,120 @@
+       const now = new Date();
+       const nowIso = now.toISOString();
+ 
+-      const transmittedCases = await db.queryAll<{ id: string; reference: string }>(
+-        `SELECT DISTINCT c.id, c.reference
+-         FROM cases c
+-         JOIN transmissions t ON t.case_id = c.id
+-         WHERE c.owner_user_id = ?`,
+-        [userId]
+-      );
+-
+-      const transmittedCaseIds = new Set(transmittedCases.map((c) => c.id));
+-      const allOwnedCases = await db.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [userId]);
+-      const draftCaseIds = allOwnedCases.filter((c) => !transmittedCaseIds.has(c.id)).map((c) => c.id);
+-
+-      // Gather documents from draft (non-transmitted) cases for physical storage deletion
+-      const docsToDelete: { id: string; storage_backend: string; storage_key: string | null; storage_path: string }[] = [];
+-      for (const cid of draftCaseIds) {
+-        const docs = await db.queryAll<{
+-          id: string;
+-          storage_backend: string;
+-          storage_key: string | null;
+-          storage_path: string;
+-        }>('SELECT id, storage_backend, storage_key, storage_path FROM documents WHERE case_id = ? AND deleted_at IS NULL', [
+-          cid,
+-        ]);
+-        docsToDelete.push(...docs);
+-      }
+-
+       const retentionCfg = getRgpdRetentionConfig();
+       const retentionUntilIso = new Date(
+         now.getTime() + retentionCfg.legalHoldYears * 365 * 24 * 3600 * 1000
+       ).toISOString();
+       const anonymizedEmail = `anonymized+${userId.replace(/[^a-zA-Z0-9_-]/g, '')}@rgpd.local`;
+-
+-      if (transmittedCases.length > 0) {
+-        const holdReason = `Conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) : dossier(s) transmis au professionnel (${transmittedCases
+-          .map((c) => c.reference)
+-          .join(', ')}).`;
+-
+-        await db.transaction(async (tx) => {
++      const rgpdRequestId = `rgpd-${crypto.randomUUID().slice(0, 8)}`;
++
++      const txOutcome = await db.transaction(async (tx) => {
++        const transmittedCases = await tx.queryAll<{ id: string; reference: string }>(
++          `SELECT DISTINCT c.id, c.reference
++           FROM cases c
++           JOIN transmissions t ON t.case_id = c.id
++           WHERE c.owner_user_id = ?`,
++          [userId]
++        );
++
++        const transmittedCaseIds = new Set(transmittedCases.map((c) => c.id));
++        const allOwnedCases = await tx.queryAll<{ id: string }>('SELECT id FROM cases WHERE owner_user_id = ?', [userId]);
++        const draftCaseIds = allOwnedCases.filter((c) => !transmittedCaseIds.has(c.id)).map((c) => c.id);
++
++        const docsToDelete: Array<{
++          id: string;
++          case_id: string;
++          storage_backend: string;
++          storage_key: string | null;
++          storage_path: string;
++        }> = [];
++        for (const cid of draftCaseIds) {
++          const docs = await tx.queryAll<{
++            id: string;
++            case_id: string;
++            storage_backend: string;
++            storage_key: string | null;
++            storage_path: string;
++          }>(
++            'SELECT id, case_id, storage_backend, storage_key, storage_path FROM documents WHERE case_id = ? AND deleted_at IS NULL',
++            [cid]
++          );
++          docsToDelete.push(...docs);
++        }
++
++        // Collect all keys belonging to active/retained documents outside these draft docs (e.g. transmitted cases)
++        const protectedRows = await tx.queryAll<{ storage_key: string | null; storage_path: string | null }>(
++          `SELECT storage_key, storage_path
++           FROM documents
++           WHERE (deleted_at IS NULL OR retention_until IS NOT NULL)
++             AND case_id NOT IN (${draftCaseIds.length > 0 ? draftCaseIds.map(() => '?').join(', ') : "''"})`,
++          draftCaseIds
++        );
++        const protectedKeys = new Set<string>();
++        for (const row of protectedRows) {
++          if (row.storage_key) protectedKeys.add(String(row.storage_key));
++          if (row.storage_path) protectedKeys.add(String(row.storage_path));
++        }
++
++        // Soft-delete draft documents and update retained documents BEFORE collecting outbox targets
++        for (const d of docsToDelete) {
++          await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
++        }
++        for (const cid of transmittedCases.map((c) => c.id)) {
++          await tx.execute('UPDATE documents SET retention_until = ? WHERE case_id = ?', [retentionUntilIso, cid]);
++        }
++
++        const outboxInputs: EnqueueStorageOperationInput[] = [];
++        for (const d of docsToDelete) {
++          if (!d.storage_backend || d.storage_backend === 'seed') continue;
++          const primaryKey = d.storage_key || d.storage_path;
++          if (primaryKey && !protectedKeys.has(primaryKey)) {
++            outboxInputs.push({
++              operationType: 'DELETE_OBJECT',
++              backend: d.storage_backend,
++              storageKey: primaryKey,
++              documentId: d.id,
++              caseId: d.case_id,
++              rgpdRequestId,
++              reason: transmittedCases.length > 0 ? 'RGPD_ERASURE_DRAFT_DOCUMENTS' : 'RGPD_ERASURE_FULL',
++              now,
++            });
++          }
++
++          const versions = await tx.queryAll<{
++            storage_backend: string;
++            storage_key: string | null;
++            storage_path: string;
++          }>(
++            'SELECT storage_backend, storage_key, storage_path FROM document_versions WHERE document_id = ?',
++            [d.id]
++          );
++          for (const ver of versions) {
++            if (!ver.storage_backend || ver.storage_backend === 'seed') continue;
++            const verKey = ver.storage_key || ver.storage_path;
++            if (verKey && !protectedKeys.has(verKey)) {
++              outboxInputs.push({
++                operationType: 'DELETE_OBJECT',
++                backend: ver.storage_backend,
++                storageKey: verKey,
++                documentId: d.id,
++                caseId: d.case_id,
++                rgpdRequestId,
++                reason: transmittedCases.length > 0 ? 'RGPD_ERASURE_DRAFT_VERSION' : 'RGPD_ERASURE_VERSION',
++                now,
++              });
++            }
++          }
++        }
++
++        const queuedOps = await enqueueStorageOperations(tx, outboxInputs);
++        const initialPhysicalStatus = queuedOps.length === 0 ? 'COMPLETED' : 'PENDING';
++
++        if (transmittedCases.length > 0) {
++          const holdReason = `Conservation probatoire configurable (${retentionCfg.legalHoldYears} ans — ${retentionCfg.legalHoldBasis}) : dossier(s) transmis au professionnel (${transmittedCases
++            .map((c) => c.reference)
++            .join(', ')}).`;
++
+           await tx.execute(
+             `UPDATE users
+              SET email = ?, full_name = 'Utilisateur anonymisé (RGPD)', phone = NULL,
+@@ -658,23 +746,25 @@
+              WHERE id = ?`,
+             [anonymizedEmail, nowIso, retentionUntilIso, nowIso, userId]
+           );
+-          await tx.execute('UPDATE profiles SET city = NULL, notes = NULL, updated_at = ? WHERE user_id = ?', [nowIso, userId]);
+-          for (const d of docsToDelete) {
+-            await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
+-          }
+-          for (const cid of transmittedCases.map((c) => c.id)) {
+-            await tx.execute('UPDATE documents SET retention_until = ? WHERE case_id = ?', [retentionUntilIso, cid]);
+-          }
++          await tx.execute('UPDATE profiles SET city = NULL, notes = NULL, updated_at = ? WHERE user_id = ?', [
++            nowIso,
++            userId,
++          ]);
++
+           await tx.execute(
+             `INSERT INTO rgpd_requests (id, user_id, request_type, status, legal_hold_reason, details_json, requested_at, processed_at)
+              VALUES (?, ?, 'ERASURE', 'PARTIAL_LEGAL_HOLD', ?, ?, ?, ?)`,
+             [
+-              `rgpd-${crypto.randomUUID().slice(0, 8)}`,
++              rgpdRequestId,
+               userId,
+               holdReason,
+               JSON.stringify({
++                logicalErasureCompleted: true,
++                logicalErasureStatus: 'PARTIAL_LEGAL_HOLD',
++                physicalDeletionStatus: initialPhysicalStatus,
+                 retainedTransmittedCases: transmittedCases.map((c) => c.reference),
+                 deletedDraftDocuments: docsToDelete.length,
++                storageOperationIds: queuedOps.map((o) => o.id),
+                 legalHoldYears: retentionCfg.legalHoldYears,
+                 legalHoldBasis: retentionCfg.legalHoldBasis,
+                 retentionUntil: retentionUntilIso,
+@@ -683,46 +773,16 @@
+               nowIso,
+             ]
+           );
+-        });
+-
+-        for (const d of docsToDelete) {
+-          if (d.storage_backend && d.storage_backend !== 'seed') {
+-            await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
+-              console.error('Draft storage delete failed:', err)
+-            );
+-          }
++
++          return {
++            hasLegalHold: true,
++            holdReason,
++            transmittedCases,
++            docsToDeleteCount: docsToDelete.length,
++            queuedOps,
++          };
+         }
+ 
+-        await writeAuditLog({
+-          actorUserId: userId,
+-          actorRole: req.user!.role,
+-          action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
+-          resourceType: 'user',
+-          resourceId: userId,
+-          ipAddress: req.ip,
+-          details: {
+-            retainedCases: transmittedCases.map((c) => c.reference),
+-            legalHoldYears: retentionCfg.legalHoldYears,
+-            retentionUntil: retentionUntilIso,
+-          },
+-        });
+-
+-        res.json({
+-          status: 'PARTIAL_LEGAL_HOLD',
+-          legalHoldReason: holdReason,
+-          legalHoldYears: retentionCfg.legalHoldYears,
+-          legalHoldBasis: retentionCfg.legalHoldBasis,
+-          retentionUntil: retentionUntilIso,
+-          retainedCases: transmittedCases.map((c) => c.reference),
+-          deletedDraftDocuments: docsToDelete.length,
+-          message:
+-            'Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable.',
+-        });
+-        return;
+-      }
+-
+-      // Full erasure & anonymization when no transmitted dossiers exist
+-      await db.transaction(async (tx) => {
+         await tx.execute(
+           `UPDATE users
+            SET email = ?, full_name = 'Compte supprimé (RGPD)', phone = NULL,
+@@ -732,44 +792,178 @@
+           [anonymizedEmail, nowIso, nowIso, nowIso, userId]
+         );
+         await tx.execute('DELETE FROM profiles WHERE user_id = ?', [userId]);
+-        for (const d of docsToDelete) {
+-          await tx.execute('UPDATE documents SET deleted_at = ? WHERE id = ?', [nowIso, d.id]);
+-        }
+         await tx.execute(
+           `INSERT INTO rgpd_requests (id, user_id, request_type, status, details_json, requested_at, processed_at)
+            VALUES (?, ?, 'ERASURE', 'COMPLETED', ?, ?, ?)`,
+           [
+-            `rgpd-${crypto.randomUUID().slice(0, 8)}`,
++            rgpdRequestId,
+             userId,
+-            JSON.stringify({ deletedDocuments: docsToDelete.length }),
++            JSON.stringify({
++              logicalErasureCompleted: true,
++              logicalErasureStatus: 'COMPLETED',
++              physicalDeletionStatus: initialPhysicalStatus,
++              deletedDocuments: docsToDelete.length,
++              storageOperationIds: queuedOps.map((o) => o.id),
++            }),
+             nowIso,
+             nowIso,
+           ]
+         );
++
++        return {
++          hasLegalHold: false,
++          holdReason: undefined as string | undefined,
++          transmittedCases,
++          docsToDeleteCount: docsToDelete.length,
++          queuedOps,
++        };
+       });
+ 
+-      for (const d of docsToDelete) {
+-        if (d.storage_backend && d.storage_backend !== 'seed') {
+-          await deleteStoredObject(d.storage_backend, d.storage_key || d.storage_path).catch((err) =>
+-            console.error('User storage delete failed:', err)
+-          );
+-        }
++      const opIds = txOutcome.queuedOps.map((o) => o.id);
++      if (opIds.length > 0) {
++        // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
++        await runStorageOutboxWorker({
++          db,
++          operationIds: opIds,
++          actorUserId: userId,
++          maxBatches: 1,
++          batchSize: Math.max(25, opIds.length),
++        });
++      }
++
++      const physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
++      const physicalDeletionStatus = physicalSummary.status;
++      const logicalErasureStatus = txOutcome.hasLegalHold ? 'PARTIAL_LEGAL_HOLD' : 'COMPLETED';
++      const overallStatus = txOutcome.hasLegalHold
++        ? 'PARTIAL_LEGAL_HOLD'
++        : physicalDeletionStatus === 'COMPLETED'
++        ? 'COMPLETED'
++        : physicalDeletionStatus === 'FAILED'
++        ? 'PHYSICAL_DELETION_FAILED'
++        : 'PENDING_STORAGE_DELETION';
++
++      if (opIds.length > 0) {
++        await db.execute(
++          `UPDATE rgpd_requests
++           SET status = ?,
++               details_json = ?,
++               processed_at = ?
++           WHERE id = ?`,
++          [
++            logicalErasureStatus,
++            JSON.stringify({
++              logicalErasureCompleted: true,
++              logicalErasureStatus,
++              physicalDeletionStatus,
++              retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
++              deletedDocuments: txOutcome.docsToDeleteCount,
++              storageOperationIds: opIds,
++              physicalDeletionCounts: {
++                total: physicalSummary.total,
++                completed: physicalSummary.completed,
++                pending: physicalSummary.pending,
++                failed: physicalSummary.failed,
++              },
++              ...(txOutcome.hasLegalHold
++                ? {
++                    legalHoldYears: retentionCfg.legalHoldYears,
++                    legalHoldBasis: retentionCfg.legalHoldBasis,
++                    retentionUntil: retentionUntilIso,
++                  }
++                : {}),
++            }),
++            new Date().toISOString(),
++            rgpdRequestId,
++          ]
++        );
+       }
+ 
+       await writeAuditLog({
+         actorUserId: userId,
+         actorRole: req.user!.role,
+-        action: 'RGPD_ERASURE_COMPLETED',
++        action: txOutcome.hasLegalHold
++          ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
++          : physicalDeletionStatus === 'COMPLETED'
++          ? 'RGPD_ERASURE_COMPLETED'
++          : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
+         resourceType: 'user',
+         resourceId: userId,
+         ipAddress: req.ip,
+-        details: { deletedDocuments: docsToDelete.length },
++        details: {
++          rgpdRequestId,
++          logicalErasureStatus,
++          physicalDeletionStatus,
++          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
++          deletedDocuments: txOutcome.docsToDeleteCount,
++          storageOperationIds: opIds,
++          physicalCounts: {
++            total: physicalSummary.total,
++            completed: physicalSummary.completed,
++            pending: physicalSummary.pending,
++            failed: physicalSummary.failed,
++          },
++          ...(txOutcome.hasLegalHold
++            ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
++            : {}),
++        },
+       });
+ 
+-      res.json({
+-        status: 'COMPLETED',
+-        deletedDocuments: docsToDelete.length,
+-        message: 'Compte supprimé/anonymisé, pièces brouillons effacées du stockage et session révoquée.',
++      const httpStatus = physicalDeletionStatus === 'COMPLETED' ? 200 : 202;
++      if (txOutcome.hasLegalHold) {
++        const msgSuffix =
++          physicalDeletionStatus === 'COMPLETED'
++            ? 'Les pièces brouillons ont été effacées du stockage.'
++            : physicalDeletionStatus === 'FAILED'
++            ? 'La suppression physique des pièces brouillons est en échec et placée en reprise technique.'
++            : 'La suppression physique des pièces brouillons est planifiée dans la file de traitement.';
++        res.status(httpStatus).json({
++          status: overallStatus,
++          rgpdRequestId,
++          logicalErasureCompleted: true,
++          logicalErasureStatus,
++          physicalDeletionStatus,
++          physicalDeletion: {
++            status: physicalDeletionStatus,
++            total: physicalSummary.total,
++            completed: physicalSummary.completed,
++            pending: physicalSummary.pending,
++            failed: physicalSummary.failed,
++            operationIds: opIds,
++          },
++          legalHoldReason: txOutcome.holdReason,
++          legalHoldYears: retentionCfg.legalHoldYears,
++          legalHoldBasis: retentionCfg.legalHoldBasis,
++          retentionUntil: retentionUntilIso,
++          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
++          deletedDraftDocuments: txOutcome.docsToDeleteCount,
++          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}`,
++        });
++        return;
++      }
++
++      const fullMsg =
++        physicalDeletionStatus === 'COMPLETED'
++          ? 'Compte supprimé/anonymisé, pièces brouillons effacées du stockage et session révoquée.'
++          : physicalDeletionStatus === 'FAILED'
++          ? 'Effacement logique et révocation de session effectués. La suppression physique dans le stockage a échoué et reste suivie pour intervention.'
++          : 'Effacement logique et révocation de session effectués. La suppression physique dans le stockage est en attente de reprise asynchrone.';
++
++      res.status(httpStatus).json({
++        status: overallStatus,
++        rgpdRequestId,
++        logicalErasureCompleted: true,
++        logicalErasureStatus,
++        physicalDeletionStatus,
++        physicalDeletion: {
++          status: physicalDeletionStatus,
++          total: physicalSummary.total,
++          completed: physicalSummary.completed,
++          pending: physicalSummary.pending,
++          failed: physicalSummary.failed,
++          operationIds: opIds,
++        },
++        deletedDocuments: txOutcome.docsToDeleteCount,
++        message: fullMsg,
+       });
+     } catch (err) {
+       console.error('RGPD erasure error:', err);
+@@ -884,8 +1078,10 @@
+     async (req: AuthenticatedRequest, res) => {
+       let storedObject: { backend: string; key: string } | null = null;
+       let reservedQuotaId: string | undefined;
++      let docId: string | undefined;
++      let caseId = '';
+       try {
+-        const caseId = String(req.body?.caseId || '');
++        caseId = String(req.body?.caseId || '');
+         const requirementId = req.body?.requirementId ? String(req.body.requirementId).trim() : null;
+         const file = req.file;
+ 
+@@ -991,18 +1187,7 @@
+         }
+         reservedQuotaId = quota.reservationId;
+ 
+-        // 3. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE
+-        const docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
+-        const storageKey = buildDocumentStorageKey(caseId, docId, file.originalname);
+-        const envelope = encryptDocumentBuffer(file.buffer, { caseId, documentId: docId });
+-        storedObject = await putEncryptedObject(storageKey, envelope.ciphertext, {
+-          caseId,
+-          documentId: docId,
+-          sha256: envelope.sha256,
+-          keyId: envelope.keyId,
+-        });
+-
+-        // 4. AI ANALYSIS
++        // 3. AI ANALYSIS BEFORE PHYSICAL OBJECT UPLOAD (avoids writing unlinked objects on AI failure)
+         const existingDocNames = detail.documents.map((d) => d.fileName);
+         const aiResult = await analyzeUploadedDocument({
+           fileBuffer: file.buffer,
+@@ -1021,6 +1206,17 @@
+           });
+           reservedQuotaId = undefined;
+         }
++
++        // 4. ENVELOPE ENCRYPTION (AES-256-GCM) & PRIVATE OBJECT STORAGE (strictly outside SQL tx)
++        docId = `doc-${crypto.randomUUID().slice(0, 8)}`;
++        const storageKey = buildDocumentStorageKey(caseId, docId, file.originalname);
++        const envelope = encryptDocumentBuffer(file.buffer, { caseId, documentId: docId });
++        storedObject = await putEncryptedObject(storageKey, envelope.ciphertext, {
++          caseId,
++          documentId: docId,
++          sha256: envelope.sha256,
++          keyId: envelope.keyId,
++        });
+ 
+         const validationState = aiResult.hasException ? 'EXCEPTION_REVIEW' : 'AI_PROPOSED';
+         const now = new Date().toISOString();
+@@ -1152,24 +1348,26 @@
+           );
+ 
+           await recomputeCaseMetrics(caseId, tx);
++
++          await writeAuditLog({
++            actorUserId: req.user!.id,
++            actorRole: req.user!.role,
++            action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
++            resourceType: 'document',
++            resourceId: docId,
++            ipAddress: req.ip,
++            details: {
++              aiEngineUsed: aiResult.aiEngineUsed,
++              hasException: aiResult.hasException,
++              storageBackend: storedObject!.backend,
++              scanEngine: scanResult.engine,
++              encryptionKeyId: envelope.keyId,
++            },
++            client: tx,
++          });
+         });
+ 
+         const updatedCase = await getCaseDetail(caseId);
+-        await writeAuditLog({
+-          actorUserId: req.user!.id,
+-          actorRole: req.user!.role,
+-          action: 'DOCUMENT_UPLOADED_AND_ANALYZED',
+-          resourceType: 'document',
+-          resourceId: docId,
+-          ipAddress: req.ip,
+-          details: {
+-            aiEngineUsed: aiResult.aiEngineUsed,
+-            hasException: aiResult.hasException,
+-            storageBackend: storedObject.backend,
+-            scanEngine: scanResult.engine,
+-            encryptionKeyId: envelope.keyId,
+-          },
+-        });
+ 
+         res.status(201).json({
+           case: updatedCase,
+@@ -1183,10 +1381,18 @@
+           await releaseAiQuotaReservation(reservedQuotaId).catch(() => undefined);
+         }
+         if (storedObject) {
+-          await deleteStoredObject(storedObject.backend, storedObject.key).catch(() => undefined);
++          await compensateUploadedObject({
++            db: getDb(),
++            backend: storedObject.backend,
++            key: storedObject.key,
++            caseId: caseId || null,
++            documentId: docId ?? null,
++            reason: 'UPLOAD_FAILED_AFTER_PUT',
++            actorUserId: req.user?.id ?? null,
++          }).catch((compErr) => console.error('Upload compensation failed:', redactStorageErrorMessage(compErr)));
+         }
+-        console.error('Upload error:', err);
+-        res.status(500).json({ error: err instanceof Error ? err.message : "Erreur lors de l'analyse du document." });
++        console.error('Upload error:', redactStorageErrorMessage(err));
++        res.status(500).json({ error: redactStorageErrorMessage(err) || "Erreur lors de l'analyse du document." });
+       }
+     }
+   );
+@@ -2247,6 +2453,33 @@
+     res.json({ report });
+   });
+ 
++  router.get('/admin/storage/operations', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
++    const rawStatus = req.query.status ? String(req.query.status).toUpperCase() : undefined;
++    if (rawStatus && !['PENDING', 'PROCESSING', 'COMPLETED', 'FAILED'].includes(rawStatus)) {
++      res.status(400).json({ error: 'Statut outbox invalide (PENDING, PROCESSING, COMPLETED, FAILED).' });
++      return;
++    }
++    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
++    const summary = await listStorageOperationsSummary(getDb(), {
++      status: rawStatus as StorageOperationStatus | undefined,
++      limit: Number.isFinite(rawLimit) ? rawLimit : undefined,
++    });
++    res.json(summary);
++  });
++
++  router.post('/admin/storage/process-outbox', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
++    const body = req.body ?? {};
++    const report = await runStorageOutboxWorker({
++      db: getDb(),
++      batchSize: body.batchSize !== undefined ? Number(body.batchSize) : undefined,
++      maxBatches: body.maxBatches !== undefined ? Number(body.maxBatches) : undefined,
++      dryRun: Boolean(body.dryRun),
++      operationIds: Array.isArray(body.operationIds) ? body.operationIds.map(String) : undefined,
++      actorUserId: req.user!.id,
++    });
++    res.json({ report });
++  });
++
+   router.get('/partners/internal-console', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+     const db = getDb();
+     const [remunConfig, financialEvents, allocations, partnerships, auditLogs, proAccounts, aiUsageSummary] = await Promise.all([
+diff --git a/server/orphanCleanup.ts b/server/orphanCleanup.ts
+index 7448383..f2e56df 100644
+--- a/server/orphanCleanup.ts
++++ b/server/orphanCleanup.ts
+@@ -5,6 +5,7 @@
+ import { getDb } from './db';
+ import { writeAuditLog } from './security';
+ import { deleteStoredObject, listStoredObjects } from './storage';
++import { isStorageKeyReferenced } from './storageOutbox';
+ 
+ export interface OrphanCleanupReport {
+   scannedObjects: number;
+@@ -40,6 +41,11 @@
+      WHERE d.deleted_at IS NULL OR d.retention_until IS NOT NULL`
+   );
+ 
++  // Also protect keys currently owned by active outbox operations so orphan cleanup never races outbox retries
++  const activeOutboxRows = await db.queryAll<{ storage_key: string }>(
++    "SELECT storage_key FROM storage_operations WHERE status IN ('PENDING', 'PROCESSING')"
++  );
++
+   const referencedKeys = new Set<string>();
+   const referencedAbsPaths = new Set<string>();
+ 
+@@ -50,6 +56,17 @@
+     if (row.storage_path) {
+       referencedKeys.add(String(row.storage_path));
+       referencedAbsPaths.add(path.resolve(String(row.storage_path)));
++    }
++  }
++
++  const outboxProtectedKeys = new Set<string>();
++  const outboxProtectedAbsPaths = new Set<string>();
++  for (const row of activeOutboxRows) {
++    if (row.storage_key) {
++      outboxProtectedKeys.add(String(row.storage_key));
++      if (path.isAbsolute(row.storage_key)) {
++        outboxProtectedAbsPaths.add(path.resolve(String(row.storage_key)));
++      }
+     }
+   }
+ 
+@@ -101,6 +118,13 @@
+         await db.execute("UPDATE orphan_file_candidates SET status = 'RESTORED' WHERE id = ?", [prevPending.id]);
+         restoredReferences += 1;
+       }
++      continue;
++    }
++
++    const handledByOutbox = isLegacyAbs
++      ? outboxProtectedAbsPaths.has(path.resolve(obj.key)) || outboxProtectedKeys.has(obj.key)
++      : outboxProtectedKeys.has(obj.key);
++    if (handledByOutbox) {
+       continue;
+     }
+ 
+@@ -130,12 +154,22 @@
+   ]);
+ 
+   for (const cand of expiredCandidates) {
+-    const stillReferenced = referencedKeys.has(cand.storage_key) || referencedAbsPaths.has(path.resolve(cand.storage_key));
++    const stillReferenced =
++      referencedKeys.has(cand.storage_key) ||
++      referencedAbsPaths.has(path.resolve(cand.storage_key)) ||
++      (await isStorageKeyReferenced(db, cand.storage_key));
+     if (stillReferenced) {
+       if (!dryRun) {
+         await db.execute("UPDATE orphan_file_candidates SET status = 'RESTORED' WHERE id = ?", [cand.id]);
+         restoredReferences += 1;
+       }
++      continue;
++    }
++
++    const handledByOutbox =
++      outboxProtectedKeys.has(cand.storage_key) ||
++      outboxProtectedAbsPaths.has(path.resolve(cand.storage_key));
++    if (handledByOutbox) {
+       continue;
+     }
+ 
+diff --git a/scripts/migrate-uploads-to-s3.ts b/scripts/migrate-uploads-to-s3.ts
+index 61d5cc0..cad0b1f 100644
+--- a/scripts/migrate-uploads-to-s3.ts
++++ b/scripts/migrate-uploads-to-s3.ts
+@@ -6,6 +6,7 @@
+ import { decryptDocumentBuffer, encryptDocumentBuffer } from '../server/cryptoEnvelope';
+ import { createDbAdapter, type DbAdapter } from '../server/db';
+ import { buildDocumentStorageKey, getEncryptedObject, putEncryptedObject } from '../server/storage';
++import { compensateUploadedObject, enqueueStorageOperation } from '../server/storageOutbox';
+ 
+ export interface S3MigrationResult {
+   dryRun: boolean;
+@@ -109,57 +110,82 @@
+       cfg
+     );
+ 
+-    // Verify read-back from S3 & decrypt before updating DB
+-    const s3Ciphertext = await getEncryptedObject('s3', targetKey, cfg);
+-    const s3Decrypted = decryptDocumentBuffer(s3Ciphertext, {
+-      caseId: doc.case_id,
+-      documentId: doc.id,
+-      keyId: envelope.keyId,
+-      encryptedDek: envelope.encryptedDek,
+-      iv: envelope.iv,
+-      authTag: envelope.authTag,
+-    });
+-    const actualSha256 = crypto.createHash('sha256').update(s3Decrypted).digest('hex');
+-    if (actualSha256 !== expectedSha256) {
+-      throw new Error(`Échec de vérification SHA-256 après relecture S3 pour ${doc.id}. Source conservée.`);
+-    }
+-
+-    await db.transaction(async (tx) => {
+-      await tx.execute(
+-        `UPDATE documents
+-         SET storage_backend = 's3',
+-             storage_key = ?,
+-             storage_path = ?,
+-             sha256_hash = ?,
+-             encryption_alg = ?,
+-             encryption_key_id = ?,
+-             encrypted_dek = ?,
+-             encryption_iv = ?,
+-             encryption_auth_tag = ?
+-         WHERE id = ?`,
+-        [
+-          targetKey,
+-          targetKey,
+-          envelope.sha256,
+-          envelope.alg,
+-          envelope.keyId,
+-          envelope.encryptedDek,
+-          envelope.iv,
+-          envelope.authTag,
+-          doc.id,
+-        ]
+-      );
+-      await tx.execute(
+-        `UPDATE document_versions
+-         SET storage_backend = 's3', storage_key = ?, storage_path = ?, sha256_hash = ?, encryption_key_id = ?
+-         WHERE document_id = ?`,
+-        [targetKey, targetKey, envelope.sha256, envelope.keyId, doc.id]
+-      );
+-    });
++    // Read-back & decrypt from S3 and commit DB atomically; compensate uploaded S3 blob on failure
++    try {
++      const s3Ciphertext = await getEncryptedObject('s3', targetKey, cfg);
++      const s3Decrypted = decryptDocumentBuffer(s3Ciphertext, {
++        caseId: doc.case_id,
++        documentId: doc.id,
++        keyId: envelope.keyId,
++        encryptedDek: envelope.encryptedDek,
++        iv: envelope.iv,
++        authTag: envelope.authTag,
++      });
++      const actualSha256 = crypto.createHash('sha256').update(s3Decrypted).digest('hex');
++      if (actualSha256 !== expectedSha256) {
++        throw new Error(`Échec de vérification SHA-256 après relecture S3 pour ${doc.id}. Source conservée.`);
++      }
++
++      await db.transaction(async (tx) => {
++        await tx.execute(
++          `UPDATE documents
++           SET storage_backend = 's3',
++               storage_key = ?,
++               storage_path = ?,
++               sha256_hash = ?,
++               encryption_alg = ?,
++               encryption_key_id = ?,
++               encrypted_dek = ?,
++               encryption_iv = ?,
++               encryption_auth_tag = ?
++           WHERE id = ?`,
++          [
++            targetKey,
++            targetKey,
++            envelope.sha256,
++            envelope.alg,
++            envelope.keyId,
++            envelope.encryptedDek,
++            envelope.iv,
++            envelope.authTag,
++            doc.id,
++          ]
++        );
++        await tx.execute(
++          `UPDATE document_versions
++           SET storage_backend = 's3', storage_key = ?, storage_path = ?, sha256_hash = ?, encryption_key_id = ?
++           WHERE document_id = ?`,
++          [targetKey, targetKey, envelope.sha256, envelope.keyId, doc.id]
++        );
++      });
++    } catch (postUploadErr) {
++      await compensateUploadedObject({
++        db,
++        storageConfig: cfg,
++        backend: 's3',
++        key: targetKey,
++        caseId: doc.case_id,
++        documentId: doc.id,
++        reason: 'MIGRATION_S3_VERIFY_OR_DB_FAILED',
++      }).catch(() => undefined);
++      throw postUploadErr;
++    }
+ 
+     if (deleteSourceAfterVerify && fs.existsSync(localPath)) {
+-      fs.unlinkSync(localPath);
+-      deletedSources += 1;
++      try {
++        fs.unlinkSync(localPath);
++        deletedSources += 1;
++      } catch (unlinkErr) {
++        await enqueueStorageOperation(db, {
++          operationType: 'MIGRATION_DELETE_SOURCE',
++          backend: doc.storage_backend === 'local-encrypted' ? 'local-encrypted' : 'local',
++          storageKey: doc.storage_backend === 'local-encrypted' ? doc.storage_key || doc.storage_path : localPath,
++          documentId: doc.id,
++          caseId: doc.case_id,
++          reason: 'MIGRATION_SOURCE_UNLINK_FAILED',
++          lastError: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
++        });
++      }
+     }
+ 
+     migrated += 1;
+diff --git a/scripts/migrate-sqlite-to-pg.ts b/scripts/migrate-sqlite-to-pg.ts
+index d4736c6..d64d495 100644
+--- a/scripts/migrate-sqlite-to-pg.ts
++++ b/scripts/migrate-sqlite-to-pg.ts
+@@ -40,6 +40,7 @@
+   'transmission_attempts',
+   'sale_proof_history',
+   'rate_limit_buckets',
++  'storage_operations',
+ ];
+ 
+ const DEMO_USER_IDS = new Set([
+diff --git a/src/api/client.ts b/src/api/client.ts
+index 4e02d86..48925e3 100644
+--- a/src/api/client.ts
++++ b/src/api/client.ts
+@@ -114,7 +114,19 @@
+ 
+   requestRgpdDeletion: (token: string) =>
+     apiFetch<{
+-      status: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD';
++      status: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD' | 'PENDING_STORAGE_DELETION' | 'PHYSICAL_DELETION_FAILED';
++      rgpdRequestId?: string;
++      logicalErasureCompleted?: boolean;
++      logicalErasureStatus?: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD';
++      physicalDeletionStatus?: 'COMPLETED' | 'PENDING' | 'FAILED';
++      physicalDeletion?: {
++        status: 'COMPLETED' | 'PENDING' | 'FAILED';
++        total: number;
++        completed: number;
++        pending: number;
++        failed: number;
++        operationIds: string[];
++      };
+       legalHoldReason?: string;
+       retentionUntil?: string;
+       retainedCases?: string[];
+diff --git a/package.json b/package.json
+index 1d23ad2..3018687 100644
+--- a/package.json
++++ b/package.json
+@@ -6,12 +6,12 @@
+   "scripts": {
+     "dev": "tsx server.ts",
+     "build": "vite build && npm run build:server",
+-    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
++    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts scripts/process-storage-outbox.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
+     "start": "NODE_ENV=production node dist-server/server.mjs",
+     "preview": "vite preview",
+     "clean": "rm -rf dist dist-server server.js",
+     "lint": "tsc --noEmit",
+-    "test": "NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts",
++    "test": "NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts tests/storage-outbox.test.ts",
+     "test:pg": "NODE_ENV=test tsx --test tests/pg-migrations.test.ts",
+     "test:s3": "NODE_ENV=test tsx --test tests/s3-integration.test.ts",
+     "test:clamav": "NODE_ENV=test tsx --test tests/clamav-integration.test.ts",
+@@ -26,7 +26,9 @@
+     "migrate:sqlite-to-pg": "tsx scripts/migrate-sqlite-to-pg.ts",
+     "migrate:uploads-to-s3": "tsx scripts/migrate-uploads-to-s3.ts",
+     "cleanup:orphans": "tsx scripts/cleanup-orphans.ts",
+-    "cleanup:orphans:prod": "node dist-server/scripts/cleanup-orphans.mjs"
++    "cleanup:orphans:prod": "node dist-server/scripts/cleanup-orphans.mjs",
++    "worker:storage-outbox": "tsx scripts/process-storage-outbox.ts",
++    "worker:storage-outbox:prod": "node dist-server/scripts/process-storage-outbox.mjs"
+   },
+   "dependencies": {
+     "@aws-sdk/client-s3": "^3.1173.0",
+diff --git a/.env.example b/.env.example
+index 3f5212c..90a4633 100644
+--- a/.env.example
++++ b/.env.example
+@@ -75,6 +75,13 @@
+ # Orphan file cleanup grace period in hours before permanent deletion
+ ORPHAN_GRACE_HOURS="24"
+ 
++# Storage Object Lifecycle Outbox Worker tuning
++STORAGE_OUTBOX_BATCH_SIZE="25"
++STORAGE_OUTBOX_MAX_ATTEMPTS="5"
++STORAGE_OUTBOX_BASE_BACKOFF_MS="1000"
++STORAGE_OUTBOX_MAX_BACKOFF_MS="300000"
++STORAGE_OUTBOX_LOCK_TIMEOUT_MS="60000"
++
+ # AI Usage Quotas (Gemini API protection)
+ AI_DAILY_QUOTA_USER="30"
+ AI_MONTHLY_QUOTA_USER="300"
+diff --git a/.env.staging.example b/.env.staging.example
+index fe8ce67..0e251eb 100644
+--- a/.env.staging.example
++++ b/.env.staging.example
+@@ -53,6 +53,13 @@
+ # Controlled orphan cleanup grace window
+ ORPHAN_GRACE_HOURS="24"
+ 
++# Storage Object Lifecycle Outbox Worker tuning
++STORAGE_OUTBOX_BATCH_SIZE="25"
++STORAGE_OUTBOX_MAX_ATTEMPTS="5"
++STORAGE_OUTBOX_BASE_BACKOFF_MS="1000"
++STORAGE_OUTBOX_MAX_BACKOFF_MS="300000"
++STORAGE_OUTBOX_LOCK_TIMEOUT_MS="60000"
++
+ # Configurable RGPD legal hold for transmitted dossiers (proportional & legally justified)
+ RGPD_LEGAL_HOLD_YEARS="5"
+ RGPD_LEGAL_HOLD_BASIS="Article 17(3)(b) et (e) du RGPD — obligation légale et constatation, exercice ou défense de droits en justice"
+diff --git a/tests/lot0.test.ts b/tests/lot0.test.ts
+index 2c2660c..9f55b9c 100644
+--- a/tests/lot0.test.ts
++++ b/tests/lot0.test.ts
+@@ -304,22 +304,22 @@
+   const migDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: migDbPath });
+   try {
+     const up1 = await runMigrationsUp(migDb);
+-    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005']);
++    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005', '006']);
+ 
+     const upAgain = await runMigrationsUp(migDb);
+     assert.deepEqual(upAgain.applied, []);
+-    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005']);
++    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005', '006']);
+ 
+     const down = await rollbackLastMigration(migDb);
+-    assert.equal(down.rolledBack, '005');
++    assert.equal(down.rolledBack, '006');
+ 
+     const up2 = await runMigrationsUp(migDb);
+-    assert.deepEqual(up2.applied, ['005']);
++    assert.deepEqual(up2.applied, ['006']);
+ 
+     const indexes = await migDb.queryAll<{ name: string }>(
+       "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+     );
+-    assert.ok(indexes.length >= 29);
++    assert.ok(indexes.length >= 33);
+   } finally {
+     await migDb.close();
+   }
+@@ -963,7 +963,8 @@
+ test('20. Migration advisory lock uses single dedicated session, blocks :6543 transaction pooler, verifyDatabaseSchemaReady & TABLE_COPY_ORDER includes tasks', async () => {
+   assert.ok(TABLE_COPY_ORDER.includes('tasks'), 'TABLE_COPY_ORDER must include tasks table');
+   assert.ok(TABLE_COPY_ORDER.includes('case_assignments'), 'TABLE_COPY_ORDER must include case_assignments table');
+-  assert.equal(TABLE_COPY_ORDER.length, 34, 'TABLE_COPY_ORDER must cover all 34 application tables');
++  assert.ok(TABLE_COPY_ORDER.includes('storage_operations'), 'TABLE_COPY_ORDER must include storage_operations table');
++  assert.equal(TABLE_COPY_ORDER.length, 35, 'TABLE_COPY_ORDER must cover all 35 application tables');
+ 
+   // Transaction pooler (:6543) must be refused for DDL migrations + session advisory locks
+   const fakeTxPoolerClient: DbClient = {
+@@ -1031,7 +1032,7 @@
+     await runMigrationsUp(readyDb);
+     const check = await verifyDatabaseSchemaReady(readyDb);
+     assert.equal(check.ready, true);
+-    assert.equal(check.appliedCount, 5);
++    assert.equal(check.appliedCount, 6);
+   } finally {
+     await readyDb.close();
+   }
+diff --git a/tests/security.test.ts b/tests/security.test.ts
+index 16fdb8e..fcf7fd7 100644
+--- a/tests/security.test.ts
++++ b/tests/security.test.ts
+@@ -732,10 +732,11 @@
+   );
+ });
+ 
+-test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 35 tables & SECURITY INVOKER functions', async () => {
++test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 36 tables & SECURITY INVOKER functions', async () => {
+   const mig003Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/003_lot_s2_isolation_integrity.up.sql'), 'utf8');
+   const mig004Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/004_lot_s3_supabase_rls.up.sql'), 'utf8');
+   const mig005Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/005_lot_s4_s5_rate_quota.up.sql'), 'utf8');
++  const mig006Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/006_lot_storage_outbox.up.sql'), 'utf8');
+ 
+   assert.match(mig004Pg, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC/i);
+   assert.match(mig004Pg, /REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC/i);
+@@ -743,10 +744,10 @@
+   assert.match(mig004Pg, /ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC/i);
+   assert.match(mig004Pg, /ARRAY\['anon', 'authenticated'\]/);
+ 
+-  // All 34 application tables + schema_migrations = 35 tables must enable ROW LEVEL SECURITY across 004 + 005
+-  const rlsCombined = `${mig004Pg}\n${mig005Pg}`;
++  // All 35 application tables + schema_migrations = 36 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006
++  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}`;
+   const expectedTables = ['schema_migrations', ...TABLE_COPY_ORDER];
+-  assert.equal(expectedTables.length, 35);
++  assert.equal(expectedTables.length, 36);
+   for (const table of expectedTables) {
+     assert.match(
+       rlsCombined,
+@@ -758,13 +759,13 @@
+   // Trigger functions must use SECURITY INVOKER + fixed search_path and NEVER SECURITY DEFINER
+   assert.match(mig003Pg, /SECURITY INVOKER/i);
+   assert.match(mig003Pg, /SET search_path = pg_catalog, public/i);
+-  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}`), false);
+-
+-  // Verify SQLite local migration tracker recorded all 5 migrations (001..005)
++  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}`), false);
++
++  // Verify SQLite local migration tracker recorded all 6 migrations (001..006)
+   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
+   assert.deepEqual(
+     applied.map((r) => r.version),
+-    ['001', '002', '003', '004', '005']
++    ['001', '002', '003', '004', '005', '006']
+   );
+ });
+ 
+diff --git a/tests/pg-migrations.test.ts b/tests/pg-migrations.test.ts
+index 0eadbc4..8972262 100644
+--- a/tests/pg-migrations.test.ts
++++ b/tests/pg-migrations.test.ts
+@@ -9,10 +9,12 @@
+ import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
+ import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
+ import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
++import { enqueueStorageOperation, runStorageOutboxWorker } from '../server/storageOutbox';
+ 
+ const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
+ 
+ const APP_TABLES_REVERSE_ORDER = [
++  'storage_operations',
+   'rate_limit_buckets',
+   'case_assignments',
+   'sale_proof_history',
+@@ -83,20 +85,20 @@
+ 
+     // 2. Clean migrations from empty application state
+     const upClean = await runMigrationsUp(pgDb);
+-    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005']);
++    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006']);
+ 
+     // 3. Idempotence check
+     const upIdempotent = await runMigrationsUp(pgDb);
+     assert.deepEqual(upIdempotent.applied, []);
+-    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005']);
+-
+-    // 4. Full up -> down -> up cycle (005 -> ... -> 001 -> clean -> 001..005)
+-    for (const ver of ['005', '004', '003', '002', '001']) {
++    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006']);
++
++    // 4. Full up -> down -> up cycle (006 -> ... -> 001 -> clean -> 001..006)
++    for (const ver of ['006', '005', '004', '003', '002', '001']) {
+       const rolled = await rollbackLastMigration(pgDb);
+       assert.equal(rolled.rolledBack, ver);
+     }
+     const upReapplied = await runMigrationsUp(pgDb);
+-    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005']);
++    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006']);
+ 
+     // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
+     const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
+@@ -130,11 +132,11 @@
+     );
+     assert.equal(rlsDisabled.length, 0, `Tables sans RLS actif : ${rlsDisabled.map((r) => r.tablename).join(', ')}`);
+ 
+-    // 5. Verify all 29 performance indexes exist
++    // 5. Verify all 33 performance indexes exist
+     const idxRows = await pgDb.queryAll<{ indexname: string }>(
+       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
+     );
+-    assert.equal(idxRows.length, 29, `Attendu 29 index idx_*, trouvé ${idxRows.length}`);
++    assert.equal(idxRows.length, 33, `Attendu 33 index idx_*, trouvé ${idxRows.length}`);
+ 
+     // 6. Verify foreign key constraints & transaction rollback on error
+     await assert.rejects(
+@@ -204,3 +206,131 @@
+     fs.rmSync(tmpDir, { recursive: true, force: true });
+   }
+ });
++
++test('PostgreSQL STORAGE OUTBOX: rollback transactionnel, FOR UPDATE SKIP LOCKED concurrent, reprise crash et protection objets référencés', async (t) => {
++  assertDestructiveTestEnvironmentSafe(testPgUrl);
++
++  if (!testPgUrl) {
++    t.skip('TEST_DATABASE_URL non configuré : validation réelle PostgreSQL storage_operations bloquée par configuration (aucun faux succès).');
++    return;
++  }
++
++  const pgDb1 = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
++  const pgDb2 = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
++  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-pg-outbox-'));
++
++  try {
++    await verifyPgServerTestTargetIdentity(pgDb1, testPgUrl);
++    await runMigrationsUp(pgDb1);
++    await pgDb1.execute('DELETE FROM storage_operations');
++
++    // 1. Outbox enqueue inside a failing business transaction must roll back completely
++    const rolledKey = `cases/case-pg-rb/docs/doc-rb/rolled_${crypto.randomUUID().slice(0, 6)}.enc`;
++    await assert.rejects(
++      pgDb1.transaction(async (tx) => {
++        await enqueueStorageOperation(tx, {
++          operationType: 'DELETE_OBJECT',
++          backend: 'local-encrypted',
++          storageKey: rolledKey,
++        });
++        await tx.execute(
++          "INSERT INTO cases (id, reference, owner_user_id, title, case_type, territory, commune, workflow_stage) VALUES ('c-outbox-rb', 'REF-OB-RB', 'missing-user', 'Bad', 'indivision', 'Guadeloupe', 'Les Abymes', 'COLLECTE')"
++        );
++      })
++    );
++    const rolledOp = await pgDb1.queryOne('SELECT id FROM storage_operations WHERE storage_key = ?', [rolledKey]);
++    assert.equal(rolledOp, null, 'Rollback transaction métier doit annuler insertion outbox PostgreSQL');
++
++    // 2. Concurrent FOR UPDATE SKIP LOCKED with 2 distinct PostgreSQL pools -> zero double execution
++    const keys: string[] = [];
++    for (let i = 0; i < 6; i += 1) {
++      const k = `cases/case-pg-conc/docs/d${i}/file_${i}_${crypto.randomUUID().slice(0, 6)}.enc`;
++      keys.push(k);
++      await enqueueStorageOperation(pgDb1, {
++        operationType: 'DELETE_OBJECT',
++        backend: 'local-encrypted',
++        storageKey: k,
++      });
++    }
++
++    const executionsByKey = new Map<string, number>();
++    const makeTrackingDeleteFn = () => async (_backend: string, key: string) => {
++      executionsByKey.set(key, (executionsByKey.get(key) ?? 0) + 1);
++      await new Promise((resolve) => setTimeout(resolve, 25));
++    };
++
++    const [rep1, rep2] = await Promise.all([
++      runStorageOutboxWorker({
++        db: pgDb1,
++        workerId: 'pg-worker-1',
++        batchSize: 2,
++        maxBatches: 5,
++        deleteFn: makeTrackingDeleteFn(),
++      }),
++      runStorageOutboxWorker({
++        db: pgDb2,
++        workerId: 'pg-worker-2',
++        batchSize: 2,
++        maxBatches: 5,
++        deleteFn: makeTrackingDeleteFn(),
++      }),
++    ]);
++
++    assert.equal(rep1.completed + rep2.completed, 6);
++    assert.equal(rep1.lockLost + rep2.lockLost, 0);
++    for (const k of keys) {
++      assert.equal(executionsByKey.get(k), 1, `Aucune double exécution autorisée sur ${k}`);
++    }
++
++    // 3. Stale lock reclaim after simulated crash in PROCESSING
++    const staleKey = `cases/case-pg-stale/docs/d-stale/stale_${crypto.randomUUID().slice(0, 6)}.enc`;
++    const staleEnq = await enqueueStorageOperation(pgDb1, {
++      operationType: 'DELETE_OBJECT',
++      backend: 'local-encrypted',
++      storageKey: staleKey,
++    });
++    assert.ok(staleEnq);
++    await pgDb1.execute(
++      `UPDATE storage_operations
++       SET status = 'PROCESSING', attempts = 1, locked_at = ?, locked_by = 'crashed-pg-worker'
++       WHERE id = ?`,
++      [new Date(Date.now() - 3600_000).toISOString(), staleEnq.operation.id]
++    );
++    const reclaimReport = await runStorageOutboxWorker({
++      db: pgDb1,
++      lockTimeoutMs: 60_000,
++      deleteFn: async () => undefined,
++    });
++    assert.equal(reclaimReport.reclaimedToPending, 1);
++    assert.equal(reclaimReport.completed, 1);
++
++    // 4. Referenced object in PostgreSQL documents MUST NEVER be deleted by outbox worker
++    const activeDoc = await pgDb1.queryOne<{ id: string; storage_key: string | null; storage_path: string }>(
++      'SELECT id, storage_key, storage_path FROM documents WHERE deleted_at IS NULL LIMIT 1'
++    );
++    if (activeDoc) {
++      const refKey = activeDoc.storage_key || activeDoc.storage_path;
++      let refDeleted = false;
++      const refEnq = await enqueueStorageOperation(pgDb1, {
++        operationType: 'DELETE_OBJECT',
++        backend: 'local-encrypted',
++        storageKey: refKey,
++        documentId: activeDoc.id,
++      });
++      assert.ok(refEnq);
++      const refRep = await runStorageOutboxWorker({
++        db: pgDb1,
++        operationIds: [refEnq.operation.id],
++        deleteFn: async () => {
++          refDeleted = true;
++        },
++      });
++      assert.equal(refDeleted, false);
++      assert.equal(refRep.abortedReferenced, 1);
++    }
++  } finally {
++    await pgDb1.close();
++    await pgDb2.close();
++    fs.rmSync(tmpDir, { recursive: true, force: true });
++  }
++});
+diff --git a/tests/s3-integration.test.ts b/tests/s3-integration.test.ts
+index ed1c995..e5f1c53 100644
+--- a/tests/s3-integration.test.ts
++++ b/tests/s3-integration.test.ts
+@@ -18,6 +18,7 @@
+   listStoredObjects,
+   putEncryptedObject,
+ } from '../server/storage';
++import { enqueueStorageOperation, runStorageOutboxWorker } from '../server/storageOutbox';
+ 
+ const s3Configured = Boolean(
+   process.env.STORAGE_BACKEND === 's3' &&
+@@ -215,4 +216,69 @@
+     await deleteStoredObject('s3', key, cfg);
+     await assert.rejects(getEncryptedObject('s3', key, cfg));
+   }
++
++  // 10. Storage Outbox against real S3: network outage -> PENDING retry -> real S3 recovery delete
++  const outboxKey = buildDocumentStorageKey(caseId, `outbox-${crypto.randomUUID().slice(0, 6)}`, 'outbox_s3.pdf');
++  const outboxEnv = encryptDocumentBuffer(plaintext, { caseId, documentId: 'doc-s3-outbox' });
++  await putEncryptedObject(outboxKey, outboxEnv.ciphertext, { caseId, documentId: 'doc-s3-outbox' }, cfg);
++
++  const outboxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-s3-outbox-'));
++  const outboxDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: path.join(outboxTmpDir, 'outbox.db') });
++  setDbAdapterForTesting(outboxDb);
++  try {
++    await initDatabaseSchema(outboxDb);
++    const queued = await enqueueStorageOperation(outboxDb, {
++      operationType: 'DELETE_OBJECT',
++      backend: 's3',
++      storageKey: outboxKey,
++      reason: 'S3_OUTBOX_RECOVERY_TEST',
++      maxAttempts: 4,
++    });
++    assert.ok(queued);
++
++    // Phase A: simulate S3 network outage (unreachable endpoint) -> retryable PENDING, zero secret leak
++    const outageReport = await runStorageOutboxWorker({
++      db: outboxDb,
++      storageConfig: { ...cfg, s3Endpoint: 'http://127.0.0.1:1', s3ForcePathStyle: true },
++      baseBackoffMs: 10,
++      maxBackoffMs: 50,
++    });
++    assert.equal(outageReport.retried, 1);
++    assert.equal(outageReport.completed, 0);
++
++    const pendingRow = await outboxDb.queryOne<{ status: string; attempts: number; last_error: string }>(
++      'SELECT status, attempts, last_error FROM storage_operations WHERE id = ?',
++      [queued.operation.id]
++    );
++    assert.equal(pendingRow?.status, 'PENDING');
++    assert.equal(pendingRow?.attempts, 1);
++    assert.ok(pendingRow?.last_error);
++    assert.equal(pendingRow.last_error.includes(cfg.s3SecretAccessKey!), false);
++    assert.equal(pendingRow.last_error.includes(cfg.s3AccessKeyId!), false);
++
++    // Object MUST still exist in real S3 while outbox is PENDING
++    const stillInS3 = await getEncryptedObject('s3', outboxKey, cfg);
++    assert.equal(stillInS3.length, outboxEnv.ciphertext.length);
++
++    // Phase B: S3 recovers -> worker completes deletion against real S3
++    const recoveryReport = await runStorageOutboxWorker({
++      db: outboxDb,
++      storageConfig: cfg,
++      now: new Date(Date.now() + 60_000),
++    });
++    assert.equal(recoveryReport.completed, 1);
++
++    const completedRow = await outboxDb.queryOne<{ status: string; completed_at: string | null }>(
++      'SELECT status, completed_at FROM storage_operations WHERE id = ?',
++      [queued.operation.id]
++    );
++    assert.equal(completedRow?.status, 'COMPLETED');
++    assert.ok(completedRow?.completed_at);
++    await assert.rejects(getEncryptedObject('s3', outboxKey, cfg));
++  } finally {
++    setDbAdapterForTesting(null);
++    await outboxDb.close();
++    fs.rmSync(outboxTmpDir, { recursive: true, force: true });
++    await deleteStoredObject('s3', outboxKey, cfg).catch(() => undefined);
++  }
+ });

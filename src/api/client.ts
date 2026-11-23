@@ -114,7 +114,19 @@ export const api = {
 
   requestRgpdDeletion: (token: string) =>
     apiFetch<{
-      status: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD';
+      status: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD' | 'PENDING_STORAGE_DELETION' | 'PHYSICAL_DELETION_FAILED';
+      rgpdRequestId?: string;
+      logicalErasureCompleted?: boolean;
+      logicalErasureStatus?: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD';
+      physicalDeletionStatus?: 'COMPLETED' | 'PENDING' | 'FAILED';
+      physicalDeletion?: {
+        status: 'COMPLETED' | 'PENDING' | 'FAILED';
+        total: number;
+        completed: number;
+        pending: number;
+        failed: number;
+        operationIds: string[];
+      };
       legalHoldReason?: string;
       retentionUntil?: string;
       retainedCases?: string[];

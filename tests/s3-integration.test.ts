@@ -18,6 +18,7 @@ import {
   listStoredObjects,
   putEncryptedObject,
 } from '../server/storage';
+import { enqueueStorageOperation, runStorageOutboxWorker } from '../server/storageOutbox';
 
 const s3Configured = Boolean(
   process.env.STORAGE_BACKEND === 's3' &&
@@ -214,5 +215,70 @@ test('S3 LOT 0-BIS: bucket santé, chiffrement au repos sans clair, lecture auto
     // 9. Controlled deletion verification
     await deleteStoredObject('s3', key, cfg);
     await assert.rejects(getEncryptedObject('s3', key, cfg));
+  }
+
+  // 10. Storage Outbox against real S3: network outage -> PENDING retry -> real S3 recovery delete
+  const outboxKey = buildDocumentStorageKey(caseId, `outbox-${crypto.randomUUID().slice(0, 6)}`, 'outbox_s3.pdf');
+  const outboxEnv = encryptDocumentBuffer(plaintext, { caseId, documentId: 'doc-s3-outbox' });
+  await putEncryptedObject(outboxKey, outboxEnv.ciphertext, { caseId, documentId: 'doc-s3-outbox' }, cfg);
+
+  const outboxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-s3-outbox-'));
+  const outboxDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: path.join(outboxTmpDir, 'outbox.db') });
+  setDbAdapterForTesting(outboxDb);
+  try {
+    await initDatabaseSchema(outboxDb);
+    const queued = await enqueueStorageOperation(outboxDb, {
+      operationType: 'DELETE_OBJECT',
+      backend: 's3',
+      storageKey: outboxKey,
+      reason: 'S3_OUTBOX_RECOVERY_TEST',
+      maxAttempts: 4,
+    });
+    assert.ok(queued);
+
+    // Phase A: simulate S3 network outage (unreachable endpoint) -> retryable PENDING, zero secret leak
+    const outageReport = await runStorageOutboxWorker({
+      db: outboxDb,
+      storageConfig: { ...cfg, s3Endpoint: 'http://127.0.0.1:1', s3ForcePathStyle: true },
+      baseBackoffMs: 10,
+      maxBackoffMs: 50,
+    });
+    assert.equal(outageReport.retried, 1);
+    assert.equal(outageReport.completed, 0);
+
+    const pendingRow = await outboxDb.queryOne<{ status: string; attempts: number; last_error: string }>(
+      'SELECT status, attempts, last_error FROM storage_operations WHERE id = ?',
+      [queued.operation.id]
+    );
+    assert.equal(pendingRow?.status, 'PENDING');
+    assert.equal(pendingRow?.attempts, 1);
+    assert.ok(pendingRow?.last_error);
+    assert.equal(pendingRow.last_error.includes(cfg.s3SecretAccessKey!), false);
+    assert.equal(pendingRow.last_error.includes(cfg.s3AccessKeyId!), false);
+
+    // Object MUST still exist in real S3 while outbox is PENDING
+    const stillInS3 = await getEncryptedObject('s3', outboxKey, cfg);
+    assert.equal(stillInS3.length, outboxEnv.ciphertext.length);
+
+    // Phase B: S3 recovers -> worker completes deletion against real S3
+    const recoveryReport = await runStorageOutboxWorker({
+      db: outboxDb,
+      storageConfig: cfg,
+      now: new Date(Date.now() + 60_000),
+    });
+    assert.equal(recoveryReport.completed, 1);
+
+    const completedRow = await outboxDb.queryOne<{ status: string; completed_at: string | null }>(
+      'SELECT status, completed_at FROM storage_operations WHERE id = ?',
+      [queued.operation.id]
+    );
+    assert.equal(completedRow?.status, 'COMPLETED');
+    assert.ok(completedRow?.completed_at);
+    await assert.rejects(getEncryptedObject('s3', outboxKey, cfg));
+  } finally {
+    setDbAdapterForTesting(null);
+    await outboxDb.close();
+    fs.rmSync(outboxTmpDir, { recursive: true, force: true });
+    await deleteStoredObject('s3', outboxKey, cfg).catch(() => undefined);
   }
 });

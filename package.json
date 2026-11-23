@@ -6,12 +6,12 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && npm run build:server",
-    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
+    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts scripts/process-storage-outbox.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
     "start": "NODE_ENV=production node dist-server/server.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts",
+    "test": "NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts tests/storage-outbox.test.ts",
     "test:pg": "NODE_ENV=test tsx --test tests/pg-migrations.test.ts",
     "test:s3": "NODE_ENV=test tsx --test tests/s3-integration.test.ts",
     "test:clamav": "NODE_ENV=test tsx --test tests/clamav-integration.test.ts",
@@ -26,7 +26,9 @@
     "migrate:sqlite-to-pg": "tsx scripts/migrate-sqlite-to-pg.ts",
     "migrate:uploads-to-s3": "tsx scripts/migrate-uploads-to-s3.ts",
     "cleanup:orphans": "tsx scripts/cleanup-orphans.ts",
-    "cleanup:orphans:prod": "node dist-server/scripts/cleanup-orphans.mjs"
+    "cleanup:orphans:prod": "node dist-server/scripts/cleanup-orphans.mjs",
+    "worker:storage-outbox": "tsx scripts/process-storage-outbox.ts",
+    "worker:storage-outbox:prod": "node dist-server/scripts/process-storage-outbox.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1173.0",

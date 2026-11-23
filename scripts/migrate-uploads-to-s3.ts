@@ -6,6 +6,7 @@ import { getStorageConfig, type StorageConfig } from '../server/config';
 import { decryptDocumentBuffer, encryptDocumentBuffer } from '../server/cryptoEnvelope';
 import { createDbAdapter, type DbAdapter } from '../server/db';
 import { buildDocumentStorageKey, getEncryptedObject, putEncryptedObject } from '../server/storage';
+import { compensateUploadedObject, enqueueStorageOperation } from '../server/storageOutbox';
 
 export interface S3MigrationResult {
   dryRun: boolean;
@@ -109,57 +110,82 @@ export async function migrateLocalUploadsToS3(params: {
       cfg
     );
 
-    // Read-back & decrypt from S3 to verify integrity before touching DB or source file
-    const s3Ciphertext = await getEncryptedObject('s3', targetKey, cfg);
-    const s3Decrypted = decryptDocumentBuffer(s3Ciphertext, {
-      caseId: doc.case_id,
-      documentId: doc.id,
-      keyId: envelope.keyId,
-      encryptedDek: envelope.encryptedDek,
-      iv: envelope.iv,
-      authTag: envelope.authTag,
-    });
-    const actualSha256 = crypto.createHash('sha256').update(s3Decrypted).digest('hex');
-    if (actualSha256 !== expectedSha256) {
-      throw new Error(`Échec de vérification SHA-256 après relecture S3 pour ${doc.id}. Source conservée.`);
+    // Read-back & decrypt from S3 and commit DB atomically; compensate uploaded S3 blob on failure
+    try {
+      const s3Ciphertext = await getEncryptedObject('s3', targetKey, cfg);
+      const s3Decrypted = decryptDocumentBuffer(s3Ciphertext, {
+        caseId: doc.case_id,
+        documentId: doc.id,
+        keyId: envelope.keyId,
+        encryptedDek: envelope.encryptedDek,
+        iv: envelope.iv,
+        authTag: envelope.authTag,
+      });
+      const actualSha256 = crypto.createHash('sha256').update(s3Decrypted).digest('hex');
+      if (actualSha256 !== expectedSha256) {
+        throw new Error(`Échec de vérification SHA-256 après relecture S3 pour ${doc.id}. Source conservée.`);
+      }
+
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          `UPDATE documents
+           SET storage_backend = 's3',
+               storage_key = ?,
+               storage_path = ?,
+               sha256_hash = ?,
+               encryption_alg = ?,
+               encryption_key_id = ?,
+               encrypted_dek = ?,
+               encryption_iv = ?,
+               encryption_auth_tag = ?
+           WHERE id = ?`,
+          [
+            targetKey,
+            targetKey,
+            envelope.sha256,
+            envelope.alg,
+            envelope.keyId,
+            envelope.encryptedDek,
+            envelope.iv,
+            envelope.authTag,
+            doc.id,
+          ]
+        );
+        await tx.execute(
+          `UPDATE document_versions
+           SET storage_backend = 's3', storage_key = ?, storage_path = ?, sha256_hash = ?, encryption_key_id = ?
+           WHERE document_id = ?`,
+          [targetKey, targetKey, envelope.sha256, envelope.keyId, doc.id]
+        );
+      });
+    } catch (postUploadErr) {
+      await compensateUploadedObject({
+        db,
+        storageConfig: cfg,
+        backend: 's3',
+        key: targetKey,
+        caseId: doc.case_id,
+        documentId: doc.id,
+        reason: 'MIGRATION_S3_VERIFY_OR_DB_FAILED',
+      }).catch(() => undefined);
+      throw postUploadErr;
     }
 
-    await db.transaction(async (tx) => {
-      await tx.execute(
-        `UPDATE documents
-         SET storage_backend = 's3',
-             storage_key = ?,
-             storage_path = ?,
-             sha256_hash = ?,
-             encryption_alg = ?,
-             encryption_key_id = ?,
-             encrypted_dek = ?,
-             encryption_iv = ?,
-             encryption_auth_tag = ?
-         WHERE id = ?`,
-        [
-          targetKey,
-          targetKey,
-          envelope.sha256,
-          envelope.alg,
-          envelope.keyId,
-          envelope.encryptedDek,
-          envelope.iv,
-          envelope.authTag,
-          doc.id,
-        ]
-      );
-      await tx.execute(
-        `UPDATE document_versions
-         SET storage_backend = 's3', storage_key = ?, storage_path = ?, sha256_hash = ?, encryption_key_id = ?
-         WHERE document_id = ?`,
-        [targetKey, targetKey, envelope.sha256, envelope.keyId, doc.id]
-      );
-    });
-
     if (deleteSourceAfterVerify && fs.existsSync(localPath)) {
-      fs.unlinkSync(localPath);
-      deletedSources += 1;
+      try {
+        fs.unlinkSync(localPath);
+        deletedSources += 1;
+      } catch (unlinkErr) {
+        await enqueueStorageOperation(db, {
+          operationType: 'MIGRATION_DELETE_SOURCE',
+          backend: doc.storage_backend === 'local-encrypted' ? 'local-encrypted' : 'local',
+          storageKey: doc.storage_backend === 'local-encrypted' ? doc.storage_key || doc.storage_path : localPath,
+          documentId: doc.id,
+          caseId: doc.case_id,
+          reason: 'MIGRATION_SOURCE_UNLINK_FAILED',
+          lastError: unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr),
+        });
+      }
     }
 
     migrated += 1;

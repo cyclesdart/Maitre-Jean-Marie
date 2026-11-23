@@ -40,6 +40,7 @@ export const TABLE_COPY_ORDER = [
   'transmission_attempts',
   'sale_proof_history',
   'rate_limit_buckets',
+  'storage_operations',
 ];
 
 const DEMO_USER_IDS = new Set([
