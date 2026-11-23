@@ -1154,7 +1154,7 @@ export function createApiRouter(): express.Router {
             details: {
               aiEngineUsed: aiResult.aiEngineUsed,
               hasException: aiResult.hasException,
-              storageBackend: storedObject.backend,
+              storageBackend: storedObject!.backend,
               scanEngine: scanResult.engine,
               encryptionKeyId: envelope.keyId,
             },
