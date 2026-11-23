@@ -153,15 +153,15 @@ export function createApiRouter(): express.Router {
           'INSERT INTO consent_records (id, user_id, purpose, granted, policy_version, recorded_at) VALUES (?, ?, ?, 1, ?, ?)',
           [`cons-${crypto.randomUUID().slice(0, 8)}`, userId, 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]
         );
-      });
-
-      await writeAuditLog({
-        actorUserId: userId,
-        actorRole: 'user',
-        action: 'USER_REGISTERED',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: req.ip,
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: 'user',
+          action: 'USER_REGISTERED',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          client: tx,
+        });
       });
 
       const token = signSessionToken({ id: userId, email: cleanEmail, fullName: cleanName, role: 'user', tokenVersion: 1 });
@@ -451,15 +451,15 @@ export function createApiRouter(): express.Router {
             now,
           ]
         );
-      });
-
-      await writeAuditLog({
-        actorUserId: req.user!.id,
-        actorRole: req.user!.role,
-        action: 'RGPD_RECTIFICATION',
-        resourceType: 'user',
-        resourceId: req.user!.id,
-        ipAddress: req.ip,
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'RGPD_RECTIFICATION',
+          resourceType: 'user',
+          resourceId: req.user!.id,
+          ipAddress: req.ip,
+          client: tx,
+        });
       });
 
       const updatedUser = await db.queryOne<Record<string, unknown>>(
@@ -2217,23 +2217,27 @@ export function createApiRouter(): express.Router {
   router.post('/admin/users/:id/enable', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const targetId = String(req.params.id);
     const now = new Date().toISOString();
-    const upd = await getDb().execute(
-      'UPDATE users SET disabled_at = NULL, disabled_reason = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
-      [now, targetId]
-    );
-    if (upd.rowCount === 0) {
+    const rowCount = await getDb().transaction(async (tx) => {
+      const upd = await tx.execute(
+        'UPDATE users SET disabled_at = NULL, disabled_reason = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+        [now, targetId]
+      );
+      if (upd.rowCount === 0) return 0;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'USER_ENABLED',
+        resourceType: 'user',
+        resourceId: targetId,
+        ipAddress: req.ip,
+        client: tx,
+      });
+      return upd.rowCount;
+    });
+    if (rowCount === 0) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'USER_ENABLED',
-      resourceType: 'user',
-      resourceId: targetId,
-      ipAddress: req.ip,
-    });
 
     res.json({ ok: true, userId: targetId });
   });
