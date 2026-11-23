@@ -673,6 +673,20 @@ export function createApiRouter(): express.Router {
               nowIso,
             ]
           );
+          await writeAuditLog({
+            actorUserId: userId,
+            actorRole: req.user!.role,
+            action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
+            resourceType: 'user',
+            resourceId: userId,
+            ipAddress: req.ip,
+            details: {
+              retainedCases: transmittedCases.map((c) => c.reference),
+              legalHoldYears: retentionCfg.legalHoldYears,
+              retentionUntil: retentionUntilIso,
+            },
+            client: tx,
+          });
         });
 
         for (const d of docsToDelete) {
@@ -682,20 +696,6 @@ export function createApiRouter(): express.Router {
             );
           }
         }
-
-        await writeAuditLog({
-          actorUserId: userId,
-          actorRole: req.user!.role,
-          action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
-          resourceType: 'user',
-          resourceId: userId,
-          ipAddress: req.ip,
-          details: {
-            retainedCases: transmittedCases.map((c) => c.reference),
-            legalHoldYears: retentionCfg.legalHoldYears,
-            retentionUntil: retentionUntilIso,
-          },
-        });
 
         res.json({
           status: 'PARTIAL_LEGAL_HOLD',
@@ -736,6 +736,16 @@ export function createApiRouter(): express.Router {
             nowIso,
           ]
         );
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: req.user!.role,
+          action: 'RGPD_ERASURE_COMPLETED',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          details: { deletedDocuments: docsToDelete.length },
+          client: tx,
+        });
       });
 
       for (const d of docsToDelete) {
@@ -745,16 +755,6 @@ export function createApiRouter(): express.Router {
           );
         }
       }
-
-      await writeAuditLog({
-        actorUserId: userId,
-        actorRole: req.user!.role,
-        action: 'RGPD_ERASURE_COMPLETED',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: req.ip,
-        details: { deletedDocuments: docsToDelete.length },
-      });
 
       res.json({
         status: 'COMPLETED',
