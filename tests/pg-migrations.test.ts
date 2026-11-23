@@ -170,11 +170,11 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     );
     await pgDb.execRaw(`
       CREATE OR REPLACE FUNCTION public.test_fail_audit_insert() RETURNS trigger
-      LANGUAGE plpgsql AS $
+      LANGUAGE plpgsql AS $audit_test$
       BEGIN
         RAISE EXCEPTION 'forced audit failure for atomicity test';
       END;
-      $;
+      $audit_test$;
       CREATE TRIGGER test_fail_audit_insert
       BEFORE INSERT ON public.audit_logs
       FOR EACH ROW EXECUTE FUNCTION public.test_fail_audit_insert();
