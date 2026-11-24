@@ -103,7 +103,7 @@ jobs:
 
   migrate-and-deploy-staging:
     name: Migrate Supabase Staging & Deploy
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')) || inputs.run_staging_deploy == true
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') && ((github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.run_staging_deploy == true))
     needs: [verify-and-build, pg-integration-tests]
     runs-on: ubuntu-latest
     environment: staging
