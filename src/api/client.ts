@@ -119,6 +119,7 @@ export const api = {
       logicalErasureCompleted?: boolean;
       logicalErasureStatus?: 'COMPLETED' | 'PARTIAL_LEGAL_HOLD';
       physicalDeletionStatus?: 'COMPLETED' | 'PENDING' | 'FAILED';
+      reportingDegraded?: boolean;
       physicalDeletion?: {
         status: 'COMPLETED' | 'PENDING' | 'FAILED';
         total: number;

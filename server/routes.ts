@@ -165,15 +165,10 @@ export function createApiRouter(): express.Router {
           'INSERT INTO consent_records (id, user_id, purpose, granted, policy_version, recorded_at) VALUES (?, ?, ?, 1, ?, ?)',
           [`cons-${crypto.randomUUID().slice(0, 8)}`, userId, 'Préparation documentaire & facilitation patrimoniale', 'v1.0-2026', now]
         );
-      });
-
-      await writeAuditLog({
-        actorUserId: userId,
-        actorRole: 'user',
-        action: 'USER_REGISTERED',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: req.ip,
+        await writeAuditLog({
+          actorUserId: userId, actorRole: 'user', action: 'USER_REGISTERED',
+          resourceType: 'user', resourceId: userId, ipAddress: req.ip, client: tx,
+        });
       });
 
       const token = signSessionToken({ id: userId, email: cleanEmail, fullName: cleanName, role: 'user', tokenVersion: 1 });
@@ -265,18 +260,21 @@ export function createApiRouter(): express.Router {
       // Transparent upgrade from legacy scrypt to Argon2id
       if (authCheck.needsRehash) {
         const upgradedHash = await hashPassword(String(password));
-        await db.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
-          upgradedHash,
-          new Date().toISOString(),
-          String(user.id),
-        ]);
-        await writeAuditLog({
-          actorUserId: String(user.id),
-          actorRole: String(user.role),
-          action: 'PASSWORD_REHASHED_ARGON2ID',
-          resourceType: 'user',
-          resourceId: String(user.id),
-          ipAddress: req.ip,
+        await db.transaction(async (tx) => {
+          await tx.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
+            upgradedHash,
+            new Date().toISOString(),
+            String(user.id),
+          ]);
+          await writeAuditLog({
+            actorUserId: String(user.id),
+            actorRole: String(user.role),
+            action: 'PASSWORD_REHASHED_ARGON2ID',
+            resourceType: 'user',
+            resourceId: String(user.id),
+            ipAddress: req.ip,
+            client: tx,
+          });
         });
       }
 
@@ -368,17 +366,20 @@ export function createApiRouter(): express.Router {
   });
 
   router.post('/users/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
-    await getDb().execute('UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?', [
-      new Date().toISOString(),
-      req.user!.id,
-    ]);
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'USER_LOGOUT_TOKEN_REVOKED',
-      resourceType: 'user',
-      resourceId: req.user!.id,
-      ipAddress: req.ip,
+    await getDb().transaction(async (tx) => {
+      await tx.execute('UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?', [
+        new Date().toISOString(),
+        req.user!.id,
+      ]);
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'USER_LOGOUT_TOKEN_REVOKED',
+        resourceType: 'user',
+        resourceId: req.user!.id,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
     res.json({ ok: true });
   });
@@ -463,15 +464,10 @@ export function createApiRouter(): express.Router {
             now,
           ]
         );
-      });
-
-      await writeAuditLog({
-        actorUserId: req.user!.id,
-        actorRole: req.user!.role,
-        action: 'RGPD_RECTIFICATION',
-        resourceType: 'user',
-        resourceId: req.user!.id,
-        ipAddress: req.ip,
+        await writeAuditLog({
+          actorUserId: req.user!.id, actorRole: req.user!.role, action: 'RGPD_RECTIFICATION',
+          resourceType: 'user', resourceId: req.user!.id, ipAddress: req.ip, client: tx,
+        });
       });
 
       const updatedUser = await db.queryOne<Record<string, unknown>>(
@@ -528,20 +524,22 @@ export function createApiRouter(): express.Router {
       const nextTv = Number(user.token_version ?? 1) + 1;
       const now = new Date().toISOString();
 
-      await db.execute('UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?', [
-        newHash,
-        nextTv,
-        now,
-        req.user!.id,
-      ]);
-
-      await writeAuditLog({
-        actorUserId: req.user!.id,
-        actorRole: req.user!.role,
-        action: 'USER_PASSWORD_CHANGED',
-        resourceType: 'user',
-        resourceId: req.user!.id,
-        ipAddress: req.ip,
+      await db.transaction(async (tx) => {
+        await tx.execute('UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?', [
+          newHash,
+          nextTv,
+          now,
+          req.user!.id,
+        ]);
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'USER_PASSWORD_CHANGED',
+          resourceType: 'user',
+          resourceId: req.user!.id,
+          ipAddress: req.ip,
+          client: tx,
+        });
       });
 
       const freshToken = signSessionToken({
@@ -773,6 +771,20 @@ export function createApiRouter(): express.Router {
               nowIso,
             ]
           );
+          await writeAuditLog({
+            actorUserId: userId,
+            actorRole: req.user!.role,
+            action: 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD',
+            resourceType: 'user',
+            resourceId: userId,
+            ipAddress: req.ip,
+            details: {
+              retainedCases: transmittedCases.map((c) => c.reference),
+              legalHoldYears: retentionCfg.legalHoldYears,
+              retentionUntil: retentionUntilIso,
+            },
+            client: tx,
+          });
 
           return {
             hasLegalHold: true,
@@ -809,6 +821,16 @@ export function createApiRouter(): express.Router {
             nowIso,
           ]
         );
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: req.user!.role,
+          action: 'RGPD_ERASURE_COMPLETED',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          details: { deletedDocuments: docsToDelete.length },
+          client: tx,
+        });
 
         return {
           hasLegalHold: false,
@@ -820,18 +842,57 @@ export function createApiRouter(): express.Router {
       });
 
       const opIds = txOutcome.queuedOps.map((o) => o.id);
+
+      // -----------------------------------------------------------------------
+      // POST-COMMIT PHASE. db.transaction() above only resolves after a
+      // successful COMMIT, so txOutcome is already durably persisted (logical
+      // erasure, legal-hold/rgpd_requests row, outbox enqueue, atomic audit
+      // entry with client: tx). Nothing below this line may ever be reported
+      // to the caller as if that mutation had failed: a failure here is a
+      // physical-flush or reporting degradation, never a transactional
+      // rollback. Each step is isolated so one failing step cannot mask the
+      // already-committed outcome or the others.
+      // -----------------------------------------------------------------------
+      let reportingDegraded = false;
+
       if (opIds.length > 0) {
-        // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
-        await runStorageOutboxWorker({
-          db,
-          operationIds: opIds,
-          actorUserId: userId,
-          maxBatches: 1,
-          batchSize: Math.max(25, opIds.length),
-        });
+        try {
+          // Attempt synchronous flush outside any SQL transaction; errors stay durably in storage_operations
+          await runStorageOutboxWorker({
+            db,
+            operationIds: opIds,
+            actorUserId: userId,
+            maxBatches: 1,
+            batchSize: Math.max(25, opIds.length),
+          });
+        } catch (flushErr) {
+          reportingDegraded = true;
+          console.error(
+            'RGPD erasure: post-commit storage outbox flush failed (logical erasure already committed):',
+            redactStorageErrorMessage(flushErr)
+          );
+        }
       }
 
-      const physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
+      let physicalSummary: Awaited<ReturnType<typeof summarizeStorageOperationsByIds>>;
+      try {
+        physicalSummary = await summarizeStorageOperationsByIds(db, opIds);
+      } catch (summaryErr) {
+        reportingDegraded = true;
+        console.error(
+          'RGPD erasure: post-commit storage operations summary failed (logical erasure already committed):',
+          redactStorageErrorMessage(summaryErr)
+        );
+        physicalSummary = {
+          status: 'PENDING',
+          total: opIds.length,
+          completed: 0,
+          pending: opIds.length,
+          failed: 0,
+          operations: [],
+        };
+      }
+
       const physicalDeletionStatus = physicalSummary.status;
       const logicalErasureStatus = txOutcome.hasLegalHold ? 'PARTIAL_LEGAL_HOLD' : 'COMPLETED';
       const overallStatus = txOutcome.hasLegalHold
@@ -843,72 +904,105 @@ export function createApiRouter(): express.Router {
         : 'PENDING_STORAGE_DELETION';
 
       if (opIds.length > 0) {
-        await db.execute(
-          `UPDATE rgpd_requests
-           SET status = ?,
-               details_json = ?,
-               processed_at = ?
-           WHERE id = ?`,
-          [
-            logicalErasureStatus,
-            JSON.stringify({
-              logicalErasureCompleted: true,
+        try {
+          await db.execute(
+            `UPDATE rgpd_requests
+             SET status = ?,
+                 details_json = ?,
+                 processed_at = ?
+             WHERE id = ?`,
+            [
               logicalErasureStatus,
-              physicalDeletionStatus,
-              retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
-              deletedDocuments: txOutcome.docsToDeleteCount,
-              storageOperationIds: opIds,
-              physicalDeletionCounts: {
-                total: physicalSummary.total,
-                completed: physicalSummary.completed,
-                pending: physicalSummary.pending,
-                failed: physicalSummary.failed,
-              },
-              ...(txOutcome.hasLegalHold
-                ? {
-                    legalHoldYears: retentionCfg.legalHoldYears,
-                    legalHoldBasis: retentionCfg.legalHoldBasis,
-                    retentionUntil: retentionUntilIso,
-                  }
-                : {}),
-            }),
-            new Date().toISOString(),
+              JSON.stringify({
+                logicalErasureCompleted: true,
+                logicalErasureStatus,
+                physicalDeletionStatus,
+                retainedTransmittedCases: txOutcome.transmittedCases.map((c) => c.reference),
+                deletedDocuments: txOutcome.docsToDeleteCount,
+                storageOperationIds: opIds,
+                physicalDeletionCounts: {
+                  total: physicalSummary.total,
+                  completed: physicalSummary.completed,
+                  pending: physicalSummary.pending,
+                  failed: physicalSummary.failed,
+                },
+                ...(txOutcome.hasLegalHold
+                  ? {
+                      legalHoldYears: retentionCfg.legalHoldYears,
+                      legalHoldBasis: retentionCfg.legalHoldBasis,
+                      retentionUntil: retentionUntilIso,
+                    }
+                  : {}),
+              }),
+              new Date().toISOString(),
+              rgpdRequestId,
+            ]
+          );
+        } catch (reportingUpdateErr) {
+          // Do NOT fabricate a different persisted state here: the transactional rgpd_requests
+          // row (inserted inside db.transaction above, atomic with the mutation) stands as-is.
+          // Only flag that this best-effort reporting refresh did not land.
+          reportingDegraded = true;
+          console.error(
+            'RGPD erasure: post-commit rgpd_requests reporting update failed (logical erasure already committed):',
+            redactStorageErrorMessage(reportingUpdateErr)
+          );
+        }
+      }
+
+      // Informational summary entry only: the atomic, rollback-guaranteed audit trail for the
+      // mutation itself was already written with client: tx inside the transaction above (see
+      // the writeAuditLog calls above, using the default critical=true, which DO throw and roll
+      // back the transaction on failure). THIS entry is written after that commit, so its own
+      // failure can no longer protect anything by throwing — there is nothing left to roll back.
+      // We deliberately keep writeAuditLog's default critical=true contract (it still throws
+      // AUDIT_LOG_FAILURE and logs to console on failure, exactly as for every other caller) but
+      // catch that failure locally instead of letting it escalate to the handler's outer catch,
+      // which would otherwise produce a misleading HTTP 500 for a mutation that already
+      // succeeded. The failure is surfaced explicitly via `reportingDegraded` in the response.
+      try {
+        await writeAuditLog({
+          actorUserId: userId,
+          actorRole: req.user!.role,
+          action: txOutcome.hasLegalHold
+            ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
+            : physicalDeletionStatus === 'COMPLETED'
+            ? 'RGPD_ERASURE_COMPLETED'
+            : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
+          resourceType: 'user',
+          resourceId: userId,
+          ipAddress: req.ip,
+          details: {
             rgpdRequestId,
-          ]
+            logicalErasureStatus,
+            physicalDeletionStatus,
+            reportingDegradedBeforeThisEntry: reportingDegraded,
+            retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
+            deletedDocuments: txOutcome.docsToDeleteCount,
+            storageOperationIds: opIds,
+            physicalCounts: {
+              total: physicalSummary.total,
+              completed: physicalSummary.completed,
+              pending: physicalSummary.pending,
+              failed: physicalSummary.failed,
+            },
+            ...(txOutcome.hasLegalHold
+              ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
+              : {}),
+          },
+        });
+      } catch (summaryAuditErr) {
+        reportingDegraded = true;
+        console.error(
+          'RGPD erasure: post-commit summary audit write failed (logical erasure already committed):',
+          redactStorageErrorMessage(summaryAuditErr)
         );
       }
 
-      await writeAuditLog({
-        actorUserId: userId,
-        actorRole: req.user!.role,
-        action: txOutcome.hasLegalHold
-          ? 'RGPD_ERASURE_PARTIAL_LEGAL_HOLD'
-          : physicalDeletionStatus === 'COMPLETED'
-          ? 'RGPD_ERASURE_COMPLETED'
-          : 'RGPD_ERASURE_LOGICAL_COMPLETED_PHYSICAL_PENDING',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: req.ip,
-        details: {
-          rgpdRequestId,
-          logicalErasureStatus,
-          physicalDeletionStatus,
-          retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
-          deletedDocuments: txOutcome.docsToDeleteCount,
-          storageOperationIds: opIds,
-          physicalCounts: {
-            total: physicalSummary.total,
-            completed: physicalSummary.completed,
-            pending: physicalSummary.pending,
-            failed: physicalSummary.failed,
-          },
-          ...(txOutcome.hasLegalHold
-            ? { legalHoldYears: retentionCfg.legalHoldYears, retentionUntil: retentionUntilIso }
-            : {}),
-        },
-      });
-
-      const httpStatus = physicalDeletionStatus === 'COMPLETED' ? 200 : 202;
+      const httpStatus = physicalDeletionStatus === 'COMPLETED' && !reportingDegraded ? 200 : 202;
+      const reportingSuffix = reportingDegraded
+        ? ' Le suivi technique de cette opération a rencontré une erreur après validation ; l’effacement demandé a néanmoins été appliqué et reste suivi pour reprise.'
+        : '';
       if (txOutcome.hasLegalHold) {
         const msgSuffix =
           physicalDeletionStatus === 'COMPLETED'
@@ -922,6 +1016,7 @@ export function createApiRouter(): express.Router {
           logicalErasureCompleted: true,
           logicalErasureStatus,
           physicalDeletionStatus,
+          reportingDegraded,
           physicalDeletion: {
             status: physicalDeletionStatus,
             total: physicalSummary.total,
@@ -936,7 +1031,7 @@ export function createApiRouter(): express.Router {
           retentionUntil: retentionUntilIso,
           retainedCases: txOutcome.transmittedCases.map((c) => c.reference),
           deletedDraftDocuments: txOutcome.docsToDeleteCount,
-          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}`,
+          message: `Profil anonymisé et session révoquée. Les dossiers déjà transmis restent archivés sous base légale configurable. ${msgSuffix}${reportingSuffix}`,
         });
         return;
       }
@@ -954,6 +1049,7 @@ export function createApiRouter(): express.Router {
         logicalErasureCompleted: true,
         logicalErasureStatus,
         physicalDeletionStatus,
+        reportingDegraded,
         physicalDeletion: {
           status: physicalDeletionStatus,
           total: physicalSummary.total,
@@ -963,7 +1059,7 @@ export function createApiRouter(): express.Router {
           operationIds: opIds,
         },
         deletedDocuments: txOutcome.docsToDeleteCount,
-        message: fullMsg,
+        message: `${fullMsg}${reportingSuffix}`,
       });
     } catch (err) {
       console.error('RGPD erasure error:', err);
@@ -998,14 +1094,16 @@ export function createApiRouter(): express.Router {
       heirCount: Number(heirCount || 1),
       estimatedValueEur: estimatedValueEur ? Number(estimatedValueEur) : undefined,
       summary: String(summary || ''),
-    });
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'CASE_CREATED',
-      resourceType: 'case',
-      resourceId: created.id,
-      ipAddress: req.ip,
+    }, async (tx, caseId) => {
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'CASE_CREATED',
+        resourceType: 'case',
+        resourceId: caseId,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
     res.status(201).json({ case: created });
   });
@@ -1618,16 +1716,16 @@ export function createApiRouter(): express.Router {
       );
 
       await recomputeCaseMetrics(docCaseId, tx);
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: `DOCUMENT_${decision}`,
-      resourceType: 'document',
-      resourceId: String(documentId),
-      ipAddress: req.ip,
-      details: { caseId: docCaseId },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: `DOCUMENT_${decision}`,
+        resourceType: 'document',
+        resourceId: String(documentId),
+        ipAddress: req.ip,
+        details: { caseId: docCaseId },
+        client: tx,
+      });
     });
 
     res.json({ case: await getCaseDetail(docCaseId) });
@@ -1657,45 +1755,33 @@ export function createApiRouter(): express.Router {
 
     const db = getDb();
     const now = new Date().toISOString();
-    let conv = await db.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
-      String(caseId),
-    ]);
-    if (!conv) {
-      const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
-      await db.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
-        convId,
-        detail.ownerUserId,
+    await db.transaction(async (tx) => {
+      let conv = await tx.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
         String(caseId),
-        now,
       ]);
-      conv = { id: convId };
-    }
-
-    const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
-    await db.execute(
-      'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [
-        msgId,
-        conv.id,
-        String(caseId),
-        req.user!.role,
-        req.user!.fullName,
-        String(body).trim(),
-        isReminder ? 1 : 0,
-        now,
-      ]
-    );
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'CASE_MESSAGE_SENT',
-      resourceType: 'case',
-      resourceId: detail.id,
-      ipAddress: req.ip,
-      details: { messageId: msgId, isReminder: Boolean(isReminder) },
+      if (!conv) {
+        const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
+        await tx.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
+          convId, detail.ownerUserId, String(caseId), now,
+        ]);
+        conv = { id: convId };
+      }
+      const msgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+      await tx.execute(
+        'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [msgId, conv.id, String(caseId), req.user!.role, req.user!.fullName, String(body).trim(), isReminder ? 1 : 0, now]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'CASE_MESSAGE_SENT',
+        resourceType: 'case',
+        resourceId: detail.id,
+        ipAddress: req.ip,
+        details: { messageId: msgId, isReminder: Boolean(isReminder) },
+        client: tx,
+      });
     });
-
     res.status(201).json({ case: await getCaseDetail(String(caseId)) });
   });
 
@@ -1727,35 +1813,32 @@ export function createApiRouter(): express.Router {
 
     const db = getDb();
     const now = new Date().toISOString();
-    let conv = await db.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
-      detail.id,
-    ]);
-    if (!conv) {
-      const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
-      await db.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
-        convId,
-        detail.ownerUserId,
+    await db.transaction(async (tx) => {
+      let conv = await tx.queryOne<{ id: string }>('SELECT id FROM chatbot_conversations WHERE case_id = ? LIMIT 1', [
         detail.id,
-        now,
       ]);
-      conv = { id: convId };
-    }
-
-    await db.execute(
-      'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
-      [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
-    );
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'FACILITATION_REMINDER_SENT',
-      resourceType: 'case',
-      resourceId: detail.id,
-      ipAddress: req.ip,
-      details: { missingCount: missingTitles.length },
+      if (!conv) {
+        const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
+        await tx.execute('INSERT INTO chatbot_conversations (id, user_id, case_id, created_at) VALUES (?, ?, ?, ?)', [
+          convId, detail.ownerUserId, detail.id, now,
+        ]);
+        conv = { id: convId };
+      }
+      await tx.execute(
+        'INSERT INTO chatbot_messages (id, conversation_id, case_id, sender_role, sender_name, body, is_reminder, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+        [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, detail.id, 'system', 'Relance automatique', reminderText, now]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'FACILITATION_REMINDER_SENT',
+        resourceType: 'case',
+        resourceId: detail.id,
+        ipAddress: req.ip,
+        details: { missingCount: missingTitles.length },
+        client: tx,
+      });
     });
-
     res.json({ case: await getCaseDetail(detail.id), reminderText });
   });
 
@@ -1873,15 +1956,15 @@ export function createApiRouter(): express.Router {
         await tx.execute('UPDATE cases SET facilitator_notes = ? WHERE id = ?', [String(facilitatorNotes), detail.id]);
       }
       await recomputeCaseMetrics(detail.id, tx);
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'CASE_TRANSMITTED',
-      resourceType: 'transmission',
-      resourceId: transId,
-      ipAddress: req.ip,
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'CASE_TRANSMITTED',
+        resourceType: 'transmission',
+        resourceId: transId,
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
 
     res.status(201).json({ case: await getCaseDetail(detail.id), structuredPackage });
@@ -1989,16 +2072,16 @@ export function createApiRouter(): express.Router {
           now,
         ]
       );
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: `SALE_PROOF_${stage}`,
-      resourceType: 'transmission',
-      resourceId: String(req.params.id),
-      ipAddress: req.ip,
-      details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: `SALE_PROOF_${stage}`,
+        resourceType: 'transmission',
+        resourceId: String(req.params.id),
+        ipAddress: req.ip,
+        details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
+        client: tx,
+      });
     });
 
     res.json({
@@ -2162,20 +2245,20 @@ export function createApiRouter(): express.Router {
           String(req.params.id),
         ]);
       }
-    });
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
-      resourceType: 'transmission',
-      resourceId: String(req.params.id),
-      ipAddress: req.ip,
-      details: {
-        from: trans.status,
-        to: nextStatus,
-        saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
-      },
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
+        resourceType: 'transmission',
+        resourceId: String(req.params.id),
+        ipAddress: req.ip,
+        details: {
+          from: trans.status,
+          to: nextStatus,
+          saleProofType: nextStatus === 'VENTE RÉALISÉE' ? effectiveProofType : undefined,
+        },
+        client: tx,
+      });
     });
 
     res.json({ case: await getCaseDetail(String(trans.case_id)) });
@@ -2336,49 +2419,51 @@ export function createApiRouter(): express.Router {
     const now = new Date().toISOString();
     const assignmentId = `asgn-${crypto.randomUUID().slice(0, 8)}`;
 
-    if (cleanStatus === 'REVOKED') {
-      await db.execute(
-        `UPDATE case_assignments
-         SET scope_status = 'REVOKED', revoked_at = ?
-         WHERE case_id = ?
-           AND actor_role = ?
-           AND ((assignee_user_id IS NOT NULL AND assignee_user_id = ?) OR (organization_id IS NOT NULL AND organization_id = ?))`,
-        [
-          now,
-          String(caseId),
-          cleanActorRole,
-          assigneeUserId ? String(assigneeUserId) : '__none__',
-          organizationId ? String(organizationId) : '__none__',
-        ]
-      );
-    } else {
-      await db.execute(
-        `INSERT INTO case_assignments (id, case_id, assignee_user_id, organization_id, actor_role, scope_status, granted_by, created_at)
-         VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
-        [
-          assignmentId,
-          String(caseId),
-          assigneeUserId ? String(assigneeUserId) : null,
-          organizationId ? String(organizationId) : null,
-          cleanActorRole,
-          req.user!.id,
-          now,
-        ]
-      );
-    }
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: cleanStatus === 'REVOKED' ? 'CASE_ASSIGNMENT_REVOKED' : 'CASE_ASSIGNMENT_GRANTED',
-      resourceType: 'case_assignment',
-      resourceId: String(caseId),
-      ipAddress: req.ip,
-      details: {
-        assigneeUserId: assigneeUserId || null,
-        organizationId: organizationId || null,
-        actorRole: cleanActorRole,
-      },
+    await db.transaction(async (tx) => {
+      if (cleanStatus === 'REVOKED') {
+        await tx.execute(
+          `UPDATE case_assignments
+           SET scope_status = 'REVOKED', revoked_at = ?
+           WHERE case_id = ?
+             AND actor_role = ?
+             AND ((assignee_user_id IS NOT NULL AND assignee_user_id = ?) OR (organization_id IS NOT NULL AND organization_id = ?))`,
+          [
+            now,
+            String(caseId),
+            cleanActorRole,
+            assigneeUserId ? String(assigneeUserId) : '__none__',
+            organizationId ? String(organizationId) : '__none__',
+          ]
+        );
+      } else {
+        await tx.execute(
+          `INSERT INTO case_assignments (id, case_id, assignee_user_id, organization_id, actor_role, scope_status, granted_by, created_at)
+           VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+          [
+            assignmentId,
+            String(caseId),
+            assigneeUserId ? String(assigneeUserId) : null,
+            organizationId ? String(organizationId) : null,
+            cleanActorRole,
+            req.user!.id,
+            now,
+          ]
+        );
+      }
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: cleanStatus === 'REVOKED' ? 'CASE_ASSIGNMENT_REVOKED' : 'CASE_ASSIGNMENT_GRANTED',
+        resourceType: 'case_assignment',
+        resourceId: String(caseId),
+        ipAddress: req.ip,
+        details: {
+          assigneeUserId: assigneeUserId || null,
+          organizationId: organizationId || null,
+          actorRole: cleanActorRole,
+        },
+        client: tx,
+      });
     });
 
     res.status(201).json({ ok: true, id: assignmentId, scopeStatus: cleanStatus });
@@ -2423,23 +2508,22 @@ export function createApiRouter(): express.Router {
   router.post('/admin/users/:id/enable', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const targetId = String(req.params.id);
     const now = new Date().toISOString();
-    const upd = await getDb().execute(
-      'UPDATE users SET disabled_at = NULL, disabled_reason = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
-      [now, targetId]
-    );
-    if (upd.rowCount === 0) {
+    const rowCount = await getDb().transaction(async (tx) => {
+      const upd = await tx.execute(
+        'UPDATE users SET disabled_at = NULL, disabled_reason = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+        [now, targetId]
+      );
+      if (upd.rowCount === 0) return 0;
+      await writeAuditLog({
+        actorUserId: req.user!.id, actorRole: req.user!.role, action: 'USER_ENABLED',
+        resourceType: 'user', resourceId: targetId, ipAddress: req.ip, client: tx,
+      });
+      return upd.rowCount;
+    });
+    if (rowCount === 0) {
       res.status(404).json({ error: 'Utilisateur introuvable.' });
       return;
     }
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'USER_ENABLED',
-      resourceType: 'user',
-      resourceId: targetId,
-      ipAddress: req.ip,
-    });
 
     res.json({ ok: true, userId: targetId });
   });
@@ -2563,26 +2647,28 @@ export function createApiRouter(): express.Router {
       res.status(400).json({ error: 'La somme M432Hz % + Maître Jean-Marie % doit être égale à 100 %.' });
       return;
     }
-    await getDb().execute(
-      `UPDATE remuneration_config
-       SET m432hz_percent = ?, facilitator_percent = ?, model_name = ?, legal_validation_status = ?, updated_at = ?
-       WHERE id = 'remun-default'`,
-      [
-        m432,
-        fac,
-        String(modelName || 'Modèle interne configurable'),
-        String(legalValidationStatus || 'À VALIDER JURIDIQUEMENT'),
-        new Date().toISOString(),
-      ]
-    );
-
-    await writeAuditLog({
-      actorUserId: req.user!.id,
-      actorRole: req.user!.role,
-      action: 'REMUNERATION_CONFIG_UPDATED',
-      resourceType: 'finance',
-      details: { m432hzPercent: m432, facilitatorPercent: fac },
-      ipAddress: req.ip,
+    await getDb().transaction(async (tx) => {
+      await tx.execute(
+        `UPDATE remuneration_config
+         SET m432hz_percent = ?, facilitator_percent = ?, model_name = ?, legal_validation_status = ?, updated_at = ?
+         WHERE id = 'remun-default'`,
+        [
+          m432,
+          fac,
+          String(modelName || 'Modèle interne configurable'),
+          String(legalValidationStatus || 'À VALIDER JURIDIQUEMENT'),
+          new Date().toISOString(),
+        ]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'REMUNERATION_CONFIG_UPDATED',
+        resourceType: 'finance',
+        details: { m432hzPercent: m432, facilitatorPercent: fac },
+        ipAddress: req.ip,
+        client: tx,
+      });
     });
 
     res.json({ ok: true });

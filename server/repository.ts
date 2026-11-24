@@ -315,7 +315,8 @@ export async function getCaseDetail(caseId: string, client?: DbClient): Promise<
 export async function createCaseFromDiagnostic(
   ownerUserId: string,
   ownerName: string,
-  input: DiagnosticInput
+  input: DiagnosticInput,
+  audit?: (tx: DbClient, caseId: string) => Promise<void>
 ): Promise<CaseDetail> {
   const db = getDb();
   const caseId = `case-${crypto.randomUUID().slice(0, 8)}`;
@@ -421,6 +422,7 @@ export async function createCaseFromDiagnostic(
         now,
       ]
     );
+    if (audit) await audit(tx, caseId);
   });
 
   await recomputeCaseMetrics(caseId);
