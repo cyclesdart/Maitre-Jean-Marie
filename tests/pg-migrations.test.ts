@@ -144,6 +144,310 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     );
     assert.equal(rlsDisabled.length, 0, `Tables sans RLS actif : ${rlsDisabled.map((r) => r.tablename).join(', ')}`);
 
+    // 4d. REAL PostgreSQL privilege audit (current server role, per-table ownership, RLS
+    // enforcement relative to that role, policies, and both direct and effective grants) — these
+    // assertions interrogate the live catalog (pg_roles, pg_tables, pg_class, pg_policies,
+    // aclexplode, has_table_privilege / has_schema_privilege) after the up/down/up cycle above,
+    // never the migration SQL text. No PostgreSQL role, grant or privilege is modified here.
+
+    // A. Connection role identity & attributes — captured and reasoned about, never assumed.
+    const identityRow = await pgDb.queryOne<{ cur_user: string; sess_user: string }>(
+      'SELECT current_user AS cur_user, session_user AS sess_user'
+    );
+    assert.ok(identityRow?.cur_user, 'current_user doit être résolu sur la connexion PostgreSQL de test');
+    assert.equal(
+      identityRow?.cur_user,
+      identityRow?.sess_user,
+      'current_user et session_user doivent coïncider (aucun SET ROLE résiduel attendu sur cette connexion de test)'
+    );
+    const serverRole = String(identityRow!.cur_user);
+
+    const roleAttrs = await pgDb.queryOne<{ rolname: string; rolsuper: boolean; rolbypassrls: boolean }>(
+      'SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user'
+    );
+    assert.ok(roleAttrs, `Le rôle de connexion "${serverRole}" doit être visible dans pg_roles`);
+    const serverRoleIsSuper = Boolean(roleAttrs!.rolsuper);
+    const serverRoleBypassesRls = Boolean(roleAttrs!.rolbypassrls);
+    // Reporting only — never asserted true or false a priori, exactement comme demandé.
+    console.log(
+      `[PG PRIVILEGE AUDIT] rôle de connexion="${serverRole}" rolsuper=${serverRoleIsSuper} rolbypassrls=${serverRoleBypassesRls}`
+    );
+
+    // B. Real table ownership for the sensitive tables listed in the audit (personal data,
+    // dossiers/documents, RGPD, audit trail, storage outbox, financial/rémunération data).
+    const SENSITIVE_TABLES = [
+      'users',
+      'profiles',
+      'cases',
+      'documents',
+      'document_versions',
+      'rgpd_requests',
+      'audit_logs',
+      'storage_operations',
+      'financial_events',
+      'revenue_allocations',
+      'remuneration_config',
+      'consent_records',
+      'professional_accounts',
+    ] as const;
+
+    // B+C. Per-table ownership + relrowsecurity/relforcerowsecurity, verified INDIVIDUALLY for
+    // each sensitive table below (never a single blanket "every()" assertion), so a divergence
+    // on one specific table cannot hide behind an aggregate pass.
+    const ownerRows = await pgDb.queryAll<{ tablename: string; tableowner: string }>(
+      "SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'"
+    );
+    const ownerByTable = new Map(ownerRows.map((r) => [r.tablename, r.tableowner]));
+
+    // relrowsecurity / relforcerowsecurity via pg_class (independent of the pg_tables.rowsecurity
+    // boolean already checked above — cross-validates the same fact through a different catalog).
+    const classPlaceholders = SENSITIVE_TABLES.map(() => '?').join(', ');
+    const relRows = await pgDb.queryAll<{
+      relname: string;
+      relrowsecurity: boolean;
+      relforcerowsecurity: boolean;
+    }>(
+      `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname IN (${classPlaceholders})`,
+      [...SENSITIVE_TABLES]
+    );
+    const relByTable = new Map(relRows.map((r) => [r.relname, r]));
+
+    interface TablePrivilegeReport {
+      table: string;
+      owner: string;
+      isOwner: boolean;
+      relrowsecurity: boolean;
+      relforcerowsecurity: boolean;
+      // True only if THIS table's RLS genuinely constrains the connecting role: not a
+      // superuser, not BYPASSRLS, and (not the owner, OR owner but FORCE ROW LEVEL SECURITY set).
+      roleConstrainedByRls: boolean;
+    }
+    const perTableReport: TablePrivilegeReport[] = [];
+
+    for (const table of SENSITIVE_TABLES) {
+      const owner = ownerByTable.get(table);
+      assert.ok(owner, `Table sensible absente de pg_tables : ${table}`);
+      const relRow = relByTable.get(table);
+      assert.ok(relRow, `Table sensible absente de pg_class : ${table}`);
+      assert.equal(relRow!.relrowsecurity, true, `relrowsecurity doit être vrai pour ${table} (pg_class)`);
+
+      const isOwner = owner === serverRole;
+      const forceRls = relRow!.relforcerowsecurity === true;
+      const roleConstrainedByRls = !serverRoleIsSuper && !serverRoleBypassesRls && (!isOwner || forceRls);
+
+      perTableReport.push({
+        table,
+        owner: owner!,
+        isOwner,
+        relrowsecurity: relRow!.relrowsecurity,
+        relforcerowsecurity: forceRls,
+        roleConstrainedByRls,
+      });
+    }
+
+    for (const r of perTableReport) {
+      console.log(
+        `[PG PRIVILEGE AUDIT] table=${r.table} owner=${r.owner} isOwner(serverRole)=${r.isOwner} ` +
+          `relrowsecurity=${r.relrowsecurity} relforcerowsecurity=${r.relforcerowsecurity} roleConstrainedByRls=${r.roleConstrainedByRls}`
+      );
+    }
+
+    // D. pg_policies — zero policy expected anywhere in schema public. No exception is currently
+    // authorized: if this fails, it means a policy was created outside the migrations in this
+    // repository (e.g. manually on the Supabase dashboard), which must be investigated, not
+    // silently accepted by widening this assertion.
+    const policies = await pgDb.queryAll<{ schemaname: string; tablename: string; policyname: string }>(
+      "SELECT schemaname, tablename, policyname FROM pg_policies WHERE schemaname = 'public'"
+    );
+    assert.equal(
+      policies.length,
+      0,
+      `Policies RLS inattendues dans le schéma public (aucune exception autorisée actuellement) : ${policies
+        .map((p) => `${p.tablename}.${p.policyname}`)
+        .join(', ')}`
+    );
+
+    // Deny-by-default consequence — checked per table, only where it can be verified concretely
+    // and safely (no blanket assumption). For storage_operations (whose minimal insertable shape
+    // this file already uses repeatedly via enqueueStorageOperation) we can genuinely prove the
+    // consequence: insert a row through this exact connection, then confirm whether that same
+    // connection can see it back. For any OTHER sensitive table found constrained, there is no
+    // generic safe way to construct a valid row across 13 different schemas without real
+    // execution to validate the INSERT against, so we deliberately FAIL LOUD instead of silently
+    // claiming the consequence was verified.
+    const storageOpsReport = perTableReport.find((r) => r.table === 'storage_operations');
+    assert.ok(storageOpsReport, 'storage_operations doit figurer dans le rapport par table');
+    if (storageOpsReport!.roleConstrainedByRls) {
+      const probeId = `sop-privaudit-${crypto.randomUUID().slice(0, 8)}`;
+      const nowIso = new Date().toISOString();
+      await pgDb.execute(
+        `INSERT INTO storage_operations (
+           id, operation_type, backend, storage_key, status, attempts, max_attempts,
+           next_attempt_at, created_at, updated_at
+         ) VALUES (?, 'DELETE_OBJECT', 'local-encrypted', ?, 'PENDING', 0, 5, ?, ?, ?)`,
+        [probeId, `priv-audit/${probeId}.enc`, nowIso, nowIso, nowIso]
+      );
+      const seenByOwnConnection = await pgDb.queryOne<{ id: string }>(
+        'SELECT id FROM storage_operations WHERE id = ?',
+        [probeId]
+      );
+      // Clean up unconditionally regardless of the outcome, via the same connection.
+      await pgDb.execute('DELETE FROM storage_operations WHERE id = ?', [probeId]);
+      assert.equal(
+        seenByOwnConnection,
+        null,
+        `Incohérence RLS : le rôle "${serverRole}" est signalé comme réellement soumis à RLS sur storage_operations ` +
+          `(ni propriétaire effectif, ni BYPASSRLS, ni superuser), sans policy existante — la ligne qu'il vient d'insérer ` +
+          `devrait pourtant lui être invisible par refus par défaut ; elle ne l'est pas.`
+      );
+      console.log(
+        '[PG PRIVILEGE AUDIT] storage_operations : conséquence "refus par défaut" vérifiée concrètement par insertion/lecture réelle.'
+      );
+    }
+    for (const r of perTableReport) {
+      if (r.table !== 'storage_operations' && r.roleConstrainedByRls) {
+        assert.fail(
+          `Le rôle "${serverRole}" est détecté comme réellement soumis à RLS sur "${r.table}" (ni propriétaire, ni BYPASSRLS, ni superuser), ` +
+            `sans policy existante. Aucune vérification générique sûre de la conséquence "refus par défaut" n'est implémentée pour cette table ` +
+            `(schéma de ligne minimale non défini ici) : ce cas doit être investigué manuellement plutôt que silencieusement validé.`
+        );
+      }
+    }
+
+    // E. Direct ACL grants via aclexplode(relacl) — PUBLIC is NOT an ordinary role: it has no row
+    // in pg_roles, and in the ACL array it is represented by grantee = 0. We read this directly
+    // from the catalog rather than relying solely on has_table_privilege's special-cased 'public'
+    // argument. For anon/authenticated (only if they actually exist — never assumed) we check BOTH
+    // the direct ACL (aclexplode, grantee = role oid) AND the effective privilege
+    // (has_table_privilege, which also accounts for privileges inherited through role membership).
+    // A direct/effective mismatch is logged explicitly rather than silently resolved either way.
+    const PUBLIC_GRANTEE_OID = 0;
+
+    async function fetchDirectAclPrivileges(table: string): Promise<Map<number, Set<string>>> {
+      const rows = await pgDb.queryAll<{ grantee: number; privilege_type: string }>(
+        `SELECT a.grantee, a.privilege_type
+         FROM pg_class c, aclexplode(c.relacl) a
+         WHERE c.oid = ?::regclass`,
+        [`public.${table}`]
+      );
+      const byGrantee = new Map<number, Set<string>>();
+      for (const row of rows) {
+        const set = byGrantee.get(row.grantee) ?? new Set<string>();
+        set.add(row.privilege_type);
+        byGrantee.set(row.grantee, set);
+      }
+      return byGrantee;
+    }
+
+    async function lookupRoleOid(roleName: string): Promise<number | null> {
+      const row = await pgDb.queryOne<{ oid: number }>('SELECT oid FROM pg_roles WHERE rolname = ?', [roleName]);
+      return row ? Number(row.oid) : null;
+    }
+
+    const anonOid = await lookupRoleOid('anon');
+    if (anonOid === null) {
+      console.log('[PG PRIVILEGE AUDIT] rôle "anon" absent de cet environnement de test — non vérifié, non supposé.');
+    }
+    const authenticatedOid = await lookupRoleOid('authenticated');
+    if (authenticatedOid === null) {
+      console.log(
+        '[PG PRIVILEGE AUDIT] rôle "authenticated" absent de cet environnement de test — non vérifié, non supposé.'
+      );
+    }
+
+    // has_table_privilege/has_schema_privilege accept the literal (lowercase) string 'public' as
+    // the PUBLIC pseudo-role argument — this is documented PostgreSQL behaviour, not a role
+    // lookup, and is used here only for the EFFECTIVE-privilege cross-check, never alone.
+    const namedRolesToProbe: Array<{ label: string; effectiveArg: string; aclOid: number }> = [
+      { label: 'public', effectiveArg: 'public', aclOid: PUBLIC_GRANTEE_OID },
+    ];
+    if (anonOid !== null) namedRolesToProbe.push({ label: 'anon', effectiveArg: 'anon', aclOid: anonOid });
+    if (authenticatedOid !== null) {
+      namedRolesToProbe.push({ label: 'authenticated', effectiveArg: 'authenticated', aclOid: authenticatedOid });
+    }
+
+    for (const { label, effectiveArg, aclOid } of namedRolesToProbe) {
+      const schemaUsageEffective = await pgDb.queryOne<{ has: boolean }>(
+        "SELECT has_schema_privilege(?, 'public', 'USAGE') AS has",
+        [effectiveArg]
+      );
+      assert.equal(
+        schemaUsageEffective?.has,
+        false,
+        `${label} ne doit avoir aucun privilège USAGE effectif (direct ou hérité) sur le schéma public`
+      );
+
+      for (const table of SENSITIVE_TABLES) {
+        const directAcl = await fetchDirectAclPrivileges(table);
+        const directPrivs = directAcl.get(aclOid) ?? new Set<string>();
+
+        for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+          const hasDirect = directPrivs.has(priv);
+
+          const effectiveRow = await pgDb.queryOne<{ has: boolean }>(
+            `SELECT has_table_privilege(?, ?, ?) AS has`,
+            [effectiveArg, `public.${table}`, priv]
+          );
+          const hasEffective = Boolean(effectiveRow?.has);
+
+          if (hasDirect !== hasEffective) {
+            console.log(
+              `[PG PRIVILEGE AUDIT] divergence direct/effectif pour ${label} sur public.${table} (${priv}) : ` +
+                `ACL directe (aclexplode, grantee=${aclOid})=${hasDirect}, effectif (has_table_privilege, héritage inclus)=${hasEffective}`
+            );
+          }
+
+          // The EFFECTIVE privilege is what actually governs real-world access (it already
+          // accounts for privileges inherited through role membership), so it is the one
+          // asserted. A direct/effective mismatch above is still surfaced, never silenced.
+          assert.equal(
+            hasEffective,
+            false,
+            `${label} ne doit avoir aucun privilège effectif ${priv} sur public.${table}`
+          );
+        }
+      }
+    }
+
+    // F. Server role's OWN effective privileges, for all 13 sensitive tables — the worker and the
+    // application genuinely need these; absence here would be a functional regression, not a
+    // security win. Checked for USAGE on schema public and SELECT/INSERT/UPDATE/DELETE per table.
+    const serverSchemaUsage = await pgDb.queryOne<{ has: boolean }>(
+      "SELECT has_schema_privilege(?, 'public', 'USAGE') AS has",
+      [serverRole]
+    );
+    assert.equal(
+      serverSchemaUsage?.has,
+      true,
+      `Le rôle serveur "${serverRole}" doit disposer du privilège USAGE sur le schéma public`
+    );
+
+    for (const table of SENSITIVE_TABLES) {
+      for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+        const row = await pgDb.queryOne<{ has: boolean }>(
+          `SELECT has_table_privilege(?, ?, ?) AS has`,
+          [serverRole, `public.${table}`, priv]
+        );
+        assert.equal(
+          row?.has,
+          true,
+          `Le rôle serveur "${serverRole}" doit disposer du privilège ${priv} sur public.${table}`
+        );
+      }
+    }
+    // storage_operations is the one table whose worker-critical privileges (SELECT to poll/claim,
+    // UPDATE to transition status, INSERT to enqueue) are also exercised end-to-end by the
+    // adjacent "PostgreSQL STORAGE OUTBOX" test in this same file — the checks above are the
+    // direct privilege-level counterpart to that behavioural proof.
+
+    const forceRlsTables = perTableReport.filter((r) => r.relforcerowsecurity).map((r) => r.table);
+    console.log(
+      `[PG PRIVILEGE AUDIT] résumé : policies=${policies.length}, tables sensibles avec FORCE ROW LEVEL SECURITY=${forceRlsTables.length ? forceRlsTables.join(',') : 'aucune'}`
+    );
+
     // 5. Verify all 33 performance indexes exist
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
