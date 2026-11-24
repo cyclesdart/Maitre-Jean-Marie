@@ -783,12 +783,20 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   const mig004Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/004_lot_s3_supabase_rls.up.sql'), 'utf8');
   const mig005Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/005_lot_s4_s5_rate_quota.up.sql'), 'utf8');
   const mig006Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/006_lot_storage_outbox.up.sql'), 'utf8');
+  const mig007Pg = fs.readFileSync(
+    path.resolve(process.cwd(), 'migrations/pg/007_lot_s3_fix_public_schema_usage.up.sql'),
+    'utf8'
+  );
 
   assert.match(mig004Pg, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC/i);
   assert.match(mig004Pg, /REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC/i);
   assert.match(mig004Pg, /REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC/i);
   assert.match(mig004Pg, /ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC/i);
   assert.match(mig004Pg, /ARRAY\['anon', 'authenticated'\]/);
+
+  // Migration 007 closes the residual PUBLIC USAGE grant on schema public that
+  // object-level REVOKEs in 004 did not remove (see migration 007's own comment).
+  assert.match(mig007Pg, /REVOKE ALL ON SCHEMA public FROM PUBLIC;/i);
 
   // All 35 application tables + schema_migrations = 36 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006
   const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}`;
@@ -805,13 +813,13 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   // Trigger functions must use SECURITY INVOKER + fixed search_path and NEVER SECURITY DEFINER
   assert.match(mig003Pg, /SECURITY INVOKER/i);
   assert.match(mig003Pg, /SET search_path = pg_catalog, public/i);
-  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}`), false);
+  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig007Pg}`), false);
 
-  // Verify SQLite local migration tracker recorded all 6 migrations (001..006)
+  // Verify SQLite local migration tracker recorded all 7 migrations (001..007)
   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
   assert.deepEqual(
     applied.map((r) => r.version),
-    ['001', '002', '003', '004', '005', '006']
+    ['001', '002', '003', '004', '005', '006', '007']
   );
 });
 
