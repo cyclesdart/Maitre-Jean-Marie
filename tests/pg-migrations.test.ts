@@ -443,6 +443,94 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
     // adjacent "PostgreSQL STORAGE OUTBOX" test in this same file — the checks above are the
     // direct privilege-level counterpart to that behavioural proof.
 
+    // G. service_role (Supabase platform role) — OBSERVATIONAL ONLY. Unlike PUBLIC/anon/authenticated,
+    // this role is never assumed to exist, and its privileges are never held to the deny-by-default
+    // expectations that apply to those three: service_role exists specifically to be granted broad,
+    // RLS-bypassing access by Supabase's own platform conventions, so finding it present and
+    // privileged is not a failure here — it is simply recorded, exactly as found, for a human to
+    // review. This application's own server code never uses service_role (verified statically: no
+    // reference to it anywhere outside this test/documentation), so nothing below asserts pass/fail
+    // on its values — only its presence/absence and its real privileges are logged.
+    const serviceRoleOid = await lookupRoleOid('service_role');
+    if (serviceRoleOid === null) {
+      console.log(
+        '[PG PRIVILEGE AUDIT] rôle "service_role" absent de cet environnement de test — non vérifié, non supposé.'
+      );
+    } else {
+      const serviceRoleAttrs = await pgDb.queryOne<{ rolsuper: boolean; rolbypassrls: boolean }>(
+        'SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = ?',
+        ['service_role']
+      );
+      assert.ok(serviceRoleAttrs, 'service_role doit être visible dans pg_roles puisque son oid a été résolu');
+      console.log(
+        `[PG PRIVILEGE AUDIT] service_role : rolsuper=${serviceRoleAttrs!.rolsuper} rolbypassrls=${serviceRoleAttrs!.rolbypassrls}`
+      );
+
+      const serviceSchemaUsage = await pgDb.queryOne<{ has: boolean }>(
+        "SELECT has_schema_privilege('service_role', 'public', 'USAGE') AS has"
+      );
+      console.log(
+        `[PG PRIVILEGE AUDIT] service_role : USAGE effectif sur schema public=${Boolean(serviceSchemaUsage?.has)}`
+      );
+
+      for (const table of SENSITIVE_TABLES) {
+        const owner = ownerByTable.get(table);
+        const directAcl = await fetchDirectAclPrivileges(table);
+        const serviceDirectPrivs = directAcl.get(serviceRoleOid) ?? new Set<string>();
+        const publicDirectPrivs = directAcl.get(PUBLIC_GRANTEE_OID) ?? new Set<string>();
+
+        for (const priv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+          const hasDirect = serviceDirectPrivs.has(priv);
+          const grantedToPublic = publicDirectPrivs.has(priv);
+          const effectiveRow = await pgDb.queryOne<{ has: boolean }>(
+            `SELECT has_table_privilege('service_role', ?, ?) AS has`,
+            [`public.${table}`, priv]
+          );
+          const hasEffective = Boolean(effectiveRow?.has);
+          // Effective-but-not-direct-and-not-via-PUBLIC means the privilege reaches service_role
+          // only through membership in some other role (role inheritance), never asserted — logged.
+          const viaRoleMembershipOnly = hasEffective && !hasDirect && !grantedToPublic;
+
+          console.log(
+            `[PG PRIVILEGE AUDIT] service_role sur public.${table} (${priv}, propriétaire=${owner}) : ` +
+              `direct=${hasDirect} viaPUBLIC=${grantedToPublic} viaAppartenanceRole=${viaRoleMembershipOnly} effectif=${hasEffective}`
+          );
+        }
+      }
+
+      const serviceSequenceRows = await pgDb.queryAll<{ sequencename: string }>(
+        "SELECT sequencename FROM pg_sequences WHERE schemaname = 'public'"
+      );
+      for (const seq of serviceSequenceRows) {
+        const row = await pgDb.queryOne<{ has: boolean }>(
+          `SELECT has_sequence_privilege('service_role', ?, 'USAGE') AS has`,
+          [`public.${seq.sequencename}`]
+        );
+        console.log(
+          `[PG PRIVILEGE AUDIT] service_role sur sequence public.${seq.sequencename} : USAGE effectif=${Boolean(row?.has)}`
+        );
+      }
+
+      // Only the trigger functions introduced by this project's own migrations (003) are relevant
+      // here — not every function PostgreSQL/Supabase may have installed in public.
+      const serviceFunctionRows = await pgDb.queryAll<{ oid: number; proname: string }>(
+        `SELECT p.oid, p.proname
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname IN ('enforce_doc_req_linked_doc_same_case', 'enforce_sale_proof_history_same_case')`
+      );
+      for (const fn of serviceFunctionRows) {
+        const row = await pgDb.queryOne<{ has: boolean }>(
+          `SELECT has_function_privilege('service_role', ?, 'EXECUTE') AS has`,
+          [fn.oid]
+        );
+        console.log(
+          `[PG PRIVILEGE AUDIT] service_role sur fonction public.${fn.proname} : EXECUTE effectif=${Boolean(row?.has)}`
+        );
+      }
+    }
+
     const forceRlsTables = perTableReport.filter((r) => r.relforcerowsecurity).map((r) => r.table);
     console.log(
       `[PG PRIVILEGE AUDIT] résumé : policies=${policies.length}, tables sensibles avec FORCE ROW LEVEL SECURITY=${forceRlsTables.length ? forceRlsTables.join(',') : 'aucune'}`

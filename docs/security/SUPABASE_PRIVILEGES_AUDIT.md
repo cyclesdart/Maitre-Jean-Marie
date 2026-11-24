@@ -126,3 +126,18 @@ WHERE n.nspname = 'public';
 ```
 
 > **Note opérationnelle** : En environnement Supabase, il est également recommandé de désactiver ou restreindre l'exposition du schéma `public` dans *Project Settings → Data API* si le frontend n'utilise pas PostgREST. La migration `004` assure la défense en profondeur côté PostgreSQL indépendamment du panneau de contrôle.
+
+---
+
+## 4. `service_role` — distinction avec le rôle de connexion `postgres`, et limites de l'audit automatisé
+
+### 4.1 Deux rôles distincts, à ne jamais confondre
+- **`postgres`** (via le pooler Supavisor, utilisateur `postgres.<project-ref>`) est le **rôle de connexion réellement utilisé par cette application**, pour toutes les requêtes SQL du backend Express (`server/db.ts`, `DATABASE_URL`/`TEST_DATABASE_URL`). C'est ce rôle, pas `service_role`, qui apparaît comme `current_user` dans les logs d'audit CI (`rolbypassrls=true` observé en conditions réelles sur `lrp-test`).
+- **`service_role`** est un rôle **provisionné par la plateforme Supabase elle-même** (avec `anon` et `authenticated`), destiné à l'usage de PostgREST / Supabase Data API lorsqu'un appel présente la clé de service (`SUPABASE_SERVICE_ROLE_KEY`). **Ce dépôt ne l'utilise jamais** : une recherche exhaustive dans `server/`, `scripts/` et les migrations ne retourne aucune occurrence de `service_role` ni de `SUPABASE_SERVICE_ROLE_KEY`. L'application ne détient même pas cette clé dans sa configuration (`.env.example`).
+- Conséquence : les restrictions de moindre privilège des migrations `004`/`007` (qui ciblent `PUBLIC`, `anon`, `authenticated`) ne s'appliquent **jamais** à `service_role` — ce n'est pas un oubli, c'est hors périmètre : `service_role` est conçu pour contourner RLS par défaut (`rolbypassrls` typique), au même titre que `postgres`.
+
+### 4.2 Limites de l'audit automatisé
+- `tests/pg-migrations.test.ts` recherche désormais `service_role` via `lookupRoleOid()`, le même mécanisme déjà utilisé pour `anon`/`authenticated`, **sans jamais supposer son existence** ni lui imposer les attentes de refus par défaut destinées à `PUBLIC`/`anon`/`authenticated`.
+- **Si `service_role` est absent** de l'environnement testé (ce qui peut arriver sur une instance PostgreSQL non-Supabase, ou un sous-ensemble de rôles non encore provisionné) : le test logue explicitement son absence et continue — aucun échec n'est provoqué par cette absence.
+- **Si `service_role` est présent** : le test relève et logue (sans assertion de conformité, puisqu'un privilège large y est normal et attendu) `rolsuper`, `rolbypassrls`, le propriétaire de chacune des 13 tables sensibles, le privilège `USAGE` effectif sur le schéma `public`, les privilèges `SELECT`/`INSERT`/`UPDATE`/`DELETE` directs (ACL, `aclexplode`) et effectifs (`has_table_privilege`, héritage inclus) sur ces 13 tables, en distinguant un privilège venant directement de `PUBLIC`, un privilège hérité d'une appartenance à un autre rôle, ou un grant direct propre à `service_role` — ainsi que l'usage des séquences du schéma `public` et le droit d'exécution sur les deux fonctions trigger de la migration `003`.
+- Cet audit reste **une photographie en lecture seule** : il ne modifie, ne révoque et n'accorde aucun privilège. Il ne vérifie pas non plus le réglage *Data API* du tableau de bord Supabase (hors de portée SQL) ni la rotation ou la fuite éventuelle de la clé `service_role`, qui restent des contrôles opérationnels distincts, hors du périmètre de ce dépôt.
