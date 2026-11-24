@@ -1,0 +1,22 @@
+-- Migration 007 (PostgreSQL): Fix residual PUBLIC USAGE privilege on schema "public"
+--
+-- Why this revocation is necessary:
+-- PostgreSQL grants USAGE (and, pre-15, CREATE) on schema "public" to the PUBLIC
+-- pseudo-role by default on every new database. Migration 004 revoked PUBLIC's
+-- object-level privileges on all tables/sequences/functions in schema public, and
+-- revoked schema USAGE specifically for the anon/authenticated roles, but never
+-- revoked PostgreSQL's own default PUBLIC USAGE grant on the schema itself. A real
+-- PostgreSQL integration run against the lrp-test database caught this gap via an
+-- effective-privilege assertion (has_schema_privilege('public', 'public', 'USAGE')).
+--
+-- Why this fix is a new migration instead of an edit to migration 004:
+-- Migration 004 was already applied (and recorded with its checksum) against the
+-- real Supabase staging database before this gap was discovered. The migration
+-- runner (server/migrations.ts) treats any already-applied migration file whose
+-- content changes as a compromised integrity state and refuses to proceed
+-- ("Intégrité migration compromise"). Migrations that have already run anywhere
+-- must never be rewritten retroactively; any further correction has to be carried
+-- by a new, additively-numbered migration so that every environment — regardless
+-- of which migrations it has already applied — converges to the same end state
+-- through forward-only, replayable steps.
+REVOKE ALL ON SCHEMA public FROM PUBLIC;

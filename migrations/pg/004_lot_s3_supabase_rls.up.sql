@@ -5,11 +5,6 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 
--- PostgreSQL grants USAGE (and, pre-15, CREATE) on schema "public" to the PUBLIC
--- pseudo-role by default on every new database. The object-level REVOKEs above do
--- not remove this schema-level grant, so it must be revoked explicitly here.
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC;
