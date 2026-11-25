@@ -165,6 +165,47 @@ export interface TransmissionRecord {
   updatedAt: string;
 }
 
+export interface TransmissionAttemptRecord {
+  id: string;
+  caseId: string;
+  actorUserId: string;
+  allowed: boolean;
+  rejectionReasons: string[];
+  completenessScore: number;
+  createdAt: string;
+}
+
+export interface TransmissionStatusHistoryEntry {
+  id: string;
+  transmissionId: string;
+  kind: 'STATUS_TRANSITION' | 'SALE_PROOF';
+  fromStatus?: TransmissionStatus | null;
+  toStatus?: TransmissionStatus | null;
+  stage?: 'DECLARED' | 'JUSTIFIED' | 'VALIDATED' | 'REJECTED' | null;
+  outcome: 'APPLIED' | 'REJECTED';
+  actorName: string;
+  actorRole: string;
+  reason?: string | null;
+  proofType?: SaleProofType | null;
+  proofReference?: string | null;
+  proofDocument?: { id: string; fileName: string } | null;
+  isReceiptAcknowledgement: boolean;
+  receiptNote?: string | null;
+  notificationEventType?: string | null;
+  createdAt: string;
+}
+
+export interface TransmissionHistoryEntry {
+  transmission: Pick<TransmissionRecord, 'id' | 'recipientName' | 'recipientType' | 'status' | 'createdAt' | 'updatedAt'>;
+  timeline: TransmissionStatusHistoryEntry[];
+}
+
+export interface CaseTransmissionHistory {
+  caseId: string;
+  attempts: TransmissionAttemptRecord[];
+  transmissions: TransmissionHistoryEntry[];
+}
+
 export interface CaseSummary {
   id: string;
   reference: string;
@@ -215,7 +256,25 @@ export interface TransmissionReadiness {
   missingOrUnvalidatedTitles: string[];
 }
 
-export interface MediaArticle {
+export type MediaEditorialStatus = 'BROUILLON' | 'EN_REVUE' | 'VALIDÉ' | 'PUBLIÉ' | 'ARCHIVÉ';
+
+export interface MediaProvenance {
+  authorUserId?: string | null;
+  sourceNote?: string | null;
+  credit?: string | null;
+  licenseNote?: string | null;
+}
+
+export interface MediaEditorialMeta extends MediaProvenance {
+  status: MediaEditorialStatus;
+  createdAt: string;
+  updatedAt: string;
+  unpublishedAt?: string | null;
+  validatedBy?: string | null;
+  validatedAt?: string | null;
+}
+
+export interface MediaArticle extends MediaEditorialMeta {
   id: string;
   slug: string;
   title: string;
@@ -226,10 +285,10 @@ export interface MediaArticle {
   readTimeMinutes: number;
   imageUrl: string;
   seoKeywords: string[];
-  publishedAt: string;
+  publishedAt: string | null;
 }
 
-export interface MediaVideo {
+export interface MediaVideo extends MediaEditorialMeta {
   id: string;
   title: string;
   series: string;
@@ -238,7 +297,25 @@ export interface MediaVideo {
   chapters: { time: string; label: string }[];
   transcript: string;
   summary: string;
-  publishedAt: string;
+  publishedAt: string | null;
+  sourceType: 'EXTERNAL_URL' | 'INTERNAL_STORAGE';
+  videoUrl?: string | null;
+  storageBackend?: string | null;
+  storageKey?: string | null;
+  relatedArticleId?: string | null;
+}
+
+export interface MediaEditorialHistoryEntry {
+  id: string;
+  contentType: 'ARTICLE' | 'VIDEO';
+  contentId: string;
+  fromStatus: MediaEditorialStatus | null;
+  toStatus: MediaEditorialStatus;
+  outcome: 'APPLIED' | 'REJECTED';
+  actorName: string;
+  actorRole: string;
+  note?: string | null;
+  createdAt: string;
 }
 
 export interface ChatSource {
@@ -252,6 +329,21 @@ export interface ChatResponsePayload {
   sources: ChatSource[];
   requiresHumanEscalation: boolean;
   guardTriggered: boolean;
+}
+
+export type NotificationCategory = 'TRANSMISSION' | 'SALE_PROOF' | 'SYSTEM';
+
+export interface NotificationRecord {
+  id: string;
+  category: NotificationCategory;
+  eventType: string;
+  title: string;
+  body: string;
+  caseId?: string | null;
+  referenceType?: string | null;
+  referenceId?: string | null;
+  readAt?: string | null;
+  createdAt: string;
 }
 
 export interface ScaleSimulationRow {

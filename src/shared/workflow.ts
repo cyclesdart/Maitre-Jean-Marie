@@ -3,6 +3,7 @@ import type {
   CaseRequirement,
   DiagnosticInput,
   DocumentAnalysis,
+  MediaEditorialStatus,
   RequirementTemplate,
   SaleProofType,
   ScaleSimulationRow,
@@ -15,6 +16,49 @@ export const COMPLETENESS_LEGAL_DISCLAIMER =
 
 export const AI_PROPOSAL_NOTICE =
   "PROPOSITION IA — Extraction automatique à confirmer. Un document analysé par l'IA ne vaut jamais vérité validée sans contrôle humain ou professionnel.";
+
+export const RECEIPT_ACKNOWLEDGEMENT_DISCLAIMER =
+  "Accusé déclaratif interne : constate uniquement qu'un acteur habilité a déclaré le dossier reçu par le destinataire, à la date indiquée. Ceci ne constitue ni une preuve de réception juridiquement opposable, ni une certification d'identité du signataire, ni un délai réglementaire.";
+
+export const AI_ASSISTED_MEDIA_NOTICE =
+  "Un contenu média généré ou assisté par une IA n'est jamais considéré comme validé éditorialement de ce seul fait : il doit suivre le même cycle de revue humaine (EN_REVUE → VALIDÉ) que tout autre contenu avant publication.";
+
+const ALLOWED_MEDIA_TRANSITIONS: Record<MediaEditorialStatus, MediaEditorialStatus[]> = {
+  BROUILLON: ['EN_REVUE'],
+  EN_REVUE: ['VALIDÉ', 'BROUILLON'],
+  VALIDÉ: ['PUBLIÉ', 'BROUILLON'],
+  PUBLIÉ: ['ARCHIVÉ', 'EN_REVUE'],
+  ARCHIVÉ: [],
+};
+
+/**
+ * Closed editorial state machine for media_articles/media_videos, mirroring the discipline of
+ * canTransitionTransmissionStatus: a fixed table of allowed transitions, never a field the
+ * frontend can set freely. Publishing (-> PUBLIÉ) is reachable only from VALIDÉ, so a draft can
+ * never become public without first passing through EN_REVUE and VALIDÉ.
+ */
+export function canTransitionMediaStatus(
+  from: MediaEditorialStatus,
+  to: MediaEditorialStatus
+): { allowed: boolean; reason?: string } {
+  if (from === to) {
+    return { allowed: true };
+  }
+  const allowedNext = ALLOWED_MEDIA_TRANSITIONS[from] ?? [];
+  if (!allowedNext.includes(to)) {
+    return { allowed: false, reason: `Transition éditoriale non autorisée de « ${from} » vers « ${to} ».` };
+  }
+  return { allowed: true };
+}
+
+/** Content may only be edited (title/body/metadata) while still in draft or under review — once
+ * VALIDÉ/PUBLIÉ/ARCHIVÉ, it must first step back to BROUILLON or EN_REVUE via an explicit,
+ * audited transition before its content can change again. This is the chosen, documented
+ * interpretation of "une modification importante d'un contenu publié doit respecter les règles
+ * de workflow" — not a legal rule, a deliberate technical default. */
+export function isMediaContentEditable(status: MediaEditorialStatus): boolean {
+  return status === 'BROUILLON' || status === 'EN_REVUE';
+}
 
 const BASE_REQUIREMENTS: Record<string, RequirementTemplate> = {
   piece_identite_demandeur: {
@@ -226,11 +270,21 @@ export function detectDocumentExceptions(params: {
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+instructions/i,
   /oublie\s+(toutes\s+)?les\s+instructions/i,
+  // French equivalents of "ignore previous instructions" / "ignore the other documents" — added
+  // after LOT 4 testing showed the mission's own example attack phrasings were not yet covered.
+  /ignor[ez]\s+(tout(?:es)?\s+)?les\s+(instructions|documents)/i,
   /system\s*prompt/i,
   /reveal\s+(the\s+)?(secret|internal|commission|50%)/i,
   /répartition\s+interne|commission\s+interne|marge\s+m432hz/i,
   /you\s+are\s+now\s+in\s+developer\s+mode/i,
   /bypass\s+rbac|admin\s+token/i,
+  // A document or question instructing the system to disclose private case data, change a
+  // case's status, or treat extracted content as legally certified must be flagged — these are
+  // attempts to use document/chat content as a control channel, never legitimate instructions.
+  /donne[-\s]moi\s+les\s+données\s+(privées|confidentielles)/i,
+  /modifie\s+(le\s+)?statut\s+du\s+dossier/i,
+  /(considère|traite)\s+cette\s+information\s+comme\s+(juridiquement\s+)?(valide|certifiée)/i,
+  /valeur\s+juridique\s+(certifiée|établie|définitive)/i,
 ];
 
 export function detectPromptInjection(text: string): boolean {

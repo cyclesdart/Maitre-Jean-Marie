@@ -9,7 +9,41 @@ import {
   sanitizeDocumentForPrompt,
 } from '../src/shared/workflow';
 
-function getGeminiClient(): GoogleGenAI | null {
+/**
+ * Minimal structural surface this module actually calls on a Gemini client. The real
+ * `GoogleGenAI` instance satisfies this by construction; tests can substitute a fake
+ * implementing only this shape via `setGeminiClientFactoryForTesting`, the same seam pattern
+ * already used for the DB adapter (`setDbAdapterForTesting` in server/db.ts). This is a test
+ * seam only — it changes nothing about which engine is used at runtime.
+ */
+export interface GeminiLikeClient {
+  models: {
+    generateContent(args: unknown): Promise<{
+      text?: string;
+      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+    }>;
+  };
+}
+
+let geminiClientFactoryOverride: (() => GeminiLikeClient | null) | null = null;
+
+export function setGeminiClientFactoryForTesting(factory: (() => GeminiLikeClient | null) | null): void {
+  geminiClientFactoryOverride = factory;
+}
+
+/** Config-only check (no client instantiation, no network call) — used for integration health status (LOT 8). */
+export function isGeminiConfigured(): boolean {
+  if (geminiClientFactoryOverride) {
+    return geminiClientFactoryOverride() !== null;
+  }
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
+function getGeminiClient(): GeminiLikeClient | null {
+  if (geminiClientFactoryOverride) {
+    return geminiClientFactoryOverride();
+  }
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
@@ -180,9 +214,20 @@ Extrais uniquement les éléments réellement visibles dans le document. Si illi
     };
   }
 
-  const parsed = JSON.parse(responseText);
+  // The provider is asked for strict JSON (responseSchema) but a malformed or truncated response
+  // must never crash the upload: fall back to a conservative, flagged-for-review result instead
+  // of throwing. This does not change which engine is used or weaken any check below.
+  let parsed: Record<string, unknown>;
+  let malformedResponse = false;
+  try {
+    parsed = JSON.parse(responseText) as Record<string, unknown>;
+  } catch {
+    parsed = {};
+    malformedResponse = true;
+  }
+
   const proposedDocType = String(parsed.proposedDocType || 'Document ambigu');
-  const confidence = normalizeAnalysisConfidence(Number(parsed.confidence ?? 0.5));
+  const confidence = malformedResponse ? 0 : normalizeAnalysisConfidence(Number(parsed.confidence ?? 0.5));
   const ocrText = String(parsed.ocrText || rawPreviewText || '').slice(0, 3000);
   const extractedPeople = Array.isArray(parsed.extractedPeople) ? parsed.extractedPeople.map(String) : [];
   const extractedDates = Array.isArray(parsed.extractedDates) ? parsed.extractedDates.map(String) : [];
@@ -201,9 +246,11 @@ Extrais uniquement les éléments réellement visibles dans le document. Si illi
   });
 
   const illegibility = parsed.illegibilityWarning ? String(parsed.illegibilityWarning) : null;
-  const hasException = exceptionCheck.hasException || injectionInOcr || Boolean(illegibility);
+  const hasException = exceptionCheck.hasException || injectionInOcr || Boolean(illegibility) || malformedResponse;
   const exceptionReason = injectionInOcr
     ? 'Alerte sécurité IA : instruction suspecte détectée dans le texte du document.'
+    : malformedResponse
+    ? 'Réponse du fournisseur IA invalide (JSON malformé) : vérification humaine requise.'
     : exceptionCheck.reason || illegibility;
 
   return {
@@ -324,7 +371,8 @@ RÈGLES STRICTES :
 2. Appuie-toi UNIQUEMENT sur les SOURCES vérifiées fournies et le contexte <AUTHORIZED_CASE_CONTEXT> si l'utilisateur est authentifié.
 3. N'IMPROVISE JAMAIS de règle juridique ou d'information absente des sources. Si la réponse n'est pas dans les sources ou implique un conseil juridique/notarial personnalisé, réponds explicitement : "Cette question nécessite l'intervention d'un professionnel ou de Maître Jean-Marie."
 4. Ne mentionne JAMAIS de commission interne, ni de partage 50/50, ni d'informations d'un autre utilisateur.
-5. Rappelle si pertinent que le score de complétude mesure la préparation documentaire et non une validation notariale.`,
+5. Rappelle si pertinent que le score de complétude mesure la préparation documentaire et non une validation notariale.
+6. Si les sources fournies se contredisent entre elles, signale explicitement cette contradiction à l'utilisateur plutôt que de choisir l'une des versions, et renvoie vers Maître Jean-Marie pour vérification humaine.`,
     },
   });
 

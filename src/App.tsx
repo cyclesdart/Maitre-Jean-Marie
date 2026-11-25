@@ -118,6 +118,11 @@ export default function App() {
     }
   }
 
+  async function handleOpenCaseFromNotification(caseId: string) {
+    await handleSelectCase(caseId);
+    setActiveView(session?.role === 'facilitator' || session?.role === 'admin' ? 'facilitateur' : 'espace');
+  }
+
   async function handleLogout() {
     if (session?.token) {
       await api.logout(session.token).catch(() => undefined);
@@ -135,6 +140,7 @@ export default function App() {
         session={session}
         onStartDossier={() => setDiagnosticOpen(true)}
         onOpenAuth={() => setAuthOpen(true)}
+        onOpenCaseFromNotification={handleOpenCaseFromNotification}
       />
 
       <main className="flex-1">

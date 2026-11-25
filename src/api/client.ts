@@ -1,10 +1,14 @@
 import type {
   CaseDetail,
   CaseSummary,
+  CaseTransmissionHistory,
   ChatResponsePayload,
   DiagnosticInput,
   MediaArticle,
+  MediaEditorialHistoryEntry,
   MediaVideo,
+  NotificationCategory,
+  NotificationRecord,
   SaleProofType,
   TerritoryCode,
   TransmissionReadiness,
@@ -144,6 +148,9 @@ export const api = {
   getTransmissionReadiness: (id: string, token: string) =>
     apiFetch<{ readiness: TransmissionReadiness }>(`/api/v1/cases/${id}/transmission-readiness`, {}, token),
 
+  getTransmissionHistory: (id: string, token: string) =>
+    apiFetch<{ history: CaseTransmissionHistory }>(`/api/v1/cases/${id}/transmission-history`, {}, token),
+
   createCase: (input: DiagnosticInput, token: string) =>
     apiFetch<{ case: CaseDetail }>(
       '/api/v1/cases',
@@ -226,6 +233,8 @@ export const api = {
       saleProofReference?: string;
       saleProofDocumentId?: string;
       notes?: string;
+      /** Optional declarative note, used only when status='REÇU'. Never a legal proof of receipt. */
+      receiptNote?: string;
     },
     token: string
   ) =>
@@ -245,6 +254,8 @@ export const api = {
   getMedia: () =>
     apiFetch<{ articles: MediaArticle[]; videos: MediaVideo[] }>('/api/v1/media'),
 
+  // Creates a new article as a BROUILLON (draft) — it is never public until explicitly
+  // transitioned through EN_REVUE -> VALIDÉ -> PUBLIÉ via transitionArticleStatus().
   publishArticle: (
     payload: {
       title: string;
@@ -255,15 +266,125 @@ export const api = {
     },
     token: string
   ) =>
-    apiFetch<{ articles: MediaArticle[] }>(
+    apiFetch<{ article: MediaArticle; articles: MediaArticle[] }>(
       '/api/v1/media/articles',
       { method: 'POST', body: JSON.stringify(payload) },
       token
     ),
 
+  getAdminArticles: (token: string) =>
+    apiFetch<{ articles: MediaArticle[] }>('/api/v1/admin/media/articles', {}, token),
+
+  updateArticle: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      category: MediaArticle['category'];
+      excerpt: string;
+      body: string;
+      territoryFocus: string;
+      readTimeMinutes: number;
+      seoKeywords: string[];
+      sourceNote: string;
+      credit: string;
+      licenseNote: string;
+    }>,
+    token: string
+  ) =>
+    apiFetch<{ article: MediaArticle }>(
+      `/api/v1/admin/media/articles/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
+  transitionArticleStatus: (id: string, toStatus: MediaArticle['status'], token: string, note?: string) =>
+    apiFetch<{ article: MediaArticle; articles: MediaArticle[] }>(
+      `/api/v1/admin/media/articles/${id}/status`,
+      { method: 'PATCH', body: JSON.stringify({ toStatus, note }) },
+      token
+    ),
+
+  deleteArticle: (id: string, token: string) =>
+    apiFetch<{ ok: boolean; articles: MediaArticle[] }>(
+      `/api/v1/admin/media/articles/${id}`,
+      { method: 'DELETE' },
+      token
+    ),
+
+  getArticleHistory: (id: string, token: string) =>
+    apiFetch<{ history: MediaEditorialHistoryEntry[] }>(`/api/v1/admin/media/articles/${id}/history`, {}, token),
+
+  getAdminVideos: (token: string) =>
+    apiFetch<{ videos: MediaVideo[] }>('/api/v1/admin/media/videos', {}, token),
+
+  // Write path for videos: today only an already-hosted external URL is accepted (videoUrl) — no
+  // video storage provider has been decided (docs/PROJECT_OPEN_DECISIONS.md D7).
+  createVideo: (
+    payload: {
+      title: string;
+      series?: string;
+      durationLabel?: string;
+      thumbnailUrl?: string;
+      chapters?: { time: string; label: string }[];
+      transcript?: string;
+      summary?: string;
+      videoUrl?: string;
+      relatedArticleId?: string;
+      sourceNote?: string;
+      credit?: string;
+      licenseNote?: string;
+    },
+    token: string
+  ) =>
+    apiFetch<{ video: MediaVideo; videos: MediaVideo[] }>(
+      '/api/v1/media/videos',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  updateVideo: (
+    id: string,
+    payload: Partial<{
+      title: string;
+      series: string;
+      durationLabel: string;
+      thumbnailUrl: string;
+      chapters: { time: string; label: string }[];
+      transcript: string;
+      summary: string;
+      videoUrl: string | null;
+      relatedArticleId: string | null;
+      sourceNote: string;
+      credit: string;
+      licenseNote: string;
+    }>,
+    token: string
+  ) =>
+    apiFetch<{ video: MediaVideo }>(
+      `/api/v1/admin/media/videos/${id}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    ),
+
+  transitionVideoStatus: (id: string, toStatus: MediaVideo['status'], token: string, note?: string) =>
+    apiFetch<{ video: MediaVideo; videos: MediaVideo[] }>(
+      `/api/v1/admin/media/videos/${id}/status`,
+      { method: 'PATCH', body: JSON.stringify({ toStatus, note }) },
+      token
+    ),
+
+  deleteVideo: (id: string, token: string) =>
+    apiFetch<{ ok: boolean; videos: MediaVideo[] }>(`/api/v1/admin/media/videos/${id}`, { method: 'DELETE' }, token),
+
+  getVideoHistory: (id: string, token: string) =>
+    apiFetch<{ history: MediaEditorialHistoryEntry[] }>(`/api/v1/admin/media/videos/${id}/history`, {}, token),
+
   getObservatoire: () =>
     apiFetch<{
       anonymizationNotice: string;
+      confidentialityNotice: string;
+      methodologyVersion: string;
+      calculatedAt: string;
       totalCases: number;
       averageCompletenessScore: number;
       totalDocumentsAnalyzed: number;
@@ -272,6 +393,65 @@ export const api = {
       byCaseType: { caseType: string; count: number }[];
       topMissingDocuments: { title: string; cnt: number }[];
     }>('/api/v1/analytics/observatoire'),
+
+  // facilitator/admin only — see docs/PROJECT_OPEN_DECISIONS.md D8 for why this is not public.
+  getObservatoireDetailed: (
+    filters: { territory?: TerritoryCode; caseType?: string; dateFrom?: string; dateTo?: string },
+    token: string
+  ) => {
+    const query = new URLSearchParams();
+    if (filters.territory) query.set('territory', filters.territory);
+    if (filters.caseType) query.set('caseType', filters.caseType);
+    if (filters.dateFrom) query.set('dateFrom', filters.dateFrom);
+    if (filters.dateTo) query.set('dateTo', filters.dateTo);
+    const qs = query.toString();
+    return apiFetch<{
+      anonymizationNotice: string;
+      confidentialityNotice: string;
+      methodologyVersion: string;
+      calculatedAt: string;
+      appliedFilters: Record<string, string | null>;
+      totalCases: number;
+      averageCompletenessScore: number;
+      totalDocumentsAnalyzed: number;
+      averageDocsPerCase: number;
+      byTerritory: { territory: string; count: number }[];
+      byCaseType: { caseType: string; count: number }[];
+      byCommune: { commune: string; count: number }[];
+      byTransmissionStatus: { status: string; count: number }[];
+    }>(`/api/v1/analytics/observatoire/detailed${qs ? `?${qs}` : ''}`, {}, token);
+  },
+
+  listNotifications: (
+    params: { page?: number; pageSize?: number; status?: 'ALL' | 'UNREAD' | 'READ'; category?: NotificationCategory },
+    token: string
+  ) => {
+    const query = new URLSearchParams();
+    if (params.page) query.set('page', String(params.page));
+    if (params.pageSize) query.set('pageSize', String(params.pageSize));
+    if (params.status) query.set('status', params.status);
+    if (params.category) query.set('category', params.category);
+    const qs = query.toString();
+    return apiFetch<{
+      notifications: NotificationRecord[];
+      total: number;
+      unreadCount: number;
+      page: number;
+      pageSize: number;
+    }>(`/api/v1/notifications${qs ? `?${qs}` : ''}`, {}, token);
+  },
+
+  getUnreadNotificationCount: (token: string) =>
+    apiFetch<{ unreadCount: number }>('/api/v1/notifications/unread-count', {}, token),
+
+  markNotificationRead: (id: string, token: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/notifications/${id}/read`, { method: 'PATCH' }, token),
+
+  markNotificationUnread: (id: string, token: string) =>
+    apiFetch<{ ok: boolean }>(`/api/v1/notifications/${id}/unread`, { method: 'PATCH' }, token),
+
+  markAllNotificationsRead: (token: string) =>
+    apiFetch<{ updated: number }>('/api/v1/notifications/read-all', { method: 'PATCH' }, token),
 
   getInternalConsole: (token: string) =>
     apiFetch<Record<string, unknown>>('/api/v1/partners/internal-console', {}, token),

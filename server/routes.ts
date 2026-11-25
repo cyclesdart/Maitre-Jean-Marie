@@ -3,7 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
-import type { SaleProofType, TerritoryCode, TransmissionStatus, UserRole, ValidationActor } from '../src/shared/types';
+import type {
+  CaseTypeCode,
+  MediaArticle,
+  MediaVideo,
+  NotificationCategory,
+  SaleProofType,
+  TerritoryCode,
+  TransmissionStatus,
+  UserRole,
+  ValidationActor,
+} from '../src/shared/types';
 import {
   canTransitionTransmissionStatus,
   DEFAULT_ECONOMICS_ASSUMPTIONS,
@@ -22,15 +32,42 @@ import {
 import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
 import { getDb } from './db';
 import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
+import { listCrossReferencesForCase, reconcileCaseDocuments, reviewCrossReference } from './documentReconciliation';
+import { integrationRegistry } from './integrations';
+import {
+  createArticle,
+  createVideo,
+  deleteArticle,
+  deleteVideo,
+  getMediaEditorialHistory,
+  listAllArticlesForAdmin,
+  listAllVideosForAdmin,
+  transitionArticleStatus,
+  transitionVideoStatus,
+  updateArticleMetadata,
+  updateVideoMetadata,
+  type MediaActor,
+} from './mediaWorkflow';
+import {
+  buildNotificationDedupKey,
+  countUnreadNotifications,
+  createNotification,
+  listNotificationsForUser,
+  markAllNotificationsRead,
+  markNotificationReadState,
+  type NotificationStatusFilter,
+} from './notifications';
+import { exportObservatoireCsv, getDetailedObservatoireStats, getPublicObservatoireStats } from './observatory';
 import { runControlledOrphanCleanup } from './orphanCleanup';
 import {
   createCaseFromDiagnostic,
   getCaseDetail,
-  getObservatoireStats,
+  getTransmissionHistoryForCase,
   listCasesForActor,
   listMediaArticles,
   listMediaVideos,
   recomputeCaseMetrics,
+  recordTransmissionStatusHistory,
   retrieveRagSources,
 } from './repository';
 import {
@@ -71,6 +108,8 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024 },
 });
+
+class TransmissionStatusConflictError extends Error {}
 
 function wrapAsyncHandler(fn: unknown): unknown {
   if (typeof fn !== 'function') return fn;
@@ -236,7 +275,7 @@ export function createApiRouter(): express.Router {
 
       const authCheck = await verifyPasswordWithUpgrade(String(password), String(user.password_hash));
       if (!authCheck.valid) {
-        const lockedNow = await recordFailedLoginAttempt(String(user.id), Number(user.failed_login_count ?? 0));
+        const lockedNow = await recordFailedLoginAttempt(String(user.id));
         await writeAuditLog({
           actorUserId: String(user.id),
           actorRole: String(user.role),
@@ -1146,6 +1185,29 @@ export function createApiRouter(): express.Router {
     res.json({ readiness: evaluateTransmissionReadiness(detail) });
   });
 
+  // Consultation sécurisée de l'historique des transmissions d'un dossier (LOT 3) : tentatives
+  // bloquées pré-transmission +, pour chaque transmission réelle, sa timeline fusionnée
+  // (transitions de statut + preuve de vente). Même contrôle d'accès que les autres lectures de
+  // dossier — aucune donnée n'est exposée à un acteur non autorisé sur ce dossier.
+  router.get('/cases/:id/transmission-history', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const detail = await getCaseDetail(String(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Dossier introuvable.' });
+      return;
+    }
+    const authz = await authorizeCaseAccess({
+      actor: req.user!,
+      caseId: detail.id,
+      ownerUserId: detail.ownerUserId,
+      action: 'read',
+    });
+    if (!authz.allowed) {
+      res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+      return;
+    }
+    res.json({ history: await getTransmissionHistoryForCase(detail.id) });
+  });
+
   // ---------------------------------------------------------------------------
   // 3. REQUIREMENTS, DOCUMENTS, ENCRYPTED STORAGE & ANTIVIRUS
   // ---------------------------------------------------------------------------
@@ -1631,6 +1693,113 @@ export function createApiRouter(): express.Router {
     res.json({ exceptions: rows });
   });
 
+  // Cross-document reconciliation (LOT 4): compares already-extracted structured fields across
+  // a case's documents. Never re-invokes Gemini, never resolves a divergence automatically —
+  // facilitator/admin only, same access discipline as /analysis/exceptions.
+  router.post(
+    '/cases/:id/documents/reconcile',
+    requireRole('facilitator', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const detail = await getCaseDetail(String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Dossier introuvable.' });
+        return;
+      }
+      const authz = await authorizeCaseAccess({
+        actor: req.user!,
+        caseId: detail.id,
+        ownerUserId: detail.ownerUserId,
+        action: 'validate_document',
+      });
+      if (!authz.allowed) {
+        res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+        return;
+      }
+      const result = await reconcileCaseDocuments(detail.id);
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'DOCUMENT_RECONCILIATION_RUN',
+        resourceType: 'case',
+        resourceId: detail.id,
+        ipAddress: req.ip,
+        details: { analysisRunId: result.analysisRunId, findingsCreated: result.findingsCreated },
+      });
+      res.json({ ...result, crossReferences: await listCrossReferencesForCase(detail.id) });
+    }
+  );
+
+  router.get(
+    '/cases/:id/documents/cross-references',
+    requireRole('facilitator', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const detail = await getCaseDetail(String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Dossier introuvable.' });
+        return;
+      }
+      const authz = await authorizeCaseAccess({
+        actor: req.user!,
+        caseId: detail.id,
+        ownerUserId: detail.ownerUserId,
+        action: 'validate_document',
+      });
+      if (!authz.allowed) {
+        res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+        return;
+      }
+      res.json({ crossReferences: await listCrossReferencesForCase(detail.id) });
+    }
+  );
+
+  router.patch(
+    '/cases/:id/documents/cross-references/:refId/review',
+    requireRole('facilitator', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const { reviewStatus, note } = req.body ?? {};
+      if (!['CONFIRME', 'REJETE', 'RESOLU'].includes(String(reviewStatus))) {
+        res.status(400).json({ error: "reviewStatus doit être 'CONFIRME', 'REJETE' ou 'RESOLU'." });
+        return;
+      }
+      const detail = await getCaseDetail(String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Dossier introuvable.' });
+        return;
+      }
+      const authz = await authorizeCaseAccess({
+        actor: req.user!,
+        caseId: detail.id,
+        ownerUserId: detail.ownerUserId,
+        action: 'validate_document',
+      });
+      if (!authz.allowed) {
+        res.status(authz.status).json({ error: authz.reason || 'Accès refusé.' });
+        return;
+      }
+      const { found } = await reviewCrossReference({
+        id: String(req.params.refId),
+        caseId: detail.id,
+        reviewStatus: reviewStatus as 'CONFIRME' | 'REJETE' | 'RESOLU',
+        reviewedBy: req.user!.fullName,
+        reviewNote: note ? String(note) : null,
+      });
+      if (!found) {
+        res.status(404).json({ error: 'Élément de rapprochement introuvable dans ce dossier.' });
+        return;
+      }
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'DOCUMENT_CROSS_REFERENCE_REVIEWED',
+        resourceType: 'document_cross_reference',
+        resourceId: String(req.params.refId),
+        ipAddress: req.ip,
+        details: { reviewStatus },
+      });
+      res.json({ crossReferences: await listCrossReferencesForCase(detail.id) });
+    }
+  );
+
   // ---------------------------------------------------------------------------
   // 4. FACILITATION (Maître Jean-Marie & M432Hz Multi-Actor Validation)
   // ---------------------------------------------------------------------------
@@ -1895,6 +2064,23 @@ export function createApiRouter(): express.Router {
         ipAddress: req.ip,
         details: { reasons: readiness.reasons, completenessScore: detail.completenessScore },
       });
+      // Best-effort internal notification to the dossier owner — never throws, never blocks the response.
+      await createNotification({
+        userId: detail.ownerUserId,
+        category: 'TRANSMISSION',
+        eventType: 'TRANSMISSION_BLOCKED_INCOMPLETE',
+        title: 'Transmission refusée : dossier incomplet',
+        body: `Votre dossier ${detail.reference} ne peut pas encore être transmis (${detail.completenessScore} % complet) : ${readiness.reasons[0]}`,
+        caseId: detail.id,
+        referenceType: 'case',
+        referenceId: detail.id,
+        dedupKey: buildNotificationDedupKey([
+          'TRANSMISSION_BLOCKED_INCOMPLETE',
+          detail.id,
+          detail.completenessScore,
+          readiness.reasons.join(';'),
+        ]),
+      });
       res.status(422).json({
         error: `Transmission refusée : le dossier est incomplet ou non validé (${readiness.reasons[0]})`,
         reasons: readiness.reasons,
@@ -1965,6 +2151,35 @@ export function createApiRouter(): express.Router {
         ipAddress: req.ip,
         client: tx,
       });
+      await recordTransmissionStatusHistory(
+        {
+          transmissionId: transId,
+          fromStatus: null,
+          toStatus: 'TRANSMIS',
+          outcome: 'APPLIED',
+          actorUserId: req.user!.id,
+          actorName: req.user!.fullName,
+          actorRole: req.user!.role,
+          notificationEventType: 'TRANSMISSION_STATUS_UPDATED',
+        },
+        tx
+      );
+      // Best-effort: createNotification() never throws, so a failure here cannot roll back
+      // the transmission that was just committed above.
+      await createNotification(
+        {
+          userId: detail.ownerUserId,
+          category: 'TRANSMISSION',
+          eventType: 'TRANSMISSION_STATUS_UPDATED',
+          title: 'Votre dossier a été transmis',
+          body: `Votre dossier ${detail.reference} a été transmis à ${recipientName} (${recipientType}).`,
+          caseId: detail.id,
+          referenceType: 'transmission',
+          referenceId: transId,
+          dedupKey: buildNotificationDedupKey(['TRANSMISSION_STATUS_UPDATED', transId, 'TRANSMIS']),
+        },
+        tx
+      );
     });
 
     res.status(201).json({ case: await getCaseDetail(detail.id), structuredPackage });
@@ -2082,6 +2297,29 @@ export function createApiRouter(): express.Router {
         details: { proofType: proofType || null, hasProofDoc: Boolean(proofDocumentId), proofDocValid },
         client: tx,
       });
+      await createNotification(
+        {
+          userId: detail.ownerUserId,
+          category: 'SALE_PROOF',
+          eventType: `SALE_PROOF_${stage}`,
+          title: stage === 'JUSTIFIED' ? 'Justificatif de vente validé' : 'Déclaration de vente enregistrée',
+          body:
+            stage === 'JUSTIFIED'
+              ? `Le justificatif de vente de votre dossier ${detail.reference} a été rattaché et est en attente de validation finale.`
+              : `Une déclaration de vente a été enregistrée pour votre dossier ${detail.reference}, en attente de justificatif validé.`,
+          caseId: detail.id,
+          referenceType: 'transmission',
+          referenceId: String(req.params.id),
+          dedupKey: buildNotificationDedupKey([
+            'SALE_PROOF',
+            String(req.params.id),
+            stage,
+            proofType || '',
+            proofReference ? String(proofReference).trim() : '',
+          ]),
+        },
+        tx
+      );
     });
 
     res.json({
@@ -2100,6 +2338,7 @@ export function createApiRouter(): express.Router {
       saleProofDocumentId,
       notes,
       externalVerificationNote,
+      receiptNote,
     } = req.body ?? {};
     const db = getDb();
     const trans = await db.queryOne<Record<string, unknown>>('SELECT * FROM transmissions WHERE id = ?', [
@@ -2168,6 +2407,17 @@ export function createApiRouter(): express.Router {
       hasReliableSaleConfirmation: reliableSaleConfirmed,
     });
 
+    // A resend/replay to the SAME status (same-state "transition", explicitly allowed as a no-op
+    // by canTransitionTransmissionStatus) must not re-run the mutation, audit log, history entry
+    // or notification a second time — otherwise an accidental duplicate PATCH (client retry, or
+    // two concurrent identical calls that both read the pre-transition state) would silently
+    // multiply side effects on an already-settled decision. This changes no validation rule and
+    // no permission check: the transition is still exactly as allowed/rejected as before.
+    if (trans.status === nextStatus) {
+      res.json({ case: await getCaseDetail(String(trans.case_id)) });
+      return;
+    }
+
     if (!transition.allowed) {
       if (nextStatus === 'VENTE RÉALISÉE') {
         await db.execute(
@@ -2186,15 +2436,51 @@ export function createApiRouter(): express.Router {
             new Date().toISOString(),
           ]
         );
+        await createNotification({
+          userId: caseDetail.ownerUserId,
+          category: 'SALE_PROOF',
+          eventType: 'SALE_PROOF_REJECTED',
+          title: 'Validation de vente refusée',
+          body: `La validation de « VENTE RÉALISÉE » pour votre dossier ${caseDetail.reference} a été refusée : ${
+            rejectionReason || transition.reason || 'preuve non recevable.'
+          }`,
+          caseId: caseDetail.id,
+          referenceType: 'transmission',
+          referenceId: String(req.params.id),
+          dedupKey: buildNotificationDedupKey([
+            'SALE_PROOF_REJECTED',
+            String(req.params.id),
+            rejectionReason || transition.reason || '',
+          ]),
+        });
       }
+      // Full audit trail: EVERY rejected transition attempt is recorded here (not just
+      // VENTE RÉALISÉE), unlike notifications, which deduplicate for UX. Best-effort: a
+      // failure here must not hide the 422 the caller already needs to see.
+      await recordTransmissionStatusHistory({
+        transmissionId: String(req.params.id),
+        fromStatus: trans.status as TransmissionStatus,
+        toStatus: nextStatus,
+        outcome: 'REJECTED',
+        actorUserId: req.user!.id,
+        actorName: req.user!.fullName,
+        actorRole: req.user!.role,
+        reason: rejectionReason || transition.reason || null,
+        notificationEventType: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_PROOF_REJECTED' : null,
+      });
       res.status(422).json({ error: rejectionReason || transition.reason });
       return;
     }
 
     const now = new Date().toISOString();
-    await db.transaction(async (tx) => {
+    const expectedStatus = String(trans.status);
+    const txOutcome = await db.transaction(async (tx): Promise<'APPLIED'> => {
+      // Compare-and-set on the status read above: a concurrent transition that committed first
+      // makes this UPDATE match 0 rows, and the whole transaction (audit, history, notification)
+      // is rolled back instead of overwriting it.
+      let casResult: { rowCount: number };
       if (nextStatus === 'VENTE RÉALISÉE') {
-        await tx.execute(
+        casResult = await tx.execute(
           `UPDATE transmissions
            SET status = ?,
                sale_verified_by = ?,
@@ -2207,7 +2493,7 @@ export function createApiRouter(): express.Router {
                sale_external_verification_status = 'VERIFIED_DOCUMENT_AND_REFERENCE',
                sale_external_verification_note = COALESCE(?, sale_external_verification_note),
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND status = ?`,
           [
             nextStatus,
             effectiveProofRef || req.user!.fullName,
@@ -2219,8 +2505,10 @@ export function createApiRouter(): express.Router {
             effectiveVerificationNote || 'Attestation/pièce validée humainement et référence contrôlée.',
             now,
             String(req.params.id),
+            expectedStatus,
           ]
         );
+        if (casResult.rowCount === 0) throw new TransmissionStatusConflictError();
 
         await tx.execute(
           `INSERT INTO sale_proof_history (
@@ -2239,11 +2527,13 @@ export function createApiRouter(): express.Router {
           ]
         );
       } else {
-        await tx.execute('UPDATE transmissions SET status = ?, updated_at = ? WHERE id = ?', [
+        casResult = await tx.execute('UPDATE transmissions SET status = ?, updated_at = ? WHERE id = ? AND status = ?', [
           nextStatus,
           now,
           String(req.params.id),
+          expectedStatus,
         ]);
+        if (casResult.rowCount === 0) throw new TransmissionStatusConflictError();
       }
       await writeAuditLog({
         actorUserId: req.user!.id,
@@ -2259,7 +2549,76 @@ export function createApiRouter(): express.Router {
         },
         client: tx,
       });
+      await recordTransmissionStatusHistory(
+        {
+          transmissionId: String(req.params.id),
+          fromStatus: trans.status as TransmissionStatus,
+          toStatus: nextStatus,
+          outcome: 'APPLIED',
+          actorUserId: req.user!.id,
+          actorName: req.user!.fullName,
+          actorRole: req.user!.role,
+          reason: nextStatus === 'VENTE RÉALISÉE' ? (notes ? String(notes) : null) : null,
+          // Formalizes ONLY the declarative acknowledgement of TRANSMIS -> REÇU: who stated it,
+          // when, and an optional free-text note. NEVER a legal proof of receipt — see
+          // RECEIPT_ACKNOWLEDGEMENT_DISCLAIMER (src/shared/workflow.ts) and D1 in
+          // PROJECT_OPEN_DECISIONS.md, which this does not resolve.
+          isReceiptAcknowledgement: nextStatus === 'REÇU',
+          receiptNote: nextStatus === 'REÇU' && receiptNote ? String(receiptNote).trim() : null,
+          notificationEventType: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
+        },
+        tx
+      );
+      // Notification reflects a transition ALREADY committed above by canTransitionTransmissionStatus
+      // + validateSaleProofInput — it never itself causes or anticipates the VENTE RÉALISÉE state.
+      await createNotification(
+        {
+          userId: caseDetail.ownerUserId,
+          category: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_PROOF' : 'TRANSMISSION',
+          eventType: nextStatus === 'VENTE RÉALISÉE' ? 'SALE_VALIDATED' : 'TRANSMISSION_STATUS_UPDATED',
+          title:
+            nextStatus === 'VENTE RÉALISÉE'
+              ? 'Vente validée'
+              : `Suivi de transmission mis à jour : ${nextStatus}`,
+          body:
+            nextStatus === 'VENTE RÉALISÉE'
+              ? `La vente de votre dossier ${caseDetail.reference} a été validée par ${req.user!.fullName}.`
+              : `Le suivi de la transmission de votre dossier ${caseDetail.reference} est passé au statut « ${nextStatus} ».`,
+          caseId: caseDetail.id,
+          referenceType: 'transmission',
+          referenceId: String(req.params.id),
+          dedupKey: buildNotificationDedupKey([
+            'TRANSMISSION_STATUS_UPDATED',
+            String(req.params.id),
+            String(trans.status),
+            nextStatus,
+          ]),
+        },
+        tx
+      );
+      return 'APPLIED';
+    }).catch((err: unknown) => {
+      if (err instanceof TransmissionStatusConflictError) return 'CONFLICT' as const;
+      throw err;
     });
+
+    if (txOutcome === 'CONFLICT') {
+      const current = await db.queryOne<{ status: string }>('SELECT status FROM transmissions WHERE id = ?', [
+        String(req.params.id),
+      ]);
+      // An identical concurrent request already applied this exact transition: same no-op
+      // answer as the sequential replay above, with no duplicated side effect.
+      if (current?.status === nextStatus) {
+        res.json({ case: await getCaseDetail(String(trans.case_id)) });
+        return;
+      }
+      res.status(409).json({
+        error: `Le statut de cette transmission a été modifié entre-temps (statut actuel : « ${
+          current?.status ?? 'inconnu'
+        } »). Rechargez le dossier avant de réessayer.`,
+      });
+      return;
+    }
 
     res.json({ case: await getCaseDetail(String(trans.case_id)) });
   });
@@ -2332,61 +2691,395 @@ export function createApiRouter(): express.Router {
   });
 
   // ---------------------------------------------------------------------------
-  // 7. MÉDIA M432Hz (/api/v1/media)
+  // 7. MÉDIA M432Hz (/api/v1/media) — workflow éditorial LOT 6
+  // Public : uniquement le contenu au statut PUBLIÉ. Toute création/modification est admin-only ;
+  // la publication n'est jamais un simple champ envoyé par le client, toujours une transition
+  // validée côté serveur par canTransitionMediaStatus(). authorId/editorId/validatedBy ne sont
+  // JAMAIS acceptés depuis le client — toujours dérivés de req.user! côté serveur.
   // ---------------------------------------------------------------------------
   router.get('/media', async (_req, res) => {
     const [articles, videos] = await Promise.all([listMediaArticles(), listMediaVideos()]);
     res.json({ articles, videos });
   });
 
+  function actorFromReq(req: AuthenticatedRequest): MediaActor {
+    return { id: req.user!.id, fullName: req.user!.fullName, role: req.user!.role };
+  }
+
+  // --- Articles (admin) ---
+  router.get('/admin/media/articles', requireRole('admin'), async (_req, res) => {
+    res.json({ articles: await listAllArticlesForAdmin() });
+  });
+
+  // Every mutating media route wraps its workflow call AND its writeAuditLog call in the SAME
+  // transaction: writeAuditLog's default critical=true throws and rolls back on failure (LOT S5
+  // fail-closed discipline), so without this, an audit outage would leave an already-committed
+  // article/video with no audit trail. See SEC-S5.2 in tests/security.test.ts.
   router.post('/media/articles', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
-    const { title, category, excerpt, body, territoryFocus, readTimeMinutes, seoKeywords } = req.body ?? {};
+    const { title, category, excerpt, body, territoryFocus, readTimeMinutes, seoKeywords, sourceNote, credit, licenseNote } =
+      req.body ?? {};
     if (!title || !category || !body) {
       res.status(400).json({ error: 'Titre, catégorie et contenu requis.' });
       return;
     }
-    const id = `art-${crypto.randomUUID().slice(0, 8)}`;
-    const slug = `${String(title)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .slice(0, 50)}-${id.slice(-4)}`;
+    let article!: MediaArticle;
     await getDb().transaction(async (tx) => {
-      await tx.execute(
-        `INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          slug,
-          String(title),
-          String(category),
-          String(excerpt || String(body).slice(0, 140)),
-          String(body),
-          String(territoryFocus || 'Guadeloupe & Martinique'),
-          Number(readTimeMinutes || 5),
-          '/src/assets/images/media_indivision_guide_1795174468811.jpg',
-          JSON.stringify(Array.isArray(seoKeywords) ? seoKeywords : ['indivision', 'patrimoine']),
-          new Date().toISOString(),
-        ]
+      article = await createArticle(
+        {
+          title: String(title),
+          category: category as MediaArticle['category'],
+          excerpt: excerpt ? String(excerpt) : null,
+          body: String(body),
+          territoryFocus: territoryFocus ? String(territoryFocus) : null,
+          readTimeMinutes: readTimeMinutes ? Number(readTimeMinutes) : null,
+          seoKeywords: Array.isArray(seoKeywords) ? seoKeywords.map(String) : null,
+          sourceNote: sourceNote ? String(sourceNote) : null,
+          credit: credit ? String(credit) : null,
+          licenseNote: licenseNote ? String(licenseNote) : null,
+        },
+        actorFromReq(req),
+        tx
       );
       await writeAuditLog({
         actorUserId: req.user!.id,
         actorRole: req.user!.role,
         action: 'MEDIA_ARTICLE_CREATED',
         resourceType: 'media_article',
-        resourceId: id,
+        resourceId: article.id,
         ipAddress: req.ip,
         client: tx,
       });
     });
-    res.status(201).json({ articles: await listMediaArticles() });
+    res.status(201).json({ article, articles: await listAllArticlesForAdmin() });
+  });
+
+  router.patch('/admin/media/articles/:id', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { status, authorId, validatedBy, ...rest } = req.body ?? {};
+    if (status !== undefined) {
+      res.status(400).json({ error: 'Le statut éditorial se modifie uniquement via /admin/media/articles/:id/status.' });
+      return;
+    }
+    void authorId;
+    void validatedBy; // never accepted from the client — ignored even if sent
+    let result!: Awaited<ReturnType<typeof updateArticleMetadata>>;
+    await getDb().transaction(async (tx) => {
+      result = await updateArticleMetadata(String(req.params.id), rest, tx);
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_ARTICLE_UPDATED',
+          resourceType: 'media_article',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.reason?.includes('introuvable') ? 404 : 409).json({ error: result.reason });
+      return;
+    }
+    res.json({ article: result.article });
+  });
+
+  router.patch('/admin/media/articles/:id/status', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { toStatus, note } = req.body ?? {};
+    if (!toStatus) {
+      res.status(400).json({ error: 'toStatus requis.' });
+      return;
+    }
+    let result!: Awaited<ReturnType<typeof transitionArticleStatus>>;
+    await getDb().transaction(async (tx) => {
+      result = await transitionArticleStatus(
+        String(req.params.id),
+        toStatus as MediaArticle['status'],
+        actorFromReq(req),
+        note ? String(note) : null,
+        tx
+      );
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_ARTICLE_STATUS_CHANGED',
+          resourceType: 'media_article',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          details: { toStatus },
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.reason });
+      return;
+    }
+    res.json({ article: result.article, articles: await listMediaArticles() });
+  });
+
+  router.delete('/admin/media/articles/:id', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    let result!: Awaited<ReturnType<typeof deleteArticle>>;
+    await getDb().transaction(async (tx) => {
+      result = await deleteArticle(String(req.params.id), tx);
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_ARTICLE_DELETED',
+          resourceType: 'media_article',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.reason });
+      return;
+    }
+    res.json({ ok: true, articles: await listAllArticlesForAdmin() });
+  });
+
+  router.get('/admin/media/articles/:id/history', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    res.json({ history: await getMediaEditorialHistory('ARTICLE', String(req.params.id)) });
+  });
+
+  // --- Videos (admin) — write path previously absent entirely ---
+  router.get('/admin/media/videos', requireRole('admin'), async (_req, res) => {
+    res.json({ videos: await listAllVideosForAdmin() });
+  });
+
+  router.post('/media/videos', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { title, series, durationLabel, thumbnailUrl, chapters, transcript, summary, videoUrl, relatedArticleId, sourceNote, credit, licenseNote } =
+      req.body ?? {};
+    if (!title) {
+      res.status(400).json({ error: 'Titre requis.' });
+      return;
+    }
+    let result!: Awaited<ReturnType<typeof createVideo>>;
+    await getDb().transaction(async (tx) => {
+      result = await createVideo(
+        {
+          title: String(title),
+          series: series ? String(series) : null,
+          durationLabel: durationLabel ? String(durationLabel) : null,
+          thumbnailUrl: thumbnailUrl ? String(thumbnailUrl) : null,
+          chapters: Array.isArray(chapters) ? chapters : null,
+          transcript: transcript ? String(transcript) : null,
+          summary: summary ? String(summary) : null,
+          videoUrl: videoUrl ? String(videoUrl) : null,
+          relatedArticleId: relatedArticleId ? String(relatedArticleId) : null,
+          sourceNote: sourceNote ? String(sourceNote) : null,
+          credit: credit ? String(credit) : null,
+          licenseNote: licenseNote ? String(licenseNote) : null,
+        },
+        actorFromReq(req),
+        tx
+      );
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_VIDEO_CREATED',
+          resourceType: 'media_video',
+          resourceId: result.video!.id,
+          ipAddress: req.ip,
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.reason });
+      return;
+    }
+    res.status(201).json({ video: result.video, videos: await listAllVideosForAdmin() });
+  });
+
+  router.patch('/admin/media/videos/:id', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { status, authorId, validatedBy, ...rest } = req.body ?? {};
+    if (status !== undefined) {
+      res.status(400).json({ error: 'Le statut éditorial se modifie uniquement via /admin/media/videos/:id/status.' });
+      return;
+    }
+    void authorId;
+    void validatedBy;
+    let result!: Awaited<ReturnType<typeof updateVideoMetadata>>;
+    await getDb().transaction(async (tx) => {
+      result = await updateVideoMetadata(String(req.params.id), rest, tx);
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_VIDEO_UPDATED',
+          resourceType: 'media_video',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.reason?.includes('introuvable') ? 404 : 409).json({ error: result.reason });
+      return;
+    }
+    res.json({ video: result.video });
+  });
+
+  router.patch('/admin/media/videos/:id/status', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    const { toStatus, note } = req.body ?? {};
+    if (!toStatus) {
+      res.status(400).json({ error: 'toStatus requis.' });
+      return;
+    }
+    let result!: Awaited<ReturnType<typeof transitionVideoStatus>>;
+    await getDb().transaction(async (tx) => {
+      result = await transitionVideoStatus(
+        String(req.params.id),
+        toStatus as MediaVideo['status'],
+        actorFromReq(req),
+        note ? String(note) : null,
+        tx
+      );
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_VIDEO_STATUS_CHANGED',
+          resourceType: 'media_video',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          details: { toStatus },
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.reason });
+      return;
+    }
+    res.json({ video: result.video, videos: await listMediaVideos() });
+  });
+
+  router.delete('/admin/media/videos/:id', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    let result!: Awaited<ReturnType<typeof deleteVideo>>;
+    await getDb().transaction(async (tx) => {
+      result = await deleteVideo(String(req.params.id), tx);
+      if (result.ok) {
+        await writeAuditLog({
+          actorUserId: req.user!.id,
+          actorRole: req.user!.role,
+          action: 'MEDIA_VIDEO_DELETED',
+          resourceType: 'media_video',
+          resourceId: String(req.params.id),
+          ipAddress: req.ip,
+          client: tx,
+        });
+      }
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.reason });
+      return;
+    }
+    res.json({ ok: true, videos: await listAllVideosForAdmin() });
+  });
+
+  router.get('/admin/media/videos/:id/history', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
+    res.json({ history: await getMediaEditorialHistory('VIDEO', String(req.params.id)) });
   });
 
   // ---------------------------------------------------------------------------
-  // 8. ANALYTICS & OBSERVATOIRE (/api/v1/analytics)
+  // 8. ANALYTICS & OBSERVATOIRE (/api/v1/analytics) — LOT 7
+  //
+  // D8 (docs/PROJECT_OPEN_DECISIONS.md) — public vs. restreint — N'EST PAS TRANCHÉE ICI :
+  // /analytics/observatoire reste public et inchangé en accès, seulement protégé par un seuil de
+  // confidentialité appliqué à chaque répartition groupée (voir server/observatory.ts). Toute
+  // capacité NOUVELLE (filtres, export, répartitions supplémentaires) est volontairement réservée
+  // à facilitator/admin, pour ne jamais rendre de nouvelle donnée publique tant que D8 est ouverte.
   // ---------------------------------------------------------------------------
+  const TERRITORY_VALUES = new Set<TerritoryCode>(['Guadeloupe', 'Martinique', 'France métropolitaine', 'Autre']);
+  const CASE_TYPE_VALUES = new Set<CaseTypeCode>(['indivision', 'succession', 'vente', 'transmission', 'patrimoine']);
+
+  function parseObservatoireFilters(
+    req: AuthenticatedRequest
+  ): { ok: true; filters: { territory?: string; caseType?: string; dateFrom?: string; dateTo?: string } } | { ok: false; error: string } {
+    const { territory, caseType, dateFrom, dateTo } = req.query;
+    const filters: { territory?: string; caseType?: string; dateFrom?: string; dateTo?: string } = {};
+    if (territory !== undefined) {
+      if (!TERRITORY_VALUES.has(String(territory) as TerritoryCode)) {
+        return { ok: false, error: `territory invalide. Valeurs acceptées : ${Array.from(TERRITORY_VALUES).join(', ')}.` };
+      }
+      filters.territory = String(territory);
+    }
+    if (caseType !== undefined) {
+      if (!CASE_TYPE_VALUES.has(String(caseType) as CaseTypeCode)) {
+        return { ok: false, error: `caseType invalide. Valeurs acceptées : ${Array.from(CASE_TYPE_VALUES).join(', ')}.` };
+      }
+      filters.caseType = String(caseType);
+    }
+    for (const [key, raw] of [['dateFrom', dateFrom] as const, ['dateTo', dateTo] as const]) {
+      if (raw === undefined) continue;
+      const parsed = new Date(String(raw));
+      if (Number.isNaN(parsed.getTime())) {
+        return { ok: false, error: `${key} doit être une date ISO-8601 valide.` };
+      }
+      filters[key] = parsed.toISOString();
+    }
+    return { ok: true, filters };
+  }
+
   router.get('/analytics/observatoire', async (_req, res) => {
-    res.json(await getObservatoireStats());
+    res.json(await getPublicObservatoireStats());
   });
+
+  router.get(
+    '/analytics/observatoire/detailed',
+    requireRole('facilitator', 'admin'),
+    rateLimit(30, 60_000, 'observatoire-detailed'),
+    async (req: AuthenticatedRequest, res) => {
+      const parsed = parseObservatoireFilters(req);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const stats = await getDetailedObservatoireStats(parsed.filters);
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'OBSERVATORY_DETAILED_VIEWED',
+        resourceType: 'observatory',
+        ipAddress: req.ip,
+        details: { filters: parsed.filters },
+        critical: false,
+      });
+      res.json(stats);
+    }
+  );
+
+  router.get(
+    '/analytics/observatoire/export.csv',
+    requireRole('facilitator', 'admin'),
+    rateLimit(10, 60_000, 'observatoire-export'),
+    async (req: AuthenticatedRequest, res) => {
+      const parsed = parseObservatoireFilters(req);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const csv = await exportObservatoireCsv(parsed.filters);
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'OBSERVATORY_EXPORT',
+        resourceType: 'observatory',
+        ipAddress: req.ip,
+        details: { filters: parsed.filters },
+      });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="observatoire.csv"');
+      res.send(csv);
+    }
+  );
 
   // ---------------------------------------------------------------------------
   // 9. ADMIN CASE ASSIGNMENTS, USER LIFECYCLE, ORPHAN CLEANUP & INTERNAL CONSOLE
@@ -2564,6 +3257,28 @@ export function createApiRouter(): express.Router {
     res.json({ report });
   });
 
+  // ---------------------------------------------------------------------------
+  // LOT 8 — integration connector status (observability only; no real external connector is
+  // activated yet — see docs/LOT8_IMPLEMENTATION_REPORT.md). Never returns secret values.
+  // ---------------------------------------------------------------------------
+  router.get(
+    '/integrations/status',
+    requireRole('admin'),
+    rateLimit(30, 60_000, 'integrations-status'),
+    async (req: AuthenticatedRequest, res) => {
+      const snapshot = await integrationRegistry.statusSnapshot();
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'INTEGRATION_STATUS_VIEWED',
+        resourceType: 'integration',
+        ipAddress: req.ip,
+        critical: false,
+      });
+      res.json({ integrations: snapshot });
+    }
+  );
+
   router.get('/partners/internal-console', requireRole('admin'), async (req: AuthenticatedRequest, res) => {
     const db = getDb();
     const [remunConfig, financialEvents, allocations, partnerships, auditLogs, proAccounts, aiUsageSummary] = await Promise.all([
@@ -2671,6 +3386,63 @@ export function createApiRouter(): express.Router {
       });
     });
 
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 10. INTERNAL NOTIFICATIONS (/api/v1/notifications) — LOT 5 socle
+  // In-app only (no email/SMS/push). Strictly scoped to req.user!.id, which is the ONLY
+  // source of recipient identity — never a client-supplied id/param.
+  // ---------------------------------------------------------------------------
+  router.get('/notifications', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const rawStatus = String(req.query.status ?? 'ALL').toUpperCase();
+    const status: NotificationStatusFilter = ['ALL', 'UNREAD', 'READ'].includes(rawStatus)
+      ? (rawStatus as NotificationStatusFilter)
+      : 'ALL';
+    const rawCategory = req.query.category ? String(req.query.category).toUpperCase() : undefined;
+    const category: NotificationCategory | undefined = (['TRANSMISSION', 'SALE_PROOF', 'SYSTEM'] as const).includes(
+      rawCategory as NotificationCategory
+    )
+      ? (rawCategory as NotificationCategory)
+      : undefined;
+    const page = Number.parseInt(String(req.query.page ?? '1'), 10);
+    const pageSize = Number.parseInt(String(req.query.pageSize ?? '20'), 10);
+
+    const result = await listNotificationsForUser({
+      userId: req.user!.id,
+      page: Number.isFinite(page) ? page : 1,
+      pageSize: Number.isFinite(pageSize) ? pageSize : 20,
+      status,
+      category,
+    });
+    res.json(result);
+  });
+
+  router.get('/notifications/unread-count', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const unreadCount = await countUnreadNotifications(req.user!.id);
+    res.json({ unreadCount });
+  });
+
+  router.patch('/notifications/read-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { updated } = await markAllNotificationsRead(req.user!.id);
+    res.json({ updated });
+  });
+
+  router.patch('/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { found } = await markNotificationReadState({ id: String(req.params.id), userId: req.user!.id, read: true });
+    if (!found) {
+      res.status(404).json({ error: 'Notification introuvable.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  router.patch('/notifications/:id/unread', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { found } = await markNotificationReadState({ id: String(req.params.id), userId: req.user!.id, read: false });
+    if (!found) {
+      res.status(404).json({ error: 'Notification introuvable.' });
+      return;
+    }
     res.json({ ok: true });
   });
 

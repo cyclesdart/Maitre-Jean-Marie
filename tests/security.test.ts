@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -20,19 +21,26 @@ process.env.DOC_ENCRYPTION_MASTER_KEY = crypto.randomBytes(32).toString('hex');
 process.env.ENABLE_DEMO_AUTH = 'false';
 
 import {
+  ALLOWED_POSTGRES_URL_PARAMS,
   assertDestructiveTestEnvironmentSafe,
   assertSafeMigrationTarget,
+  assertSafeTestDatabaseTarget,
   AUTHORIZED_TEST_SUPABASE_REF,
+  extractPostgresTargetIdentity,
   getTrustProxyConfig,
+  initializeSupabaseTestEnvironmentGuard,
   isDemoOrSeedBlockedEnv,
   isStrictSecurityEnv,
   KNOWN_STAGING_SUPABASE_REF,
+  loadTestDatabaseGuardContext,
+  provisionEphemeralTestDatabaseMarker,
+  type TestDatabaseGuardContext,
   verifyPgServerTestTargetIdentity,
 } from '../server/config';
 import { authorizeCaseAccess } from '../server/authz';
 import { listCasesForActor } from '../server/repository';
 import { createConfiguredExpressApp, assertStartupSeedAllowed } from '../server';
-import { createDbAdapter, getDb, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
+import { buildPgPoolConfig, createDbAdapter, getDb, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { clearRateLimitBucketsForTests, hashPassword, writeAuditLog } from '../server/security';
 import {
   assertSourceFreeOfDemoAccountsForStrictEnv,
@@ -189,6 +197,164 @@ async function loginAs(email: string, password = 'DemoPatrimoine2026!'): Promise
   return String(res.data.token);
 }
 
+// --- Destructive-test guard helpers: explicit, hermetic contexts and recording fake servers ---
+const EPHEMERAL_URL = 'postgresql://lrp_ci@127.0.0.1:5432/lrp_ephemeral_ci';
+const EPHEMERAL_TOKEN = crypto.randomBytes(32).toString('hex');
+const FAKE_SYSTEM_IDENTIFIER = '7400000000000000001';
+const sha256 = (value: string) => crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+
+function guardCtx(testDatabaseUrl?: string, overrides: Partial<TestDatabaseGuardContext> = {}): TestDatabaseGuardContext {
+  return loadTestDatabaseGuardContext({}, { nodeEnv: 'test', testDatabaseUrl, ...overrides });
+}
+
+function ephemeralCtx(url = EPHEMERAL_URL, overrides: Partial<TestDatabaseGuardContext> = {}): TestDatabaseGuardContext {
+  return guardCtx(url, { mode: 'ephemeral', ephemeralInstanceToken: EPHEMERAL_TOKEN, ...overrides });
+}
+
+function markerRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    env_name: 'test',
+    instance_kind: 'ephemeral',
+    project_ref: null,
+    instance_token_sha256: sha256(EPHEMERAL_TOKEN),
+    system_identifier: FAKE_SYSTEM_IDENTIFIER,
+    ...overrides,
+  };
+}
+
+function supabaseMarkerRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    env_name: 'test',
+    instance_kind: 'supabase',
+    project_ref: AUTHORIZED_TEST_SUPABASE_REF,
+    instance_token_sha256: null,
+    system_identifier: null,
+    ...overrides,
+  };
+}
+
+const EXPECTED_GUARD_COLUMNS = ['env_name', 'instance_kind', 'instance_token_sha256', 'project_ref', 'provisioned_at', 'singleton', 'system_identifier'];
+const EXPECTED_GUARD_CONSTRAINTS = [
+  'lrp_environment_guard_env_name_check',
+  'lrp_environment_guard_instance_kind_check',
+  'lrp_environment_guard_kind_coherence',
+  'lrp_environment_guard_pkey',
+  'lrp_environment_guard_singleton_check',
+];
+
+interface FakePgOptions {
+  dbName?: string;
+  dbUser?: string;
+  appName?: string | null;
+  systemIdentifier?: string | null;
+  marker?: 'absent' | Array<Record<string, unknown>>;
+  markerUnreadable?: boolean;
+  legacyStructure?: boolean;
+  userTableCount?: number;
+}
+
+/**
+ * In-memory stand-in for a PostgreSQL server. It records every statement, applies a transaction's
+ * writes only when it commits (like MVCC for other sessions), and serializes transactions that take
+ * the advisory lock, so concurrent provisioning can be exercised deterministically.
+ */
+function fakePg(opts: FakePgOptions = {}) {
+  const statements: string[] = [];
+  let committedMarker: 'absent' | Array<Record<string, unknown>> = opts.marker ?? 'absent';
+  let lockChain: Promise<void> = Promise.resolve();
+
+  const makeReader = (view: () => 'absent' | Array<Record<string, unknown>>, onLock?: () => Promise<void>) => ({
+    async queryOne<T>(sql: string): Promise<T | null> {
+      statements.push(sql);
+      if (sql.includes('current_database()')) {
+        return {
+          db_name: opts.dbName ?? 'lrp_ephemeral_ci',
+          db_user: opts.dbUser ?? 'lrp_ci',
+          app_name: opts.appName ?? null,
+          pg_version: 'PostgreSQL 18',
+        } as T;
+      }
+      if (sql.includes('pg_control_system()')) {
+        if (opts.systemIdentifier === null) throw new Error('permission denied for function pg_control_system');
+        return { system_identifier: opts.systemIdentifier ?? FAKE_SYSTEM_IDENTIFIER } as T;
+      }
+      if (sql.includes('pg_advisory_xact_lock')) {
+        if (onLock) await onLock();
+        return {} as T;
+      }
+      if (sql.includes("table_name = 'lrp_environment_guard'")) return { present: view() !== 'absent' } as T;
+      if (sql.includes('COUNT(*)')) return { cnt: opts.userTableCount ?? 0 } as T;
+      throw new Error(`unexpected query in fake server: ${sql}`);
+    },
+    async queryAll<T>(sql: string): Promise<T[]> {
+      statements.push(sql);
+      if (sql.includes('information_schema.columns')) {
+        const columns = opts.legacyStructure ? EXPECTED_GUARD_COLUMNS.filter((c) => c !== 'singleton') : EXPECTED_GUARD_COLUMNS;
+        return columns.map((column_name) => ({ column_name })) as T[];
+      }
+      if (sql.includes('pg_constraint')) {
+        return (opts.legacyStructure ? [] : EXPECTED_GUARD_CONSTRAINTS).map((conname) => ({ conname })) as T[];
+      }
+      if (opts.markerUnreadable) throw new Error('column "instance_kind" does not exist');
+      const rows = view();
+      return (rows === 'absent' ? [] : rows.slice(0, 2)) as T[];
+    },
+  });
+
+  const reader = makeReader(() => committedMarker);
+  const db = {
+    dialect: 'postgres',
+    queryOne: reader.queryOne,
+    queryAll: reader.queryAll,
+    async transaction<T>(
+      fn: (tx: {
+        dialect: string;
+        queryOne: typeof reader.queryOne;
+        queryAll: typeof reader.queryAll;
+        execute(sql: string, params?: unknown[]): Promise<unknown>;
+      }) => Promise<T>
+    ): Promise<T> {
+      let pending: 'absent' | Array<Record<string, unknown>> | undefined;
+      let releaseLock: (() => void) | undefined;
+      const onLock = async () => {
+        const previous = lockChain;
+        lockChain = new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        await previous;
+      };
+      const txReader = makeReader(() => pending ?? committedMarker, onLock);
+      const tx = {
+        dialect: 'postgres',
+        queryOne: txReader.queryOne,
+        queryAll: txReader.queryAll,
+        async execute(sql: string, params: unknown[] = []) {
+          statements.push(sql);
+          if (sql.includes('CREATE TABLE public.lrp_environment_guard')) pending = [];
+          if (sql.includes('INSERT INTO public.lrp_environment_guard')) {
+            const row = sql.includes("'supabase'")
+              ? supabaseMarkerRow({ project_ref: params[0] })
+              : markerRow({ instance_token_sha256: params[0], system_identifier: params[1] });
+            pending = [...(pending === undefined || pending === 'absent' ? [] : pending), row];
+          }
+          return { rowCount: 1 };
+        },
+      };
+      try {
+        const result = await fn(tx);
+        if (pending !== undefined) committedMarker = pending;
+        return result;
+      } finally {
+        releaseLock?.();
+      }
+    },
+  };
+  return { db, statements };
+}
+
+const onlyReads = (statements: string[]) => statements.every((sql) => /^\s*SELECT\b/i.test(sql));
+const writesOf = (statements: string[]) => statements.filter((sql) => !/^\s*SELECT\b/i.test(sql));
+
 test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing refs, unidentifiable URLs & verify PG server identity', async () => {
   const validTestUrl = `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:PassTest123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres`;
   const stagingPoolerUrl = `postgresql://postgres.${KNOWN_STAGING_SUPABASE_REF}:PassStg123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres`;
@@ -200,70 +366,70 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
   for (const dangerousUrl of [stagingPoolerUrl, stagingDirectUrl, stagingTxPoolerUrl]) {
     assert.throws(
       () =>
-        assertDestructiveTestEnvironmentSafe(dangerousUrl, {
+        assertDestructiveTestEnvironmentSafe(guardCtx(dangerousUrl, {
           nodeEnv: 'test',
           expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
           protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-        }),
+        })),
       /ISOLATION TESTS VIOLÉE/
     );
   }
 
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(validTestUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(validTestUrl, {
         nodeEnv: 'test',
         expectedTestSupabaseRef: '',
         protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-      }),
+      })),
     /EXPECTED_TEST_SUPABASE_REF est obligatoire/
   );
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(validTestUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(validTestUrl, {
         nodeEnv: 'test',
         expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
         protectedSupabaseRefs: '',
-      }),
+      })),
     /PROTECTED_SUPABASE_REFS est obligatoire/
   );
 
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(unknownRefUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(unknownRefUrl, {
         nodeEnv: 'test',
         expectedTestSupabaseRef: 'otherprojectref123',
         protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-      }),
+      })),
     /ne correspond pas au projet de test autorisé/
   );
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(unidentifiableUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(unidentifiableUrl, {
         nodeEnv: 'test',
         expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
         protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-      }),
+      })),
     /aucun project ref Supabase/
   );
 
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(validTestUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(validTestUrl, {
         nodeEnv: 'development',
         expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
         protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-      }),
+      })),
     /NODE_ENV=test est obligatoire/
   );
   assert.throws(
     () =>
-      assertDestructiveTestEnvironmentSafe(validTestUrl, {
+      assertDestructiveTestEnvironmentSafe(guardCtx(validTestUrl, {
         nodeEnv: 'test',
         appEnv: 'production',
         expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
         protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-      }),
+      })),
     /strictement interdits/
   );
 
@@ -346,44 +512,456 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
   }
 
   assert.doesNotThrow(() =>
-    assertDestructiveTestEnvironmentSafe(validTestUrl, {
+    assertDestructiveTestEnvironmentSafe(guardCtx(validTestUrl, {
       nodeEnv: 'test',
       expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
       protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
-    })
+    }))
   );
 
-  const prevExp = process.env.EXPECTED_TEST_SUPABASE_REF;
-  process.env.EXPECTED_TEST_SUPABASE_REF = AUTHORIZED_TEST_SUPABASE_REF;
-  try {
-    const fakeTestPgDb = {
-      dialect: 'postgres',
-      async queryOne<T>(sql: string): Promise<T | null> {
-        if (sql.includes('current_database()')) {
-          return { db_name: 'postgres', db_user: `postgres.${AUTHORIZED_TEST_SUPABASE_REF}`, app_name: null, pg_version: 'PostgreSQL 15' } as T;
-        }
-        return { present: false } as T;
-      },
-    };
-    const verified = await verifyPgServerTestTargetIdentity(fakeTestPgDb, validTestUrl);
-    assert.equal(verified.projectRef, AUTHORIZED_TEST_SUPABASE_REF);
+  const supabaseCtx = guardCtx(validTestUrl, {
+    expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
+    protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
+  });
+  const okServer = fakePg({
+    dbName: 'postgres',
+    dbUser: `postgres.${AUTHORIZED_TEST_SUPABASE_REF}`,
+    marker: [supabaseMarkerRow()],
+  });
+  const verified = await verifyPgServerTestTargetIdentity(okServer.db, supabaseCtx);
+  assert.equal(verified.projectRef, AUTHORIZED_TEST_SUPABASE_REF);
 
-    const fakeProtectedPgDb = {
-      dialect: 'postgres',
-      async queryOne<T>(sql: string): Promise<T | null> {
-        if (sql.includes('current_database()')) {
-          return { db_name: 'postgres', db_user: `postgres.${KNOWN_STAGING_SUPABASE_REF}`, app_name: 'staging', pg_version: 'PostgreSQL 15' } as T;
-        }
-        return { present: false } as T;
+  const suspiciousServer = fakePg({ dbName: 'postgres', dbUser: `postgres.${KNOWN_STAGING_SUPABASE_REF}`, appName: 'staging' });
+  await assert.rejects(
+    () => verifyPgServerTestTargetIdentity(suspiciousServer.db, supabaseCtx),
+    /métadonnées serveur PostgreSQL suspectes/
+  );
+});
+
+test('SEC-S1.U: strict PostgreSQL URL parsing — allowed parameters only, no fragment, unambiguous path and host, no password leak', () => {
+  const pw = 'S3cr3t-P4ss';
+  const pooler = extractPostgresTargetIdentity(
+    `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:${pw}@aws-0-eu-west-3.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require`
+  );
+  assert.equal(pooler.supabaseProjectRef, AUTHORIZED_TEST_SUPABASE_REF);
+  assert.equal(pooler.databaseIdentity, `supabase:${AUTHORIZED_TEST_SUPABASE_REF}/postgres`);
+  assert.ok(!pooler.connectionIdentity.includes(pw), 'the connection identity never contains the password');
+
+  for (const param of ALLOWED_POSTGRES_URL_PARAMS) {
+    assert.doesNotThrow(() => extractPostgresTargetIdentity(`postgresql://u:${pw}@db.example.org:5432/app?${param}=x`), param);
+  }
+  assert.equal(extractPostgresTargetIdentity('postgresql://u@[::1]:5432/db').hostname, '::1');
+  assert.equal(extractPostgresTargetIdentity('postgresql://u@[0:0:0:0:0:0:0:1]:5432/db').hostname, '::1');
+  assert.equal(extractPostgresTargetIdentity('postgres://u@LOCALHOST/db').hostname, 'localhost');
+  assert.equal(extractPostgresTargetIdentity('postgresql://u@localhost/lrp%5Fephemeral%5Fx').database, 'lrp_ephemeral_x');
+
+  const rejected = [
+    `mysql://u:${pw}@localhost/db`,
+    `http://u:${pw}@localhost/db`,
+    `postgresql://u:${pw}@localhost/db#frag`,
+    `postgresql://u:${pw}@localhost/db#`,
+    `postgresql://u:${pw}@localhost`,
+    `postgresql://u:${pw}@localhost/`,
+    `postgresql://u:${pw}@localhost//db`,
+    `postgresql://u:${pw}@localhost/db/extra`,
+    `postgresql://u:${pw}@localhost/a%2Fb`,
+    `postgresql://u:${pw}@localhost/a%0Ab`,
+    `postgresql://u:${pw}@localhost/a\u0001b`,
+    `postgresql://u:${pw}@local host/db`,
+    `postgresql://u:${pw}@localhost/${'x'.repeat(64)}`,
+    `postgresql://u:${pw}@localhost/db%ZZ`,
+    `postgresql://u:${pw}@localhost/db?host=remote.example.org`,
+    `postgresql://u:${pw}@localhost/db?port=6543`,
+    `postgresql://u:${pw}@localhost/db?user=admin`,
+    `postgresql://u:${pw}@localhost/db?dbname=other`,
+    `postgresql://u:${pw}@localhost/db?sslpassword=x`,
+    `postgresql://u:${pw}@localhost/db?sslmode=require&sslmode=disable`,
+    `postgresql://u:${pw}@127.1/db`,
+    `postgresql://u:${pw}@2130706433/db`,
+    `postgresql://u:${pw}@0x7f000001/db`,
+    `postgresql://u:${pw}@[::zz]/db`,
+  ];
+  for (const url of rejected) {
+    let message = '';
+    assert.throws(
+      () => extractPostgresTargetIdentity(url),
+      (err: Error) => {
+        message = err.message;
+        return /URL PostgreSQL invalide/.test(err.message);
       },
-    };
+      url
+    );
+    assert.ok(!message.includes(pw), `error message must never contain the password (${url})`);
+  }
+
+  // Anti-collision on the logical database identity: a different user or port does not hide it.
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: 'postgresql://tester:a@db.example.org:5432/app',
+        prodDatabaseUrl: 'postgresql://owner:b@db.example.org:6432/app',
+      }),
+    /même base que DATABASE_URL/
+  );
+  // An unparseable protected URL makes the comparison impossible: refused.
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
+        testDatabaseUrl: 'postgresql://t@db.example.org/app_test',
+        migrationDatabaseUrl: 'postgresql://o@db.example.org/app?host=x',
+      }),
+    /non analysable/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(guardCtx(`postgresql://u:${pw}@localhost/db?host=evil.example.org`)),
+    (err: Error) => /malformée/.test(err.message) && !err.message.includes(pw)
+  );
+});
+
+test('SEC-S1.E: ephemeral mode needs loopback, a dedicated name AND a confirmed instance; every refusal is read-only', async () => {
+  // E1: without the opt-in, a local database stays on the strict Supabase path.
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(guardCtx(EPHEMERAL_URL)),
+    /EXPECTED_TEST_SUPABASE_REF est obligatoire|PROTECTED_SUPABASE_REFS est obligatoire/
+  );
+  assert.throws(() => loadTestDatabaseGuardContext({ TEST_DATABASE_EPHEMERAL: 'yes' }), /doit valoir/);
+  assert.doesNotThrow(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx()));
+  assert.doesNotThrow(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx('postgresql://lrp_ci@[::1]:55432/lrp_ephemeral_local')));
+
+  // E2: remote, Supabase or non-loopback hosts; a ?host= override can no longer bypass the check.
+  for (const url of [
+    'postgresql://lrp_ci:x@db.example.org:5432/lrp_ephemeral_ci',
+    `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:x@aws-0-eu-west-3.pooler.supabase.com:5432/lrp_ephemeral_ci`,
+    'postgresql://lrp_ci@127.0.0.2:5432/lrp_ephemeral_ci',
+  ]) {
+    assert.throws(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx(url)), /hôte loopback/, url);
+  }
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(`${EPHEMERAL_URL}?host=db.example.org`)),
+    /malformée/
+  );
+
+  // E3: loopback with a non-conforming database name.
+  for (const url of [
+    'postgresql://lrp_ci@localhost:5432/postgres',
+    'postgresql://lrp_ci@localhost:5432/lrp_ephemeral_',
+    'postgresql://lrp_ci@localhost:5432/LRP_EPHEMERAL_CI',
+  ]) {
+    assert.throws(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx(url)), /lrp_ephemeral_/, url);
+  }
+
+  // E5 and the explicit confirmation token.
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF })),
+    /incompatible avec EXPECTED_TEST_SUPABASE_REF/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, { ephemeralInstanceToken: undefined })),
+    /TEST_DATABASE_EPHEMERAL_TOKEN/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, { ephemeralInstanceToken: 'short' })),
+    /TEST_DATABASE_EPHEMERAL_TOKEN/
+  );
+
+  // The destination must be fully determined by the URL (node-postgres falls back to PGPORT).
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx('postgresql://lrp_ci@localhost/lrp_ephemeral_ci')),
+    /port explicitement/
+  );
+  const portlessSupabaseUrl = `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:x@aws-0-eu-west-3.pooler.supabase.com/postgres`;
+  const supabaseOpts = { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF, protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF };
+  assert.doesNotThrow(() => assertDestructiveTestEnvironmentSafe(guardCtx(portlessSupabaseUrl, supabaseOpts)));
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(guardCtx(portlessSupabaseUrl, { ...supabaseOpts, ambientPgPort: '6543' })),
+    /port explicitement/
+  );
+  assert.equal(loadTestDatabaseGuardContext({ PGPORT: '6543' }).ambientPgPort, '6543');
+
+  // E13: staging/production guards are unchanged in ephemeral mode.
+  for (const overrides of [{ appEnv: 'staging' }, { appEnv: 'production' }, { stagingStrict: true }, { nodeEnv: 'production' }]) {
+    assert.throws(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, overrides)), /strictement interdits/);
+  }
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, { nodeEnv: 'development' })),
+    /NODE_ENV=test est obligatoire/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx('postgresql://lrp_ci@localhost:5432/lrp_ephemeral_staging')),
+    /staging/
+  );
+  assert.throws(
+    () => assertDestructiveTestEnvironmentSafe(ephemeralCtx(EPHEMERAL_URL, { prodDatabaseUrl: EPHEMERAL_URL })),
+    /même base que DATABASE_URL/
+  );
+
+  // D: the frozen context decides the mode; changing process.env afterwards has no effect.
+  const supabaseModeCtx = guardCtx(EPHEMERAL_URL);
+  assert.ok(Object.isFrozen(supabaseModeCtx));
+  const prevFlag = process.env.TEST_DATABASE_EPHEMERAL;
+  const prevToken = process.env.TEST_DATABASE_EPHEMERAL_TOKEN;
+  process.env.TEST_DATABASE_EPHEMERAL = 'true';
+  process.env.TEST_DATABASE_EPHEMERAL_TOKEN = EPHEMERAL_TOKEN;
+  try {
+    assert.throws(
+      () => assertDestructiveTestEnvironmentSafe(supabaseModeCtx),
+      /EXPECTED_TEST_SUPABASE_REF est obligatoire|PROTECTED_SUPABASE_REFS est obligatoire/
+    );
     await assert.rejects(
-      () => verifyPgServerTestTargetIdentity(fakeProtectedPgDb, validTestUrl),
-      /métadonnées serveur PostgreSQL suspectes/
+      () => verifyPgServerTestTargetIdentity(fakePg({ marker: [markerRow()] }).db, supabaseModeCtx),
+      /identité projet attendue/
     );
   } finally {
-    if (prevExp === undefined) delete process.env.EXPECTED_TEST_SUPABASE_REF;
-    else process.env.EXPECTED_TEST_SUPABASE_REF = prevExp;
+    if (prevFlag === undefined) delete process.env.TEST_DATABASE_EPHEMERAL;
+    else process.env.TEST_DATABASE_EPHEMERAL = prevFlag;
+    if (prevToken === undefined) delete process.env.TEST_DATABASE_EPHEMERAL_TOKEN;
+    else process.env.TEST_DATABASE_EPHEMERAL_TOKEN = prevToken;
+  }
+
+  // Server side: a consistent confirmation is accepted with read-only statements.
+  const confirmed = fakePg({ marker: [markerRow()] });
+  assert.equal((await verifyPgServerTestTargetIdentity(confirmed.db, ephemeralCtx())).mode, 'ephemeral');
+  assert.ok(onlyReads(confirmed.statements));
+
+  const refusals: Array<[string, FakePgOptions, RegExp]> = [
+    ['E4/E6 server behind localhost without confirmation (marker absent)', { marker: 'absent' }, /lrp_environment_guard absente/],
+    ['E4 confirmation copied from another instance', { marker: [markerRow({ system_identifier: '7000000000000000002' })] }, /autre instance/],
+    ['E4 wrong instance token', { marker: [markerRow({ instance_token_sha256: sha256('x'.repeat(64)) })] }, /ne correspond pas à la confirmation/],
+    ['instance identity unreadable', { marker: [markerRow()], systemIdentifier: null }, /pg_control_system/],
+    ['E7 empty marker', { marker: [] }, /vide/],
+    ['E8 marker with several rows', { marker: [markerRow(), markerRow()] }, /plusieurs lignes/],
+    ['E9 marker declares staging', { marker: [markerRow({ env_name: 'staging' })] }, /« staging »/],
+    ['E9 marker declares production', { marker: [markerRow({ env_name: 'production' })] }, /« production »/],
+    ['marker of the Supabase kind on an ephemeral target', { marker: [supabaseMarkerRow()] }, /mode attendu « ephemeral »/],
+    ['marker bound to a Supabase project', { marker: [markerRow({ project_ref: AUTHORIZED_TEST_SUPABASE_REF })] }, /aucun projet Supabase/],
+    ['marker table with an unexpected structure', { marker: [markerRow()], legacyStructure: true }, /format inattendu/],
+    ['marker rows unreadable', { marker: [markerRow()], markerUnreadable: true }, /illisible/],
+    ['E10 server database differs from the URL', { dbName: 'lrp_ephemeral_other', marker: [markerRow()] }, /ne confirme pas la base éphémère/],
+    ['suspicious server metadata', { dbUser: 'production_admin', marker: [markerRow()] }, /métadonnées serveur/],
+  ];
+  for (const [label, server, pattern] of refusals) {
+    const fake = fakePg(server);
+    await assert.rejects(() => verifyPgServerTestTargetIdentity(fake.db, ephemeralCtx()), pattern, label);
+    assert.ok(onlyReads(fake.statements), `${label}: only SELECT statements may be issued`);
+  }
+
+  // E14 / provisioning: refused without the opt-in, on a non-empty database, or over an existing
+  // marker; a refusal never issues a write.
+  const provisioningRefusals: Array<[string, FakePgOptions, RegExp, TestDatabaseGuardContext]> = [
+    ['supabase mode', {}, /exige TEST_DATABASE_EPHEMERAL=true/, guardCtx(EPHEMERAL_URL)],
+    ['remote host', {}, /hôte loopback/, ephemeralCtx('postgresql://lrp_ci@db.example.org:5432/lrp_ephemeral_ci')],
+    ['non-empty database', { userTableCount: 3 }, /base vide fraîchement créée/, ephemeralCtx()],
+    ['existing marker of another token', { marker: [markerRow({ instance_token_sha256: sha256('y'.repeat(64)) })] }, /ne correspond pas/, ephemeralCtx()],
+    ['existing empty marker', { marker: [] }, /vide/, ephemeralCtx()],
+    ['server database differs from the URL', { dbName: 'lrp_ephemeral_other' }, /ne confirme pas la base éphémère/, ephemeralCtx()],
+  ];
+  for (const [label, server, pattern, ctx] of provisioningRefusals) {
+    const fake = fakePg(server);
+    await assert.rejects(() => provisionEphemeralTestDatabaseMarker(fake.db, ctx), pattern, label);
+    assert.ok(onlyReads(fake.statements), `${label}: provisioning refusal must not write`);
+  }
+  const alreadyConfirmed = fakePg({ marker: [markerRow()] });
+  assert.deepEqual(await provisionEphemeralTestDatabaseMarker(alreadyConfirmed.db, ephemeralCtx()), { created: false });
+  assert.ok(onlyReads(alreadyConfirmed.statements), 're-provisioning a confirmed instance is a read-only no-op');
+});
+
+const LRP_TEST_URL = `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:PassTest123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres`;
+const lrpTestCtx = (overrides: Partial<TestDatabaseGuardContext> = {}) =>
+  guardCtx(LRP_TEST_URL, {
+    expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF,
+    protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
+    ...overrides,
+  });
+const lrpTestServer = (opts: FakePgOptions = {}) =>
+  fakePg({ dbName: 'postgres', dbUser: `postgres.${AUTHORIZED_TEST_SUPABASE_REF}`, ...opts });
+
+test('SEC-S1.M: Supabase lrp-test mode — project reference, mandatory single coherent marker, staging/production conflicts, 0 write', async () => {
+  const ctx = lrpTestCtx();
+  assert.doesNotThrow(() => assertDestructiveTestEnvironmentSafe(ctx));
+
+  const accepted = lrpTestServer({ marker: [supabaseMarkerRow()] });
+  assert.equal((await verifyPgServerTestTargetIdentity(accepted.db, ctx)).mode, 'supabase');
+  assert.ok(onlyReads(accepted.statements));
+
+  const refused: Array<[string, FakePgOptions, RegExp]> = [
+    ['absent marker', { marker: 'absent' }, /absente.*obligatoire/],
+    ['empty marker', { marker: [] }, /vide/],
+    ['several rows', { marker: [supabaseMarkerRow(), supabaseMarkerRow()] }, /plusieurs lignes/],
+    ['wrong environment (staging)', { marker: [supabaseMarkerRow({ env_name: 'staging' })] }, /« staging »/],
+    ['wrong environment (production)', { marker: [supabaseMarkerRow({ env_name: 'production' })] }, /« production »/],
+    ['marker for another project', { marker: [supabaseMarkerRow({ project_ref: 'otherprojectref12345' })] }, /ne désigne pas le projet attendu/],
+    ['marker for the staging project', { marker: [supabaseMarkerRow({ project_ref: KNOWN_STAGING_SUPABASE_REF })] }, /ne désigne pas le projet attendu/],
+    ['marker without project reference', { marker: [supabaseMarkerRow({ project_ref: null })] }, /ne désigne pas le projet attendu/],
+    ['ephemeral marker on lrp-test', { marker: [markerRow()] }, /mode attendu « supabase »/],
+    ['unexpected structure', { marker: [supabaseMarkerRow()], legacyStructure: true }, /format inattendu/],
+    ['suspicious server metadata', { marker: [supabaseMarkerRow()], appName: 'staging' }, /métadonnées serveur/],
+  ];
+  for (const [label, server, pattern] of refused) {
+    const fake = lrpTestServer(server);
+    await assert.rejects(() => verifyPgServerTestTargetIdentity(fake.db, ctx), pattern, label);
+    assert.ok(onlyReads(fake.statements), `${label}: 0 write`);
+  }
+
+  // Wrong / foreign project references and staging / production conflicts are refused before connecting.
+  const urlFor = (ref: string) => `postgresql://postgres.${ref}:x@aws-0-eu-west-3.pooler.supabase.com:5432/postgres`;
+  const preConnectRefusals: Array<[string, TestDatabaseGuardContext, RegExp]> = [
+    ['wrong project reference', guardCtx(urlFor('otherprojectref12345'), { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF, protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF }), /au lieu de/],
+    ['staging project as target', guardCtx(urlFor(KNOWN_STAGING_SUPABASE_REF), { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF, protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF }), /ISOLATION TESTS VIOLÉE/],
+    ['lrp-test declared as production', lrpTestCtx({ productionSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF }), /projet Supabase protégé/],
+    ['lrp-test listed as protected', lrpTestCtx({ protectedSupabaseRefs: `${KNOWN_STAGING_SUPABASE_REF},${AUTHORIZED_TEST_SUPABASE_REF}` }), /projet Supabase protégé/],
+    ['same database as DATABASE_URL', lrpTestCtx({ prodDatabaseUrl: LRP_TEST_URL }), /même base que DATABASE_URL/],
+    ['same project as MIGRATION_DATABASE_URL', lrpTestCtx({ migrationDatabaseUrl: LRP_TEST_URL.replace(':5432/', ':6543/') }), /MIGRATION_DATABASE_URL/],
+    ['same project as STAGING_DATABASE_URL', lrpTestCtx({ stagingDatabaseUrl: urlFor(AUTHORIZED_TEST_SUPABASE_REF) }), /STAGING_DATABASE_URL/],
+    ['missing EXPECTED_TEST_SUPABASE_REF', lrpTestCtx({ expectedTestSupabaseRef: '' }), /EXPECTED_TEST_SUPABASE_REF est obligatoire/],
+    ['missing staging protection', lrpTestCtx({ protectedSupabaseRefs: '' }), /PROTECTED_SUPABASE_REFS est obligatoire/],
+    ['APP_ENV=staging', lrpTestCtx({ appEnv: 'staging' }), /strictement interdits/],
+    ['APP_ENV=production', lrpTestCtx({ appEnv: 'production' }), /strictement interdits/],
+  ];
+  for (const [label, ctxVariant, pattern] of preConnectRefusals) {
+    assert.throws(() => assertDestructiveTestEnvironmentSafe(ctxVariant), pattern, label);
+  }
+  await assert.rejects(
+    () => verifyPgServerTestTargetIdentity(lrpTestServer({ marker: [supabaseMarkerRow()] }).db, guardCtx(urlFor('otherprojectref12345'), { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF })),
+    /identité projet attendue/
+  );
+});
+
+test('SEC-S1.I: lrp-test marker initialisation — typed confirmation, strict guard, idempotent, never overwrites, 0 write on refusal', async () => {
+  const confirm = AUTHORIZED_TEST_SUPABASE_REF;
+  const refusals: Array<[string, FakePgOptions, TestDatabaseGuardContext, string | undefined, RegExp]> = [
+    ['no typed confirmation', {}, lrpTestCtx(), undefined, /LRP_TEST_GUARD_INIT_CONFIRM/],
+    ['wrong typed confirmation', {}, lrpTestCtx(), KNOWN_STAGING_SUPABASE_REF, /LRP_TEST_GUARD_INIT_CONFIRM/],
+    ['ephemeral mode', {}, ephemeralCtx(), confirm, /interdite en mode éphémère/],
+    ['missing EXPECTED_TEST_SUPABASE_REF', {}, lrpTestCtx({ expectedTestSupabaseRef: '' }), confirm, /EXPECTED_TEST_SUPABASE_REF/],
+    ['missing staging protection', {}, lrpTestCtx({ protectedSupabaseRefs: '' }), confirm, /PROTECTED_SUPABASE_REFS/],
+    ['staging project URL', {}, guardCtx(LRP_TEST_URL.replace(AUTHORIZED_TEST_SUPABASE_REF, KNOWN_STAGING_SUPABASE_REF), { expectedTestSupabaseRef: AUTHORIZED_TEST_SUPABASE_REF, protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF }), confirm, /ISOLATION TESTS VIOLÉE/],
+    ['collision with DATABASE_URL', {}, lrpTestCtx({ prodDatabaseUrl: LRP_TEST_URL }), confirm, /DATABASE_URL/],
+    ['APP_ENV=production', {}, lrpTestCtx({ appEnv: 'production' }), confirm, /strictement interdits/],
+    ['NODE_ENV=development', {}, lrpTestCtx({ nodeEnv: 'development' }), confirm, /NODE_ENV=test est obligatoire/],
+    ['suspicious server metadata', { appName: 'production' }, lrpTestCtx(), confirm, /métadonnées serveur/],
+    ['existing empty marker', { marker: [] }, lrpTestCtx(), confirm, /vide/],
+    ['existing ambiguous marker', { marker: [supabaseMarkerRow(), supabaseMarkerRow()] }, lrpTestCtx(), confirm, /plusieurs lignes/],
+    ['existing foreign marker', { marker: [supabaseMarkerRow({ project_ref: KNOWN_STAGING_SUPABASE_REF })] }, lrpTestCtx(), confirm, /ne désigne pas le projet attendu/],
+    ['existing ephemeral marker', { marker: [markerRow()] }, lrpTestCtx(), confirm, /mode attendu « supabase »/],
+    ['existing table with another structure', { marker: [supabaseMarkerRow()], legacyStructure: true }, lrpTestCtx(), confirm, /format inattendu/],
+  ];
+  for (const [label, server, ctx, typed, pattern] of refusals) {
+    const fake = lrpTestServer(server);
+    await assert.rejects(() => initializeSupabaseTestEnvironmentGuard(fake.db, ctx, typed), pattern, label);
+    assert.deepEqual(writesOf(fake.statements), [], `${label}: 0 write`);
+  }
+
+  const fresh = lrpTestServer({ marker: 'absent' });
+  assert.deepEqual(await initializeSupabaseTestEnvironmentGuard(fresh.db, lrpTestCtx(), confirm), { created: true });
+  const writes = writesOf(fresh.statements);
+  assert.deepEqual(
+    writes.map((sql) => sql.trim().split(/\s+/).slice(0, 2).join(' ')),
+    ['CREATE TABLE', 'REVOKE ALL', 'DO $$', 'ALTER TABLE', 'INSERT INTO'],
+    'creation writes exactly the marker DDL and one row, nothing else'
+  );
+  assert.ok(writes.every((sql) => !/\b(DROP|DELETE|UPDATE|TRUNCATE)\b/i.test(sql)));
+  assert.equal((await verifyPgServerTestTargetIdentity(fresh.db, lrpTestCtx())).projectRef, AUTHORIZED_TEST_SUPABASE_REF);
+
+  const before = fresh.statements.length;
+  assert.deepEqual(await initializeSupabaseTestEnvironmentGuard(fresh.db, lrpTestCtx(), confirm), { created: false });
+  assert.deepEqual(writesOf(fresh.statements.slice(before)), [], 're-running the initialisation is a read-only no-op');
+});
+
+test('SEC-S1.C: concurrent and repeated ephemeral confirmations are serialized — one marker, loser refused, 0 extra write', async () => {
+  for (const sameToken of [false, true]) {
+    const server = fakePg({ marker: 'absent' });
+    const otherToken = sameToken ? EPHEMERAL_TOKEN : crypto.randomBytes(32).toString('hex');
+    const results = await Promise.allSettled([
+      provisionEphemeralTestDatabaseMarker(server.db, ephemeralCtx()),
+      provisionEphemeralTestDatabaseMarker(server.db, ephemeralCtx(EPHEMERAL_URL, { ephemeralInstanceToken: otherToken })),
+    ]);
+    const creates = writesOf(server.statements).filter((sql) => sql.includes('CREATE TABLE'));
+    assert.equal(creates.length, 1, 'exactly one marker table creation');
+    assert.equal(writesOf(server.statements).filter((sql) => sql.includes('INSERT INTO')).length, 1, 'exactly one marker row');
+    const fulfilled = results.filter((r) => r.status === 'fulfilled') as Array<PromiseFulfilledResult<{ created: boolean }>>;
+    if (sameToken) {
+      assert.deepEqual(fulfilled.map((r) => r.value.created).sort(), [false, true], 'same token: one creation, one no-op');
+    } else {
+      assert.equal(fulfilled.length, 1);
+      const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+      assert.match(String(rejected.reason?.message), /ne correspond pas à la confirmation/);
+    }
+  }
+
+  // A second confirmation of an already confirmed instance: same token is a no-op, any other refused; 0 write.
+  const confirmed = fakePg({ marker: [markerRow()] });
+  assert.deepEqual(await provisionEphemeralTestDatabaseMarker(confirmed.db, ephemeralCtx()), { created: false });
+  await assert.rejects(
+    () => provisionEphemeralTestDatabaseMarker(confirmed.db, ephemeralCtx(EPHEMERAL_URL, { ephemeralInstanceToken: 'z'.repeat(64) })),
+    /ne correspond pas à la confirmation/
+  );
+  assert.deepEqual(writesOf(confirmed.statements), []);
+});
+
+test('SEC-S1.D: the checked identity is the destination node-postgres really connects to, even with hostile PG* variables', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const ConnectionParameters = createRequire(path.join(process.cwd(), 'package.json'))('pg/lib/connection-parameters') as new (config: unknown) => {
+    host: string;
+    port: number | string;
+    user: string;
+    database: string;
+  };
+  const saved = Object.fromEntries(['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER'].map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { PGHOST: 'evil.example.org', PGPORT: '6543', PGDATABASE: 'evil_db', PGUSER: 'evil_user' });
+  try {
+    const hostile = loadTestDatabaseGuardContext(process.env);
+    assert.equal(hostile.ambientPgPort, '6543');
+    assert.equal(hostile.ambientPgUser, 'evil_user');
+    const accepted = [
+      'postgresql://lrp_ci:pw@localhost:55432/lrp_ephemeral_ci',
+      'postgresql://lrp_ci:pw@127.0.0.1:5432/lrp_ephemeral_ci',
+      'postgresql://lrp_ci:pw@[0:0:0:0:0:0:0:1]:5432/lrp_ephemeral_ci',
+      'postgres://LRP_CI:pw@LOCALHOST:5432/lrp%5Fephemeral%5Fci',
+      'postgresql://us%40er:p%40ss@localhost:5432/lrp_ephemeral_ci',
+      `postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:pw@aws-0-eu-west-3.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require`,
+      `postgresql://postgres:pw@db.${AUTHORIZED_TEST_SUPABASE_REF}.supabase.co:5432/postgres?application_name=x&connect_timeout=5`,
+    ];
+    for (const url of accepted) {
+      const id = extractPostgresTargetIdentity(url);
+      const effective = new ConnectionParameters(buildPgPoolConfig(url, { env: { NODE_ENV: 'test' } }).poolConfig);
+      assert.deepEqual(
+        { host: String(effective.host).replace(/^\[|\]$/g, '').toLowerCase(), port: String(effective.port), user: effective.user, database: effective.database },
+        { host: id.hostname, port: id.port, user: id.username, database: id.database },
+        url.replace(/:[^:@/]+@/, ':***@')
+      );
+    }
+    // Wherever node-postgres would fall back to PGPORT / PGUSER, the guard refuses before connecting.
+    for (const [url, mode] of [
+      ['postgresql://lrp_ci@localhost/lrp_ephemeral_ci', 'ephemeral'],
+      ['postgresql://localhost:5432/lrp_ephemeral_ci', 'ephemeral'],
+      [`postgresql://postgres.${AUTHORIZED_TEST_SUPABASE_REF}:x@aws-0-eu-west-3.pooler.supabase.com/postgres`, 'supabase'],
+      [`postgresql://db.${AUTHORIZED_TEST_SUPABASE_REF}.supabase.co:5432/postgres`, 'supabase'],
+    ] as const) {
+      const ctx = loadTestDatabaseGuardContext(process.env, {
+        nodeEnv: 'test',
+        testDatabaseUrl: url,
+        mode,
+        ephemeralInstanceToken: EPHEMERAL_TOKEN,
+        expectedTestSupabaseRef: mode === 'supabase' ? AUTHORIZED_TEST_SUPABASE_REF : '',
+        protectedSupabaseRefs: KNOWN_STAGING_SUPABASE_REF,
+        prodDatabaseUrl: undefined,
+        migrationDatabaseUrl: undefined,
+        stagingDatabaseUrl: undefined,
+        stagingMigrationDatabaseUrl: undefined,
+      });
+      assert.throws(() => assertDestructiveTestEnvironmentSafe(ctx), /explicitement/, url);
+    }
+    // Hidden destination overrides in the query string are refused.
+    for (const param of ['host=evil.example.org', 'port=6543', 'dbname=other', 'user=admin']) {
+      assert.throws(() => assertDestructiveTestEnvironmentSafe(ephemeralCtx(`${EPHEMERAL_URL}?${param}`)), /malformée/, param);
+    }
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 
@@ -778,13 +1356,26 @@ test('SEC-S2-BIS: Cross-case requirement/document/validation/sale-proof attacks 
   );
 });
 
-test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 36 tables & SECURITY INVOKER functions', async () => {
+test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 40 tables & SECURITY INVOKER functions', async () => {
   const mig003Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/003_lot_s2_isolation_integrity.up.sql'), 'utf8');
   const mig004Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/004_lot_s3_supabase_rls.up.sql'), 'utf8');
   const mig005Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/005_lot_s4_s5_rate_quota.up.sql'), 'utf8');
   const mig006Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/006_lot_storage_outbox.up.sql'), 'utf8');
   const mig007Pg = fs.readFileSync(
     path.resolve(process.cwd(), 'migrations/pg/007_lot_s3_fix_public_schema_usage.up.sql'),
+    'utf8'
+  );
+  const mig008Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/008_lot5_notifications.up.sql'), 'utf8');
+  const mig009Pg = fs.readFileSync(
+    path.resolve(process.cwd(), 'migrations/pg/009_lot3_transmission_status_history.up.sql'),
+    'utf8'
+  );
+  const mig010Pg = fs.readFileSync(
+    path.resolve(process.cwd(), 'migrations/pg/010_lot4_document_cross_references.up.sql'),
+    'utf8'
+  );
+  const mig011Pg = fs.readFileSync(
+    path.resolve(process.cwd(), 'migrations/pg/011_lot6_media_editorial_workflow.up.sql'),
     'utf8'
   );
 
@@ -798,10 +1389,10 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   // object-level REVOKEs in 004 did not remove (see migration 007's own comment).
   assert.match(mig007Pg, /REVOKE ALL ON SCHEMA public FROM PUBLIC;/i);
 
-  // All 35 application tables + schema_migrations = 36 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006
-  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}`;
+  // All 39 application tables + schema_migrations = 40 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006 + 008 + 009 + 010 + 011
+  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}`;
   const expectedTables = ['schema_migrations', ...TABLE_COPY_ORDER];
-  assert.equal(expectedTables.length, 36);
+  assert.equal(expectedTables.length, 40);
   for (const table of expectedTables) {
     assert.match(
       rlsCombined,
@@ -813,13 +1404,18 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   // Trigger functions must use SECURITY INVOKER + fixed search_path and NEVER SECURITY DEFINER
   assert.match(mig003Pg, /SECURITY INVOKER/i);
   assert.match(mig003Pg, /SET search_path = pg_catalog, public/i);
-  assert.equal(/SECURITY\s+DEFINER/i.test(`${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig007Pg}`), false);
+  assert.equal(
+    /SECURITY\s+DEFINER/i.test(
+      `${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig007Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}`
+    ),
+    false
+  );
 
-  // Verify SQLite local migration tracker recorded all 7 migrations (001..007)
+  // Verify SQLite local migration tracker recorded all 11 migrations (001..011)
   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
   assert.deepEqual(
     applied.map((r) => r.version),
-    ['001', '002', '003', '004', '005', '006', '007']
+    ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']
   );
 });
 

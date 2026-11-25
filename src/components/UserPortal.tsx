@@ -10,8 +10,8 @@ import {
   Shield,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { CaseDetail, CaseSummary, TerritoryCode, UserSession } from '../shared/types';
-import { COMPLETENESS_LEGAL_DISCLAIMER } from '../shared/workflow';
+import type { CaseDetail, CaseSummary, CaseTransmissionHistory, TerritoryCode, UserSession } from '../shared/types';
+import { COMPLETENESS_LEGAL_DISCLAIMER, RECEIPT_ACKNOWLEDGEMENT_DISCLAIMER } from '../shared/workflow';
 
 interface UserPortalProps {
   session: UserSession | null;
@@ -82,6 +82,10 @@ export function UserPortal({
   const [rgpdNotice, setRgpdNotice] = useState<string | null>(null);
   const [rgpdError, setRgpdError] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<CaseTransmissionHistory | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   useEffect(() => {
     if (session) {
@@ -264,6 +268,25 @@ export function UserPortal({
       a.download = fileName;
       a.click();
       URL.revokeObjectURL(url);
+    }
+  }
+
+  async function toggleHistory() {
+    if (!session || !selectedCase) return;
+    if (historyOpen) {
+      setHistoryOpen(false);
+      return;
+    }
+    setHistoryOpen(true);
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const res = await api.getTransmissionHistory(selectedCase.id, session.token);
+      setHistory(res.history);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Erreur de chargement de l’historique.');
+    } finally {
+      setHistoryLoading(false);
     }
   }
 
@@ -633,6 +656,73 @@ export function UserPortal({
                         <p className="text-[#6B6A65]">{t.packageSummary}</p>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {selectedCase.transmissions.length > 0 && (
+                  <div className="mt-3">
+                    <button
+                      type="button"
+                      onClick={toggleHistory}
+                      className="text-xs font-semibold text-[#1E8BFF] hover:underline"
+                    >
+                      {historyOpen ? 'Masquer l’historique détaillé' : 'Voir l’historique détaillé'}
+                    </button>
+
+                    {historyOpen && (
+                      <div className="mt-3 space-y-3">
+                        {historyLoading && <p className="text-xs text-[#6B6A65]">Chargement…</p>}
+                        {historyError && <p className="text-xs text-red-600">{historyError}</p>}
+                        {!historyLoading &&
+                          !historyError &&
+                          history?.transmissions.map((entry) => (
+                            <div key={entry.transmission.id} className="border border-[#E5E3DC]">
+                              <div className="bg-[#FAF9F6] px-3 py-2 text-xs font-semibold text-[#111111]">
+                                {entry.transmission.recipientName} — statut actuel : {entry.transmission.status}
+                              </div>
+                              <ul className="divide-y divide-[#F0EEE8]">
+                                {entry.timeline.map((ev) => (
+                                  <li key={ev.id} className="px-3 py-2 text-[11px] text-[#4A4945]">
+                                    <p className="font-semibold text-[#111111]">
+                                      {ev.kind === 'STATUS_TRANSITION'
+                                        ? `${ev.fromStatus ?? 'Création'} → ${ev.toStatus}`
+                                        : `Preuve de vente : ${ev.stage}`}{' '}
+                                      <span className={ev.outcome === 'REJECTED' ? 'text-red-600' : 'text-[#1E8BFF]'}>
+                                        ({ev.outcome === 'REJECTED' ? 'refusé' : 'appliqué'})
+                                      </span>
+                                    </p>
+                                    <p>
+                                      {ev.actorName} · {new Date(ev.createdAt).toLocaleString('fr-FR')}
+                                    </p>
+                                    {ev.reason && <p className="mt-0.5 italic">{ev.reason}</p>}
+                                    {ev.proofDocument && <p className="mt-0.5">Pièce jointe : {ev.proofDocument.fileName}</p>}
+                                    {ev.isReceiptAcknowledgement && (
+                                      <p className="mt-1 text-[10px] text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] px-2 py-1">
+                                        {ev.receiptNote ? `Note : ${ev.receiptNote} — ` : ''}
+                                        {RECEIPT_ACKNOWLEDGEMENT_DISCLAIMER}
+                                      </p>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ))}
+                        {!historyLoading && !historyError && history?.attempts.length ? (
+                          <div className="border border-[#E5E3DC] px-3 py-2">
+                            <p className="text-xs font-semibold text-[#111111]">Tentatives de transmission bloquées</p>
+                            <ul className="mt-1 space-y-1 text-[11px] text-[#4A4945]">
+                              {history.attempts
+                                .filter((a) => !a.allowed)
+                                .map((a) => (
+                                  <li key={a.id}>
+                                    {new Date(a.createdAt).toLocaleString('fr-FR')} — {a.rejectionReasons[0] || 'Dossier incomplet'}
+                                  </li>
+                                ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

@@ -40,23 +40,21 @@ Toute transition hors de cette table est rejetée (`canTransitionTransmissionSta
 
 **Aucun chemin — agent IA, administrateur technique, script de migration, ou tâche planifiée — ne doit écrire directement `transmissions.status = 'VENTE RÉALISÉE'` ou `sale_validation_state = 'VALIDATED'` sans passer par `canTransitionTransmissionStatus` + `validateSaleProofInput`.** C'est la règle non négociable héritée de LOT S5 et rappelée ici pour LOT 3, LOT 4 (agents IA) et HERMES.
 
-## 5. Suivi utilisateur **[CODE, frontend déjà présent]**
+## 5. Suivi utilisateur **[CODE — complété]**
 
 - `UserPortal.tsx` affiche le statut courant de la dernière transmission et l'historique (`selectedCase.transmissions`).
 - `FacilitatorDashboard.tsx` affiche le contrôle de complétude (`evaluateTransmissionReadiness`), le motif de blocage le cas échéant, et un sélecteur de statut post-transmission réservé au facilitateur/admin.
+- **Historique détaillé implémenté** (voir `LOT3_IMPLEMENTATION_REPORT.md`) : `GET /api/v1/cases/:id/transmission-history` restitue, par transmission, la timeline fusionnée des transitions de statut (`transmission_status_history`, migration 009) et des étapes de preuve de vente (`sale_proof_history`), ainsi que les tentatives bloquées pré-transmission (`transmission_attempts`). Exposé côté `UserPortal.tsx` sous un panneau « Voir l'historique détaillé ». Cette table d'historique est un **journal append-only, jamais dédoublonné** : chaque tentative (acceptée ou rejetée) y est enregistrée séparément, à la différence des notifications (LOT 5), qui restent dédupliquées pour l'expérience utilisateur.
 
-**Ce qui manque réellement** (pas une réécriture, un complément) :
-- Un historique structuré de statuts visible côté `UserPortal` (actuellement seul le statut courant + `updated_at` sont affichés ; l'historique fin existe en base via `sale_proof_history` mais seulement pour la preuve de vente, pas pour les transitions `TRANSMIS → REÇU → EN TRAITEMENT`, etc.). **[PROPOSITION TECHNIQUE]** : journaliser chaque transition de `transmissions.status` dans une table d'historique dédiée (ou dans `audit_logs`, déjà fait partiellement — `TRANSMISSION_STATUS_UPDATED` — mais pas restitué à l'utilisateur final via une API de lecture dédiée).
+## 6. Accusé de réception **[PARTIELLEMENT IMPLÉMENTÉ — D1 reste ouverte]**
 
-## 6. Accusé de réception **[DÉCISION MÉTIER REQUISE]**
+Le statut `REÇU` existe dans la machine à états. Ce qui a été construit : la transition `TRANSMIS → REÇU` est désormais **formalisée comme un accusé déclaratif** — chaque occurrence est enregistrée dans `transmission_status_history` avec `is_receipt_acknowledgement=true`, l'acteur exact, l'horodatage, et une note libre optionnelle (`receiptNote`, champ facultatif de `PATCH /transmissions/:id/status`). Le texte `RECEIPT_ACKNOWLEDGEMENT_DISCLAIMER` (`src/shared/workflow.ts`) accompagne systématiquement cet événement côté UI et précise explicitement qu'il **ne constitue ni une preuve de réception juridiquement opposable, ni une certification d'identité du signataire, ni un délai réglementaire**.
 
-Le statut `REÇU` existe dans la machine à états, mais rien ne **formalise** un accusé de réception (qui l'a constaté, comment, avec quelle preuve que le destinataire a bien reçu le dossier). Aujourd'hui, passer `TRANSMIS → REÇU` est une simple déclaration du facilitateur, sans pièce jointe obligatoire — contrairement à `VENTE RÉALISÉE`, qui exige une preuve.
+Ceci correspond exactement à l'**Option A** décrite plus bas — formalisée techniquement, mais **la décision produit elle-même reste ouverte** (ce n'est pas cette mission qui a choisi "A" comme règle métier définitive ; c'est la structure technique qui rend l'option A exploitable dès maintenant sans empêcher l'option B plus tard) :
+- **Option A — déclaratif** (substrat technique désormais disponible) : `REÇU` reste une déclaration humaine, avec note libre optionnelle, sans pièce obligatoire.
+- **Option B — avec preuve** : exigerait une pièce jointe obligatoire avant `REÇU`, sur le modèle de `VENTE RÉALISÉE`. **Non implémenté** — nécessiterait de modifier `canTransitionTransmissionStatus`/`validateSaleProofInput` pour ajouter une contrainte de preuve sur cette transition précise, ce qui est une décision métier et une évolution de règle de validation, hors périmètre de cette mission.
 
-Deux options à trancher par le produit avant tout développement :
-- **Option A — déclaratif** : `REÇU` reste une simple déclaration humaine (statu quo), ce qui est cohérent avec le fait que le dossier n'a pas de lien technique avec un système notarial externe.
-- **Option B — avec preuve** : exiger une pièce (mail de confirmation scanné, accusé électronique) avant `REÇU`, sur le même modèle que `VENTE RÉALISÉE`. Cela alourdit le parcours facilitateur et suppose un canal de réception du côté du destinataire (notaire) — hors périmètre si aucun partenariat notarial n'est confirmé (cf. LOT 8).
-
-Cette mission ne tranche pas entre A et B : c'est consigné dans `PROJECT_OPEN_DECISIONS.md`.
+`PROJECT_OPEN_DECISIONS.md` (D1) reste ouverte : cette mission ne tranche pas A contre B, elle rend seulement l'option A immédiatement utilisable et documente la limite (D1 mis à jour avec ce fait nouveau, pas résolu).
 
 ## 7. Notifications liées à la transmission **[DÉPEND DE LOT 5]**
 
@@ -82,14 +80,14 @@ Déjà complet et fail-closed : toute action critique de ce lot (`CASE_TRANSMITT
 
 ## 11. Compléments à développer (périmètre réel du lot restant)
 
-1. API de lecture d'historique de statuts de transmission, restituée à l'utilisateur final (complète le §5).
-2. Décision + implémentation de l'accusé de réception selon l'option choisie (§6).
-3. Branchement sur LOT 5 pour la notification de changement de statut (§7) — ne pas construire avant que LOT 5 existe.
-4. Tests E2E du parcours complet `PRÉPARATION → VENTE RÉALISÉE` incluant les cas de rejet (actuellement couverts unitairement dans `src/shared/workflow.test.ts` et `tests/security.test.ts`, mais pas en E2E HTTP complet avec le frontend).
+1. ~~API de lecture d'historique de statuts de transmission, restituée à l'utilisateur final (complète le §5).~~ **FAIT** — voir `LOT3_IMPLEMENTATION_REPORT.md`.
+2. ~~Implémentation de l'accusé de réception (substrat technique, option A).~~ **FAIT pour la partie non ambiguë** — la décision produit A vs B reste ouverte (D1).
+3. ~~Branchement sur LOT 5 pour la notification de changement de statut (§7).~~ **FAIT** dans la mission LOT 5 précédente (`LOT5_IMPLEMENTATION_REPORT.md`) ; les 4 points de raccordement sont conservés tels quels dans cette mission.
+4. Tests E2E du parcours complet `PRÉPARATION → VENTE RÉALISÉE` incluant les cas de rejet — **complété pour la transmission (`TRANSMIS → ... → VENTE RÉALISÉE`) et ses rejets** (`tests/transmission-history.test.ts`), y compris concurrence/rejeu. Reste non couvert : un test end-to-end piloté par un vrai navigateur sur le frontend React (non disponible dans cet environnement).
 
 ## 12. Critères de clôture
 
-- Historique de transmission exposé et lisible par l'utilisateur.
-- Décision accusé de réception actée et implémentée.
-- Aucune régression sur les tests existants (`npm test`, `tests/security.test.ts`).
-- Aucun nouveau chemin ne contourne `canTransitionTransmissionStatus`/`validateSaleProofInput`.
+- ~~Historique de transmission exposé et lisible par l'utilisateur.~~ **Atteint.**
+- Décision accusé de réception actée et implémentée — **le substrat technique est en place ; la décision métier A/B reste formellement ouverte (D1)**, conformément à la consigne de ne pas trancher à la place du responsable du projet.
+- Aucune régression sur les tests existants (`npm test`, `tests/security.test.ts`) — **vérifié** (voir `LOT3_IMPLEMENTATION_REPORT.md` §9).
+- Aucun nouveau chemin ne contourne `canTransitionTransmissionStatus`/`validateSaleProofInput` — **vérifié explicitement** (aucune des nouvelles fonctions n'écrit `transmissions.status` ou `sale_validation_state`).

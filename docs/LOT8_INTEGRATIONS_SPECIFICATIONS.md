@@ -53,3 +53,15 @@ Aucun développement d'intégration n'est recommandé dans l'immédiat : il n'y 
 - Chaque intégration réellement construite correspond à une ligne "confirmée" du §2, avec fournisseur et identifiants réellement disponibles (pas simulés).
 - Aucun accès direct base de données accordé à un système externe.
 - Chaque connecteur désactivable sans régression du reste du produit.
+
+## 8. Ce qui a été complété par la mission d'implémentation LOT 8 (2026-11-25)
+
+Voir `LOT8_IMPLEMENTATION_REPORT.md` et `docs/INTEGRATION_ARCHITECTURE.md` pour le détail complet. Résumé : la conclusion du §2-3 ci-dessus (aucune intégration confirmée) a été **reconfirmée**, pas contredite. Ce qui a été construit :
+
+1. **Architecture de connecteurs minimale** (`server/integrations.ts`) : contrat `IntegrationConnector`, registre en mémoire (pas de table — toujours un seul connecteur réel), conforme aux principes du §4 ci-dessus.
+2. **Le seul connecteur réel enregistré** : `gemini-ai`, qui expose en observabilité l'intégration Gemini déjà existante (LOT 4) — pas une nouvelle intégration.
+3. **Primitives génériques prêtes à l'emploi, non branchées** : signature de webhook (HMAC-SHA256, temps constant), fraîcheur anti-replay, garde-fou d'idempotence, formule de backoff — testées (`tests/integrations.test.ts`), utilisables dès la première intégration réelle confirmée.
+4. **Abstractions typées non implémentées** (`NotificationChannelProvider`, `MediaStorageProvider`, `MappingProvider`) pour D4/D5/D7/D10 — aucune ne remplace les sockets internes déjà en place (notifications LOT 5, vidéo LOT 6, Observatoire LOT 7).
+5. **Route d'observabilité** `GET /integrations/status` (admin, auditée, aucun secret exposé).
+
+**D11 reste explicitement ouverte** : aucune catégorie du §2 n'est passée de "à confirmer" à "confirmée" par cette mission.

@@ -669,11 +669,14 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     0, null, '2026-11-18T11:20:00.000Z',
   ]);
 
+  // created_at/updated_at are NOT NULL without default in PostgreSQL (migration 011); seed rows
+  // take the same values as the 011 backfill rule (= published_at).
+  const withSeedTimestamps = (row: unknown[]): unknown[] => [...row, row[row.length - 1], row[row.length - 1]];
   const insertArticleSql = `
-    INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO media_articles (id, slug, title, category, excerpt, body, territory_focus, read_time_minutes, image_url, seo_keywords, published_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
-  await tx.execute(insertArticleSql, [
+  await tx.execute(insertArticleSql, withSeedTimestamps([
     'art-1', 'sortir-indivision-guadeloupe-documents-essentiels',
     'Sortir de l’indivision en Guadeloupe : les 6 documents à réunir avant de consulter un notaire',
     'Guides',
@@ -681,8 +684,8 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     "En Guadeloupe comme en Martinique, de nombreuses parcelles restent en indivision sur deux ou trois générations. La principale cause de blocage n'est pas l'absence d'accord de principe, mais l'éparpillement des pièces : acte de décès, livret de famille incomplet, ou absence de référence cadastrale exacte. En préparant en amont votre pièce d'identité, le livret de famille, les actes de naissance avec filiation, le titre de propriété (ou demande 3233-SD au Service de la Publicité Foncière) et le plan cadastral sur cadastre.gouv.fr, vous permettez au notaire d'ouvrir immédiatement l'instruction sans perte de temps.",
     'Guadeloupe', 6, '/src/assets/images/media_indivision_guide_1795174468811.jpg',
     '["indivision", "guadeloupe", "notaire", "documents", "titre de propriété"]', '2026-11-10T10:00:00.000Z',
-  ]);
-  await tx.execute(insertArticleSql, [
+  ]));
+  await tx.execute(insertArticleSql, withSeedTimestamps([
     'art-2', 'indivision-martinique-retrouver-titre-propriete',
     'Martinique : comment retrouver un titre de propriété ancien ou perdu ?',
     'Cas concrets',
@@ -690,8 +693,8 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     "Lorsqu'un bien familial en Martinique a été acquis il y a plusieurs décennies, il arrive que les héritiers n'aient plus l'acte authentique papier. Deux pistes complémentaires existent : identifier l'étude notariale ayant reçu l'acte d'origine (ou son successeur via la Chambre des Notaires) et déposer une demande de renseignements sommaires urgents ou de copie d'acte via le formulaire Cerfa 3233-SD auprès du Service de la Publicité Foncière compétent (Fort-de-France). Munissez-vous de la commune, de la section cadastrale et du nom complet du propriétaire initial.",
     'Martinique', 5, '/src/assets/images/media_guadeloupe_heritage_1795174469183.jpg',
     '["martinique", "titre de propriété", "patrimoine", "succession"]', '2026-11-12T10:00:00.000Z',
-  ]);
-  await tx.execute(insertArticleSql, [
+  ]));
+  await tx.execute(insertArticleSql, withSeedTimestamps([
     'art-3', 'acte-de-notoriete-definition-et-delais',
     'Acte de notoriété : à quoi sert-il et qui peut l’établir ?',
     'Questions fréquentes',
@@ -699,8 +702,8 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     "L'acte de notoriété est un acte authentique dressé exclusivement par un notaire après un décès. Il constate officiellement la qualité d'héritier de chaque membre de la famille et fixe la répartition des droits. Si vous ne possédez pas encore d'acte de notoriété au moment de constituer votre dossier préparatoire, cela ne vous empêche pas de réunir l'acte de décès, le livret de famille et les extraits d'acte de naissance : ce sont précisément ces pièces qui permettront au notaire destinataire de rédiger l'acte de notoriété.",
     'France métropolitaine', 4, '/src/assets/images/media_indivision_guide_1795174468811.jpg',
     '["acte de notoriété", "succession", "héritage", "notaire"]', '2026-11-14T10:00:00.000Z',
-  ]);
-  await tx.execute(insertArticleSql, [
+  ]));
+  await tx.execute(insertArticleSql, withSeedTimestamps([
     'art-4', 'interview-maitre-jean-marie-facilitation-patrimoniale',
     'Entretien avec Maître Jean-Marie : « Rendre simple pour les familles ce qui est complexe pour les professionnels »',
     'Interviews',
@@ -708,13 +711,13 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     "Dans de nombreuses familles ultramarines, un héritier vit aux Abymes, un autre à Fort-de-France et un troisième à Lyon ou Paris. La facilitation patrimoniale vise à centraliser les justificatifs en un seul espace sécurisé, à vérifier leur lisibilité par analyse automatisée puis contrôle humain, et à transmettre un dossier structuré et exploitable au notaire choisi par la famille.",
     'Guadeloupe & Martinique', 7, '/src/assets/images/facilitator_portrait_1795174468624.jpg',
     '["indivision", "patrimoine", "guadeloupe", "martinique", "france"]', '2026-11-16T10:00:00.000Z',
-  ]);
+  ]));
 
   const insertVideoSql = `
-    INSERT INTO media_videos (id, title, series, duration_label, thumbnail_url, chapters_json, transcript, summary, published_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO media_videos (id, title, series, duration_label, thumbnail_url, chapters_json, transcript, summary, published_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
-  await tx.execute(insertVideoSql, [
+  await tx.execute(insertVideoSql, withSeedTimestamps([
     'vid-1', 'Comprendre l’indivision en 4 minutes : droits, blocages et solutions concrètes',
     'Série Fondamentaux M432Hz', '04:18', '/src/assets/images/hero_patrimoine_caribbean_1795174468990.jpg',
     JSON.stringify([
@@ -724,8 +727,8 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     ]),
     "Transcription complète : L'indivision naît le plus souvent d'une succession lorsque plusieurs héritiers reçoivent ensemble un même bien immobilier. Pour les actes d'administration courante, la majorité des deux tiers des droits indivis suffit. En revanche, pour vendre le bien immobilier à l'amiable, l'unanimité des co-indivisaires est en principe requise, sauf procédure judiciaire spécifique. Avant toute démarche notariale, réunir l'ensemble des pièces d'état civil et le titre de propriété évite des mois d'attente.",
     'Décryptage clair des règles de majorité en indivision et de l’impact d’un dossier documentaire complet.', '2026-11-15T10:00:00.000Z',
-  ]);
-  await tx.execute(insertVideoSql, [
+  ]));
+  await tx.execute(insertVideoSql, withSeedTimestamps([
     'vid-2', 'Préparer une vente en indivision entre la Guadeloupe et l’Hexagone',
     'Série Territoires & Patrimoine', '06:05', '/src/assets/images/media_guadeloupe_heritage_1795174469183.jpg',
     JSON.stringify([
@@ -735,7 +738,7 @@ export async function seedDatabaseIfEmpty(targetDb: DbAdapter = getDb()): Promis
     ]),
     "Transcription complète : Lorsque les co-indivisaires résident entre les Antilles et la France métropolitaine, la collecte papier est la première source d'abandon. En numérisant en PDF chaque pièce d'identité, le livret de famille et l'extrait cadastral, le dossier peut être contrôlé à distance et transmis proprement au notaire qui organisera le cas échéant les procurations authentiques.",
     'Retour d’expérience sur la coordination à distance des co-indivisaires et la vérification cadastrale.', '2026-11-17T10:00:00.000Z',
-  ]);
+  ]));
 
   await tx.execute(
     'INSERT INTO partnerships (id, partner_name, partner_type, territory, status, agreement_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',

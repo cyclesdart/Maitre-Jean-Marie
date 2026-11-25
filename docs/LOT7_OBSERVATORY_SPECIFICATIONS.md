@@ -18,39 +18,41 @@ Endpoint public (**aucune authentification requise** — point relevé au §3), 
 
 **Limites déjà explicitement assumées dans le code** : le champ `anonymizationNotice` retourné par l'API précise que les données sont *« strictement agrégées et anonymisées à des fins d'intelligence territoriale et de suivi qualité »* et qu'*« aucune donnée personnelle brute n'est exposée ni vendue »*. Aucun des 7 indicateurs ci-dessus n'expose un identifiant de dossier, de personne ou de document individuel — c'est vérifiable directement dans la requête SQL (`SELECT territory, case_type, completeness_score, workflow_stage FROM cases`, jamais de `reference`, `owner_user_id` ni contenu documentaire).
 
-## 2. Ce qui manque réellement
+## 2. Ce qui a été complété par la mission d'implémentation LOT 7
 
-### 2.1 Filtres territoriaux et temporels
-Aucun paramètre de requête n'est accepté aujourd'hui (`GET /analytics/observatoire` ignore tout `req.query`). **[PROPOSITION TECHNIQUE]** Ajouter des paramètres optionnels `territory`, `caseType`, `dateFrom`/`dateTo` (sur `cases.created_at`), appliqués en `WHERE` sur la même requête existante — extension additive, pas une réécriture.
+Voir `LOT7_IMPLEMENTATION_REPORT.md` et `OBSERVATORY_METHODOLOGY.md` pour le détail complet. Résumé :
 
-### 2.2 Historique / évolution temporelle
-Chaque appel retourne un instantané courant ; rien ne permet de voir une évolution dans le temps (ex. : courbe du score de complétude moyen sur 12 mois). **[DÉCISION MÉTIER REQUISE]** : faut-il un relevé périodique stocké (snapshot quotidien/hebdomadaire) pour permettre une vraie série temporelle, ou l'Observatoire doit-il rester un instantané "aujourd'hui" ? Une série temporelle nécessite une nouvelle table de snapshots (ex. `observatoire_snapshots(date, metrics_json)`) et une tâche planifiée pour l'alimenter — ce n'est pas une petite extension, c'est un choix d'architecture à valider avant de le construire.
+### 2.1 Filtres territoriaux et temporels **[IMPLÉMENTÉ — authentifié uniquement]**
+`territory`, `caseType`, `dateFrom`/`dateTo` sont désormais acceptés, mais **uniquement** sur la nouvelle route authentifiée `GET /analytics/observatoire/detailed` (`facilitator`/`admin`). L'endpoint public `GET /analytics/observatoire` n'accepte toujours aucun filtre — choix délibéré pour ne jamais rendre l'endpoint public plus finement interrogeable tant que D8 n'est pas tranchée (un filtre sur un endpoint public aggraverait le risque de ré-identification, exactement comme ce document le signalait avant implémentation).
 
-### 2.3 Cartographie
-`territory`/`commune` existent déjà dans `cases`/`case_properties`, mais rien n'affiche de carte. **[DÉCISION MÉTIER REQUISE]** : nécessite soit un service de cartographie (fond de carte), potentiellement un **fournisseur externe** (cf. LOT 8 — aucun n'est confirmé aujourd'hui), soit une représentation purement tabulaire/statistique par commune sans carte visuelle (réalisable sans dépendance externe). Ne pas présupposer un fournisseur de cartes non confirmé.
+### 2.2 Historique / évolution temporelle **[TOUJOURS OUVERT — D9]**
+Non implémenté. Chaque réponse porte désormais `calculatedAt` et `methodologyVersion` (traçabilité du calcul), mais reste un instantané. Aucune table de snapshots n'a été créée.
 
-### 2.4 Exports
-Aucune route d'export (CSV/PDF) n'existe. **[PROPOSITION TECHNIQUE]** : un export CSV des agrégats déjà calculés (pas de nouvelle donnée, juste un format de sortie alternatif de la même réponse JSON) est faisable sans dépendance externe et sans risque de fuite — à condition de rester sur des agrégats, jamais sur un export ligne-par-ligne de `cases` qui réintroduirait un risque de ré-identification.
+### 2.3 Cartographie **[TOUJOURS OUVERT — D10]**
+Aucune carte visuelle ajoutée. La donnée tabulaire par commune (`byCommune`) existe désormais sur la vue détaillée authentifiée, protégée par le même seuil de confidentialité — prête à alimenter une carte le jour où D10 est tranchée, sans attendre un futur travail de modélisation des données.
 
-### 2.5 Permissions **[DÉCISION MÉTIER REQUISE — point de sécurité, pas un détail]**
-L'endpoint est aujourd'hui **public et non authentifié**. C'est cohérent avec le fait que les données sont agrégées et anonymisées (donc pas d'atteinte à la vie privée individuelle en l'état), mais cela n'a jamais été explicitement validé comme un choix produit — c'est un fait de code constaté, pas une décision documentée. Deux voies possibles, à trancher avant d'étendre le lot :
-- **Conserver public** : défendable tant que les indicateurs restent strictement agrégés avec un seuil minimal d'effectif par groupe (ex. ne jamais afficher un `byTerritory` avec un territoire à 1 seul dossier, ce qui réintroduirait une forme d'identification indirecte). **Ce seuil minimal n'est pas implémenté aujourd'hui** — avec peu de dossiers dans une commune donnée, `byTerritory`/`byCaseType` peuvent théoriquement désanonymiser un cas isolé. **[PROPOSITION TECHNIQUE]** : appliquer un seuil (`k-anonymat`, ex. masquer tout groupe < 5 dossiers) avant d'ajouter des filtres plus fins (§2.1), sinon des filtres granulaires aggravent ce risque.
-- **Restreindre l'accès** (ex. `admin`/`facilitator` uniquement, ou une vue publique simplifiée + une vue détaillée authentifiée) si le produit souhaite un Observatoire public plus riche sans le risque de ré-identification par petits effectifs.
+### 2.4 Exports **[IMPLÉMENTÉ — authentifié et audité]**
+`GET /analytics/observatoire/export.csv` (`facilitator`/`admin`), construit depuis le **même** objet agrégé et protégé par le seuil que la vue détaillée — jamais un export ligne-par-ligne de `cases`. Chaque export est journalisé (`audit_logs`, action `OBSERVATORY_EXPORT`) avec ses filtres.
 
-## 3. Principe transversal **[RAPPEL — contraint toute évolution]**
+### 2.5 Permissions **[D8 EXPLICITEMENT NON TRANCHÉE — contournée architecturalement]**
+L'endpoint public reste **public et inchangé**, exactement comme avant cette mission — aucune donnée nouvelle n'y a été ajoutée. Un seuil de confidentialité (k-anonymat) a été appliqué à ses répartitions groupées existantes (`applyGroupThreshold()`, `server/observatory.ts`) : **protection, pas extension**. Toute capacité nouvelle (filtres, export, répartitions supplémentaires) a été construite **exclusivement** derrière `requireRole('facilitator','admin')`, de sorte que D8 reste entièrement ouverte sans bloquer le reste du lot — exactement la résolution que ce document envisageait comme deuxième option (« vue publique simplifiée + vue détaillée authentifiée »), sans que cela ne constitue un choix définitif pour l'endpoint public lui-même.
 
-*« Ne jamais inventer des données ou présenter des données partielles comme exhaustives »* : aujourd'hui, l'API ne couvre que les dossiers créés sur cette plateforme — ce n'est pas une mesure du patrimoine ou du titrement foncier réel des territoires. Toute évolution (filtre, carte, export) doit conserver une mention explicite de ce périmètre, sur le modèle de l'`anonymizationNotice` déjà présent, pour ne jamais laisser croire à une statistique territoriale officielle.
+**Nouvelle décision ouverte (D16)** : la valeur numérique du seuil de confidentialité (5 par défaut) n'est pas validée par le métier/juridique — voir `OBSERVATORY_METHODOLOGY.md` §4.
 
-## 4. Compléments à développer (ordre recommandé)
+## 3. Principe transversal **[RAPPEL — respecté, vérifié par test]**
 
-1. Trancher la question de permission + seuil de k-anonymat (§2.5) — **avant** tout ajout de filtre, car un filtre sur un endpoint déjà à risque aggrave le risque.
-2. Filtres territoriaux/temporels une fois le seuil en place (§2.1).
-3. Export CSV des agrégats (§2.4).
-4. Décision historique/snapshots (§2.2) et cartographie (§2.3) — plus lourdes, à ne traiter qu'après confirmation produit.
+*« Ne jamais inventer des données ou présenter des données partielles comme exhaustives »* : chaque réponse (publique et détaillée) porte désormais un `confidentialityNotice` explicite dès qu'un groupe a été masqué — jamais un silence qui laisserait croire à l'exhaustivité. Testé (`tests/observatory.test.ts`).
+
+## 4. Compléments réalisés (anciennement « ordre recommandé »)
+
+1. ~~Trancher la question de permission + seuil de k-anonymat.~~ **Contournée architecturalement** (§2.5) : D8 reste ouverte, mais le seuil est implémenté et appliqué.
+2. ~~Filtres territoriaux/temporels.~~ **Fait**, authentifié (§2.1).
+3. ~~Export CSV des agrégats.~~ **Fait**, authentifié et audité (§2.4).
+4. Décision historique/snapshots (D9) et cartographie visuelle (D10) — **toujours non traitées**, plus lourdes, nécessitant une confirmation produit explicite.
 
 ## 5. Critères de clôture
 
-- Décision de permission actée et appliquée (statu quo public justifié par écrit, ou restriction mise en œuvre).
-- Seuil minimal d'effectif par groupe agrégé implémenté avant tout filtre granulaire.
-- Mention explicite des limites statistiques conservée sur toute nouvelle vue.
-- Aucune donnée individuelle (dossier, personne, document) exposée, testé.
+- ~~Décision de permission actée et appliquée.~~ **D8 non tranchée, par instruction explicite** — l'endpoint public reste inchangé, le reste est derrière authentification.
+- ~~Seuil minimal d'effectif par groupe agrégé implémenté avant tout filtre granulaire.~~ **Fait et vérifié par test.**
+- ~~Mention explicite des limites statistiques conservée sur toute nouvelle vue.~~ **Fait** (`confidentialityNotice`, `methodologyVersion`).
+- ~~Aucune donnée individuelle (dossier, personne, document) exposée, testé.~~ **Vérifié.**

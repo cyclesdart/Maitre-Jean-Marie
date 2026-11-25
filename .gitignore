@@ -10,3 +10,4 @@ uploads/
 .env*
 !.env.example
 !.env.staging.example
+!.env.test

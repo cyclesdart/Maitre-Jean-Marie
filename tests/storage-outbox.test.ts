@@ -19,7 +19,12 @@ process.env.DOC_ENCRYPTION_MASTER_KEY = crypto.randomBytes(32).toString('hex');
 process.env.ENABLE_DEMO_AUTH = 'false';
 
 import { createConfiguredExpressApp } from '../server';
-import { getStorageConfig, redactStorageErrorMessage } from '../server/config';
+import {
+  getStorageConfig,
+  loadTestDatabaseGuardContext,
+  redactStorageErrorMessage,
+  verifyPgServerTestTargetIdentity,
+} from '../server/config';
 import {
   createDbAdapter,
   getDb,
@@ -46,6 +51,10 @@ let baseUrl = '';
 
 test.before(async () => {
   const db = getDb();
+  if (db.dialect === 'postgres') {
+    // Server-side identity / instance confirmation before the first migration or seed write.
+    await verifyPgServerTestTargetIdentity(db, loadTestDatabaseGuardContext());
+  }
   await initDatabaseSchema(db);
   await seedDatabaseIfEmpty(db);
   const app = createConfiguredExpressApp();

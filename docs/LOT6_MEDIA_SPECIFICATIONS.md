@@ -10,41 +10,39 @@ Code de référence : `server/routes.ts` (section 7, lignes ~2334–2382), `serv
 - Table `media_videos` : `series`, `chapters_json`, `transcript`, `summary` — **alimentée uniquement par les données de démonstration (`server/db.ts`), aucune route ne permet d'en créer une**.
 - `MediaHub.tsx` : consultation (lecture) des articles et vidéos.
 
-## 2. Ce qui manque réellement
+## 2. Ce qui a été complété par la mission d'implémentation LOT 6
 
-### 2.1 Vidéo
-Aucune route de création/mise à jour de `media_videos`. **[DÉCISION MÉTIER REQUISE]** avant de la construire : où sont hébergés les fichiers vidéo eux-mêmes ? Le dépôt a déjà un pipeline de stockage chiffré pour les documents de dossier (`server/storage.ts`, S3 + enveloppe AES-256-GCM), mais il est conçu pour des pièces justificatives privées par dossier, pas pour un contenu média public volumineux. Réutiliser ce pipeline pour des vidéos publiques n'est pas justifié sans confirmation — un stockage/CDN média dédié (potentiellement un fournisseur externe) est une question ouverte, pas une implémentation à deviner. En attendant cette décision, la route de création peut être construite pour accepter une **URL de vidéo déjà hébergée** (ex. upload fait ailleurs, seul le lien + métadonnées est géré ici) sans introduire de nouveau pipeline de stockage.
+Voir `LOT6_IMPLEMENTATION_REPORT.md` pour le détail complet. Résumé :
 
-### 2.2 Workflow éditorial
-Il n'existe aujourd'hui aucun état (`brouillon` / `publié` / `archivé`) : un article créé via `POST /media/articles` est immédiatement public (`GET /media` ne filtre sur aucun statut). **[PROPOSITION TECHNIQUE]** Ajouter `media_articles.status` (`DRAFT` | `PUBLISHED` | `ARCHIVED`, défaut `DRAFT`) et filtrer `GET /media` sur `PUBLISHED` uniquement — changement additif, rétrocompatible (les lignes existantes sans la colonne sont à migrer en `PUBLISHED` pour ne pas faire disparaître le contenu déjà visible).
+### 2.1 Vidéo **[IMPLÉMENTÉ — write path, hébergement non tranché]**
+`createVideo()`/`updateVideoMetadata()`/`transitionVideoStatus()`/`deleteVideo()` (`server/mediaWorkflow.ts`), routes `POST /media/videos`, `PATCH /admin/media/videos/:id`, `PATCH /admin/media/videos/:id/status`, `DELETE /admin/media/videos/:id`. **La décision d'hébergement (D7) n'a pas été prise** : seule l'abstraction `source_type` (`EXTERNAL_URL`\|`INTERNAL_STORAGE`) est posée. Aujourd'hui, seule une URL déjà hébergée est acceptée (`videoUrl`) ; `storage_backend`/`storage_key` existent dans le schéma mais ne sont utilisés par aucun code — prêts pour un pipeline de stockage interne si/quand le produit en décide un, sans migration supplémentaire.
 
-### 2.3 Modération
-Aucune. Le seul rôle pouvant écrire est déjà `admin` (`requireRole('admin')`), donc le risque de contenu non maîtrisé est aujourd'hui nul par construction (pas de contribution tierce). **La modération ne devient nécessaire que si un rôle non-admin obtient un droit de contribution** — ce qui est précisément la question du §2.4.
+### 2.2 Workflow éditorial **[IMPLÉMENTÉ — 5 états, pas 3]**
+Le cadrage d'implémentation a demandé explicitement 5 états (`BROUILLON`, `EN_REVUE`, `VALIDÉ`, `PUBLIÉ`, `ARCHIVÉ`) plutôt que les 3 initialement proposés ici (`DRAFT`/`PUBLISHED`/`ARCHIVED`) — utilisés tels quels (`canTransitionMediaStatus()`, `src/shared/workflow.ts`). `GET /media` filtre strictement `status = 'PUBLIÉ'`. Les lignes existantes ont été migrées en `PUBLIÉ` (migration 011, backfill), préservant leur visibilité publique à l'identique.
 
-### 2.4 Contributeurs
-Aucune notion de contributeur/auteur distincte de l'admin qui publie. **[DÉCISION MÉTIER REQUISE]** : des facilitateurs ou des partenaires externes doivent-ils pouvoir proposer un article (en `DRAFT`) qu'un admin valide avant publication ? Si oui, c'est le même patron que la validation documentaire (`AI_PROPOSED` → `HUMAN_VALIDATED`) appliqué au contenu éditorial, et le statut du §2.2 suffit comme socle (`DRAFT` = proposé, `PUBLISHED` = validé par un admin). Si non, le statu quo (admin unique) reste en place et ce point est clos sans développement.
+### 2.3 Modération **[NON CONSTRUIT — confirmé toujours sans objet]**
+Confirmé pendant l'implémentation : la création reste `admin`-only (`requireRole('admin')`), donc aucun mécanisme de signalement/blocage par un tiers n'a de sens tant que D6 (contributeurs) n'est pas tranchée. Rien n'a été inventé ici, conformément à la consigne de ne pas créer un système arbitraire.
 
-### 2.5 Gestion des droits (images/vidéos)
-`image_url` est actuellement une chaîne codée en dur dans la route de création (`/src/assets/images/media_indivision_guide_*.jpg` par défaut, jamais fourni par l'appelant). **[PROPOSITION TECHNIQUE]** permettre de fournir une image (upload vers le stockage existant ou URL), avec une mention de droits/licence en métadonnée obligatoire avant publication — point de conformité simple à ajouter, sans dépendance externe.
+### 2.4 Contributeurs **[DÉCISION MÉTIER TOUJOURS OUVERTE — D6]**
+Non tranchée par cette mission. Le socle technique (statuts `BROUILLON`/`EN_REVUE`) est déjà en place et suffirait si le produit décide d'ouvrir la contribution à un rôle non-admin — mais ce socle à lui seul **ne tranche pas** qui peut proposer du contenu : `requireRole('admin')` reste la seule porte d'entrée sur toutes les routes d'écriture.
 
-### 2.6 Archivage
-Couvert par le statut `ARCHIVED` du §2.2 (retrait de `GET /media` sans suppression des données).
+### 2.5 Gestion des droits (images/vidéos) **[IMPLÉMENTÉ]**
+`sourceNote` (provenance), `credit` (crédit), `licenseNote` (licence/droit d'usage) sont trois champs **distincts**, jamais fusionnés, sur `media_articles` et `media_videos`, remplis à la création/modification et restitués fidèlement. `authorUserId` est toujours dérivé de `req.user!.id` côté serveur, jamais accepté du client. **Aucune déclaration de droits n'est jamais présumée** : ces champs restent vides si non fournis, ils ne sont jamais générés automatiquement avec une valeur du type « libre de droits ».
 
-## 3. Interactions avec les dossiers et l'Observatoire **[DÉDUIT]**
+### 2.6 Archivage **[IMPLÉMENTÉ]**
+`PUBLIÉ → ARCHIVÉ` retire le contenu de `GET /media` sans supprimer la ligne ; `unpublished_at` horodate ce retrait. `ARCHIVÉ` est terminal (aucune transition sortante) — choix technique documenté, pas une règle légale.
 
-- Aucun lien aujourd'hui entre un article/vidéo média et un dossier (`cases`) — et il n'y a pas de besoin métier identifié dans le code pour en créer un : le média est un contenu public générique, pas lié à un dossier privé.
-- Interaction avec l'Observatoire (LOT 7) : aucune aujourd'hui, et aucune n'est nécessaire — l'Observatoire agrège des statistiques de dossiers, pas de contenu éditorial. Si le produit souhaite un jour afficher "articles pertinents pour ce territoire" dans l'Observatoire, ce serait une nouvelle fonctionnalité d'affichage croisé (frontend), pas un besoin de modèle de données partagé.
+## 3. Interactions avec les dossiers et l'Observatoire **[CONFIRMÉ, inchangé]**
 
-## 4. Compléments à développer (ordre recommandé)
+Aucun lien construit entre un article/vidéo média et un dossier (`cases`), ni avec l'Observatoire (LOT 7) — confirmé toujours sans besoin identifié.
 
-1. `media_articles.status` + filtrage (§2.2) — indépendant, sans dépendance externe, à faire en premier.
-2. Décision contributeur (§2.4) ; si "oui", réutiliser le statut `DRAFT`/`PUBLISHED` du point 1.
-3. Décision hébergement vidéo (§2.1) ; une fois tranchée, route de création acceptant une URL déjà hébergée.
-4. Métadonnées de droits sur les images (§2.5).
+## 4. Règle de suppression — précision apportée par l'implémentation
+
+Un contenu `BROUILLON` peut être supprimé définitivement (rien n'a encore été publié ou revu). Un contenu ayant atteint `EN_REVUE` ou au-delà ne peut plus être supprimé : il doit être archivé, pour que l'historique éditorial (`media_editorial_history`) et la traçabilité de ce qui a été publié/par qui restent intacts.
 
 ## 5. Critères de clôture
 
-- Cycle éditorial `DRAFT → PUBLISHED → ARCHIVED` fonctionnel et testé, sans régression sur `GET /media` existant.
-- Décision contributeur actée (même si la décision est "non, admin seul").
-- Décision hébergement vidéo actée avant toute route d'écriture vidéo.
-- Aucune fuite de contenu non publié via `GET /media`.
+- ~~Cycle éditorial fonctionnel et testé, sans régression sur `GET /media` existant.~~ **Atteint** (5 états, `tests/media-workflow.test.ts`).
+- Décision contributeur (D6) — **toujours ouverte**, non tranchée par cette mission.
+- Décision hébergement vidéo (D7) — **toujours ouverte** ; l'abstraction technique est posée.
+- ~~Aucune fuite de contenu non publié via `GET /media`.~~ **Vérifié par test.**
