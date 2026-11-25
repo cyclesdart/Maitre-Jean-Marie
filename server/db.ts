@@ -14,7 +14,13 @@ import {
 import { runMigrationsUp } from './migrations';
 import { hashPassword } from './security';
 
-const require = createRequire(import.meta.url);
+// Resolved lazily, only when SQLite is used. The Netlify function is bundled as CommonJS, where
+// import.meta.url is empty: calling createRequire(import.meta.url) at module load crashed every
+// request there. In CommonJS the native require exists; in ESM, createRequire is used.
+function loadNodeSqlite(): typeof import('node:sqlite') {
+  const nodeRequire = typeof require === 'function' ? require : createRequire(import.meta.url);
+  return nodeRequire('node:sqlite') as typeof import('node:sqlite');
+}
 
 export type PgPoolerMode = 'session' | 'transaction' | 'direct';
 
@@ -418,7 +424,7 @@ export function createDbAdapter(overrideConfig?: DatabaseTargetConfig): DbAdapte
 
   const sqlitePath = cfg.sqlitePath!;
   fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
-  const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: typeof import('node:sqlite').DatabaseSync };
+  const { DatabaseSync } = loadNodeSqlite();
   const sqliteDb: DatabaseSync = new DatabaseSync(sqlitePath);
   sqliteDb.exec('PRAGMA busy_timeout = 5000;');
   sqliteDb.exec('PRAGMA journal_mode = WAL;');
