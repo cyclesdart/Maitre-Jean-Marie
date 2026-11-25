@@ -291,15 +291,27 @@ export function isLoginLocked(user: { locked_until?: string | null }): { locked:
   return { locked: true, retryAfterSec: Math.ceil((lockMs - Date.now()) / 1000) };
 }
 
-export async function recordFailedLoginAttempt(userId: string, currentCount: number): Promise<boolean> {
-  const nextCount = Number(currentCount || 0) + 1;
-  const shouldLock = nextCount >= MAX_FAILED_LOGIN_ATTEMPTS;
-  const lockedUntil = shouldLock ? new Date(Date.now() + LOGIN_LOCKOUT_MS).toISOString() : null;
-  await getDb().execute(
-    'UPDATE users SET failed_login_count = ?, locked_until = ?, updated_at = ? WHERE id = ?',
-    [nextCount, lockedUntil, new Date().toISOString(), userId]
+/**
+ * Increments the failure counter in a single statement so concurrent failed attempts can never
+ * read the same old count and overwrite each other's increment. Returns true only for the
+ * attempt whose increment reached the threshold (or any later one while the count stays >= max).
+ */
+export async function recordFailedLoginAttempt(userId: string): Promise<boolean> {
+  const lockedUntil = new Date(Date.now() + LOGIN_LOCKOUT_MS).toISOString();
+  const db = getDb();
+  // PostgreSQL resolves a CASE whose branches are all untyped (? / NULL) as text, which cannot be
+  // assigned to the TIMESTAMPTZ column without an explicit cast.
+  const lockParam = db.dialect === 'postgres' ? 'CAST(? AS TIMESTAMPTZ)' : '?';
+  const row = await db.queryOne<{ failed_login_count: number }>(
+    `UPDATE users
+     SET failed_login_count = COALESCE(failed_login_count, 0) + 1,
+         locked_until = CASE WHEN COALESCE(failed_login_count, 0) + 1 >= ? THEN ${lockParam} ELSE NULL END,
+         updated_at = ?
+     WHERE id = ?
+     RETURNING failed_login_count`,
+    [MAX_FAILED_LOGIN_ATTEMPTS, lockedUntil, new Date().toISOString(), userId]
   );
-  return shouldLock;
+  return Number(row?.failed_login_count ?? 0) >= MAX_FAILED_LOGIN_ATTEMPTS;
 }
 
 export async function resetLoginFailures(userId: string): Promise<void> {

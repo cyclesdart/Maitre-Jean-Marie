@@ -1,4 +1,5 @@
 import type { UserSession } from '../shared/types';
+import { NotificationBell } from './NotificationBell';
 
 export type AppView =
   | 'landing'
@@ -14,6 +15,7 @@ interface HeaderProps {
   session: UserSession | null;
   onStartDossier: () => void;
   onOpenAuth: () => void;
+  onOpenCaseFromNotification?: (caseId: string) => void;
 }
 
 export function Header({
@@ -22,6 +24,7 @@ export function Header({
   session,
   onStartDossier,
   onOpenAuth,
+  onOpenCaseFromNotification,
 }: HeaderProps) {
   const navItems: { id: AppView; label: string }[] = [
     { id: 'landing', label: 'Accueil' },
@@ -86,13 +89,16 @@ export function Header({
 
         <div className="flex items-center gap-3 shrink-0">
           {session ? (
-            <button
-              type="button"
-              onClick={onOpenAuth}
-              className="px-4 py-2 text-xs font-medium bg-[#111111] text-white hover:bg-[#262626] transition-colors whitespace-nowrap shrink-0"
-            >
-              {session.fullName}
-            </button>
+            <>
+              <NotificationBell session={session} onOpenCase={onOpenCaseFromNotification} />
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                className="px-4 py-2 text-xs font-medium bg-[#111111] text-white hover:bg-[#262626] transition-colors whitespace-nowrap shrink-0"
+              >
+                {session.fullName}
+              </button>
+            </>
           ) : (
             <button
               type="button"

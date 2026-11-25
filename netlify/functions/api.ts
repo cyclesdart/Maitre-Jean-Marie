@@ -2,7 +2,7 @@ import type { Handler, HandlerContext, HandlerEvent, HandlerResponse } from '@ne
 import express from 'express';
 import serverless from 'serverless-http';
 import { createConfiguredExpressApp } from '../../server/app';
-import { getStorageConfig, resolveSessionSecret } from '../../server/config';
+import { getStorageConfig, redactStorageErrorMessage, resolveSessionSecret } from '../../server/config';
 import { getMasterKeyRing } from '../../server/cryptoEnvelope';
 import { getDb } from '../../server/db';
 import { verifyDatabaseSchemaReady } from '../../server/migrations';
@@ -46,6 +46,16 @@ const serverlessHandler = serverless(netlifyExpressApp, {
 });
 
 export const handler: Handler = async (event: HandlerEvent, context: HandlerContext): Promise<HandlerResponse> => {
-  await ensureServerlessRuntimeReady();
+  try {
+    await ensureServerlessRuntimeReady();
+  } catch (err) {
+    // Left unhandled, Netlify answers 502 with the raw error and stack trace (internal paths).
+    console.error('Serverless runtime initialisation failed:', redactStorageErrorMessage(err));
+    return {
+      statusCode: 503,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+      body: JSON.stringify({ ok: false, error: 'Service temporairement indisponible.' }),
+    };
+  }
   return (await serverlessHandler(event, context)) as HandlerResponse;
 };

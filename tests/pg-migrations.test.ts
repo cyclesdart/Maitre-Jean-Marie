@@ -5,18 +5,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { migrateSqliteToPostgres, TABLE_COPY_ORDER } from '../scripts/migrate-sqlite-to-pg';
-import { assertDestructiveTestEnvironmentSafe, verifyPgServerTestTargetIdentity } from '../server/config';
+import {
+  assertDestructiveTestEnvironmentSafe,
+  loadTestDatabaseGuardContext,
+  verifyPgServerTestTargetIdentity,
+} from '../server/config';
 import { createDbAdapter, initDatabaseSchema, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { getMigrationStatus, rollbackLastMigration, runMigrationsUp, verifyDatabaseSchemaReady } from '../server/migrations';
 import { getCaseDetail, getObservatoireStats, listCasesForActor, recomputeCaseMetrics } from '../server/repository';
 import { writeAuditLog } from '../server/security';
 import { enqueueStorageOperation, runStorageOutboxWorker } from '../server/storageOutbox';
 
-const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
+const guardContext = loadTestDatabaseGuardContext();
+const testPgUrl = guardContext.testDatabaseUrl;
 
 const APP_TABLES_REVERSE_ORDER = [
   'storage_operations',
   'rate_limit_buckets',
+  'notifications',
+  'transmission_status_history',
   'case_assignments',
   'sale_proof_history',
   'transmission_attempts',
@@ -30,6 +37,7 @@ const APP_TABLES_REVERSE_ORDER = [
   'remuneration_config',
   'partnerships',
   'analytics_events',
+  'media_editorial_history',
   'media_videos',
   'media_articles',
   'chatbot_messages',
@@ -37,6 +45,7 @@ const APP_TABLES_REVERSE_ORDER = [
   'transmissions',
   'validations',
   'tasks',
+  'document_cross_references',
   'document_analysis',
   'document_versions',
   'documents',
@@ -61,7 +70,7 @@ async function resetApplicationTablesOnly(pgDb: ReturnType<typeof createDbAdapte
 }
 
 test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 indexes, FK/transactions, app queries & isolated SQLite->PG copy', async (t) => {
-  assertDestructiveTestEnvironmentSafe(testPgUrl);
+  assertDestructiveTestEnvironmentSafe(guardContext);
 
   if (!testPgUrl) {
     t.skip('TEST_DATABASE_URL non configuré : validation réelle PostgreSQL bloquée par configuration (aucun faux succès).');
@@ -90,27 +99,27 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       message = message.replace(/(postgres(?:ql)?:\/\/[^\s]+)/gi, '[DATABASE_URL REDACTED]');
       throw new Error(`Connexion PostgreSQL lrp-test impossible (${code}) : ${message}`);
     }
-    await verifyPgServerTestTargetIdentity(pgDb, testPgUrl);
+    await verifyPgServerTestTargetIdentity(pgDb, guardContext);
 
     // Reset ONLY application tables inside public (never DROP SCHEMA public CASCADE on Supabase)
     await resetApplicationTablesOnly(pgDb);
 
     // 2. Clean migrations from empty application state
     const upClean = await runMigrationsUp(pgDb);
-    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006', '007']);
+    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']);
 
     // 3. Idempotence check
     const upIdempotent = await runMigrationsUp(pgDb);
     assert.deepEqual(upIdempotent.applied, []);
-    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006', '007']);
+    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']);
 
     // 4. Full up -> down -> up cycle (007 -> ... -> 001 -> clean -> 001..007)
-    for (const ver of ['007', '006', '005', '004', '003', '002', '001']) {
+    for (const ver of ['011', '010', '009', '008', '007', '006', '005', '004', '003', '002', '001']) {
       const rolled = await rollbackLastMigration(pgDb);
       assert.equal(rolled.rolledBack, ver);
     }
     const upReapplied = await runMigrationsUp(pgDb);
-    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006', '007']);
+    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']);
 
     // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
     const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
@@ -536,11 +545,11 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       `[PG PRIVILEGE AUDIT] résumé : policies=${policies.length}, tables sensibles avec FORCE ROW LEVEL SECURITY=${forceRlsTables.length ? forceRlsTables.join(',') : 'aucune'}`
     );
 
-    // 5. Verify all 33 performance indexes exist
+    // 5. Verify all 38 performance indexes exist (37 pre-existing + 1 added by migration 011 for media_editorial_history)
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
     );
-    assert.equal(idxRows.length, 33, `Attendu 33 index idx_*, trouvé ${idxRows.length}`);
+    assert.equal(idxRows.length, 38, `Attendu 38 index idx_*, trouvé ${idxRows.length}`);
 
     // 6. Verify foreign key constraints & transaction rollback on error
     await assert.rejects(
@@ -658,7 +667,7 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
 });
 
 test('PostgreSQL STORAGE OUTBOX: rollback transactionnel, FOR UPDATE SKIP LOCKED concurrent, reprise crash et protection objets référencés', async (t) => {
-  assertDestructiveTestEnvironmentSafe(testPgUrl);
+  assertDestructiveTestEnvironmentSafe(guardContext);
 
   if (!testPgUrl) {
     t.skip('TEST_DATABASE_URL non configuré : validation réelle PostgreSQL storage_operations bloquée par configuration (aucun faux succès).');
@@ -670,7 +679,7 @@ test('PostgreSQL STORAGE OUTBOX: rollback transactionnel, FOR UPDATE SKIP LOCKED
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patrimoine-pg-outbox-'));
 
   try {
-    await verifyPgServerTestTargetIdentity(pgDb1, testPgUrl);
+    await verifyPgServerTestTargetIdentity(pgDb1, guardContext);
     await runMigrationsUp(pgDb1);
     await pgDb1.execute('DELETE FROM storage_operations');
 

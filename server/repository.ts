@@ -4,6 +4,7 @@ import type {
   CaseDocument,
   CaseRequirement,
   CaseSummary,
+  CaseTransmissionHistory,
   ChatSource,
   DiagnosticInput,
   DocumentRequirementStatus,
@@ -11,7 +12,10 @@ import type {
   MediaVideo,
   SaleProofType,
   SaleValidationState,
+  TransmissionHistoryEntry,
   TransmissionRecord,
+  TransmissionStatus,
+  TransmissionStatusHistoryEntry,
   UserRole,
 } from '../src/shared/types';
 import {
@@ -26,6 +30,7 @@ import {
   KNOWN_USER_ROLES,
 } from './authz';
 import { getDb, type DbClient } from './db';
+import { getPublicObservatoireStats } from './observatory';
 
 function mapCaseRow(row: Record<string, unknown>): CaseSummary {
   return {
@@ -312,6 +317,41 @@ export async function getCaseDetail(caseId: string, client?: DbClient): Promise<
   };
 }
 
+// Public case reference: TYPE-YEAR-TERRITORY-SUFFIX, e.g. IND-2026-GP-7K3QXM. The 6-character
+// suffix uses 31 symbols without look-alikes (no 0/O, 1/I/L), i.e. ~8.9e8 values per type,
+// territory and year; a residual collision is retried in a fresh transaction.
+const CASE_REFERENCE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const CASE_REFERENCE_SUFFIX_LENGTH = 6;
+export const MAX_CASE_REFERENCE_ATTEMPTS = 5;
+
+let caseReferenceSuffixOverride: (() => string) | null = null;
+
+/** Test seam (same pattern as setDbAdapterForTesting): forces the generated suffixes. */
+export function setCaseReferenceSuffixGeneratorForTesting(generator: (() => string) | null): void {
+  caseReferenceSuffixOverride = generator;
+}
+
+function randomCaseReferenceSuffix(): string {
+  let suffix = '';
+  for (let i = 0; i < CASE_REFERENCE_SUFFIX_LENGTH; i += 1) {
+    suffix += CASE_REFERENCE_ALPHABET[crypto.randomInt(CASE_REFERENCE_ALPHABET.length)];
+  }
+  return suffix;
+}
+
+export function buildCaseReference(caseType: string, territory: string, createdAt: Date): string {
+  const prefix = caseType.slice(0, 3).toUpperCase();
+  const terrCode = territory === 'Guadeloupe' ? 'GP' : territory === 'Martinique' ? 'MQ' : 'FR';
+  const suffix = caseReferenceSuffixOverride ? caseReferenceSuffixOverride() : randomCaseReferenceSuffix();
+  return `${prefix}-${createdAt.getUTCFullYear()}-${terrCode}-${suffix}`;
+}
+
+function isCaseReferenceConflict(err: unknown): boolean {
+  const e = err as { code?: unknown; constraint?: unknown; message?: unknown };
+  if (e?.code === '23505') return e.constraint === 'cases_reference_key';
+  return typeof e?.message === 'string' && e.message.includes('UNIQUE constraint failed: cases.reference');
+}
+
 export async function createCaseFromDiagnostic(
   ownerUserId: string,
   ownerName: string,
@@ -320,13 +360,47 @@ export async function createCaseFromDiagnostic(
 ): Promise<CaseDetail> {
   const db = getDb();
   const caseId = `case-${crypto.randomUUID().slice(0, 8)}`;
-  const prefix = input.caseType.slice(0, 3).toUpperCase();
-  const terrCode =
-    input.territory === 'Guadeloupe' ? 'GP' : input.territory === 'Martinique' ? 'MQ' : 'FR';
-  const reference = `${prefix}-2026-${terrCode}-${Math.floor(100 + Math.random() * 899)}`;
-  const now = new Date().toISOString();
+  const createdAt = new Date();
+  const now = createdAt.toISOString();
   const requirements = generateRequirementsForCase(input);
 
+  // A reference collision aborts the whole transaction (nothing is persisted) and is retried with a
+  // new reference; any other error, or exhausted attempts, propagates.
+  for (let attempt = 1; ; attempt += 1) {
+    const reference = buildCaseReference(input.caseType, input.territory, createdAt);
+    try {
+      await insertCaseFromDiagnostic(db, { caseId, reference, now, ownerUserId, ownerName, input, requirements, audit });
+      break;
+    } catch (err) {
+      if (!isCaseReferenceConflict(err)) throw err;
+      if (attempt >= MAX_CASE_REFERENCE_ATTEMPTS) {
+        throw new Error(`Impossible d’attribuer une référence de dossier unique après ${MAX_CASE_REFERENCE_ATTEMPTS} tentatives.`);
+      }
+    }
+  }
+
+  await recomputeCaseMetrics(caseId);
+  const created = await getCaseDetail(caseId);
+  if (!created) {
+    throw new Error('Impossible de relire le dossier créé.');
+  }
+  return created;
+}
+
+async function insertCaseFromDiagnostic(
+  db: ReturnType<typeof getDb>,
+  params: {
+    caseId: string;
+    reference: string;
+    now: string;
+    ownerUserId: string;
+    ownerName: string;
+    input: DiagnosticInput;
+    requirements: ReturnType<typeof generateRequirementsForCase>;
+    audit?: (tx: DbClient, caseId: string) => Promise<void>;
+  }
+): Promise<void> {
+  const { caseId, reference, now, ownerUserId, ownerName, input, requirements, audit } = params;
   await db.transaction(async (tx) => {
     await tx.execute(
       `INSERT INTO cases (
@@ -424,13 +498,6 @@ export async function createCaseFromDiagnostic(
     );
     if (audit) await audit(tx, caseId);
   });
-
-  await recomputeCaseMetrics(caseId);
-  const created = await getCaseDetail(caseId);
-  if (!created) {
-    throw new Error('Impossible de relire le dossier créé.');
-  }
-  return created;
 }
 
 export async function recomputeCaseMetrics(caseId: string, client?: DbClient): Promise<void> {
@@ -487,9 +554,8 @@ export async function recomputeCaseMetrics(caseId: string, client?: DbClient): P
   );
 }
 
-export async function listMediaArticles(): Promise<MediaArticle[]> {
-  const rows = await getDb().queryAll<Record<string, unknown>>('SELECT * FROM media_articles ORDER BY published_at DESC');
-  return rows.map((r) => ({
+export function mapMediaArticleRow(r: Record<string, unknown>): MediaArticle {
+  return {
     id: String(r.id),
     slug: String(r.slug),
     title: String(r.title),
@@ -500,13 +566,27 @@ export async function listMediaArticles(): Promise<MediaArticle[]> {
     readTimeMinutes: Number(r.read_time_minutes),
     imageUrl: String(r.image_url),
     seoKeywords: JSON.parse(String(r.seo_keywords || '[]')),
-    publishedAt: String(r.published_at),
-  }));
+    // published_at is NOT NULL at the DB level (pre-existing column) and holds an inert creation
+    // placeholder until the content has genuinely reached PUBLIÉ — ARCHIVÉ is only ever reachable
+    // FROM PUBLIÉ in the state machine, so both statuses mean "has been published at least once".
+    // Never expose the placeholder as if it were a real publish date.
+    publishedAt:
+      r.published_at && (r.status === 'PUBLIÉ' || r.status === 'ARCHIVÉ') ? String(r.published_at) : null,
+    status: (r.status ? String(r.status) : 'PUBLIÉ') as MediaArticle['status'],
+    authorUserId: r.author_user_id ? String(r.author_user_id) : null,
+    sourceNote: r.source_note ? String(r.source_note) : null,
+    credit: r.credit ? String(r.credit) : null,
+    licenseNote: r.license_note ? String(r.license_note) : null,
+    createdAt: r.created_at ? String(r.created_at) : String(r.published_at),
+    updatedAt: r.updated_at ? String(r.updated_at) : String(r.published_at),
+    unpublishedAt: r.unpublished_at ? String(r.unpublished_at) : null,
+    validatedBy: r.validated_by ? String(r.validated_by) : null,
+    validatedAt: r.validated_at ? String(r.validated_at) : null,
+  };
 }
 
-export async function listMediaVideos(): Promise<MediaVideo[]> {
-  const rows = await getDb().queryAll<Record<string, unknown>>('SELECT * FROM media_videos ORDER BY published_at DESC');
-  return rows.map((r) => ({
+export function mapMediaVideoRow(r: Record<string, unknown>): MediaVideo {
+  return {
     id: String(r.id),
     title: String(r.title),
     series: String(r.series),
@@ -515,8 +595,40 @@ export async function listMediaVideos(): Promise<MediaVideo[]> {
     chapters: JSON.parse(String(r.chapters_json || '[]')),
     transcript: String(r.transcript),
     summary: String(r.summary),
-    publishedAt: String(r.published_at),
-  }));
+    publishedAt:
+      r.published_at && (r.status === 'PUBLIÉ' || r.status === 'ARCHIVÉ') ? String(r.published_at) : null,
+    status: (r.status ? String(r.status) : 'PUBLIÉ') as MediaVideo['status'],
+    sourceType: (r.source_type ? String(r.source_type) : 'EXTERNAL_URL') as MediaVideo['sourceType'],
+    videoUrl: r.video_url ? String(r.video_url) : null,
+    storageBackend: r.storage_backend ? String(r.storage_backend) : null,
+    storageKey: r.storage_key ? String(r.storage_key) : null,
+    relatedArticleId: r.related_article_id ? String(r.related_article_id) : null,
+    authorUserId: r.author_user_id ? String(r.author_user_id) : null,
+    sourceNote: r.source_note ? String(r.source_note) : null,
+    credit: r.credit ? String(r.credit) : null,
+    licenseNote: r.license_note ? String(r.license_note) : null,
+    createdAt: r.created_at ? String(r.created_at) : String(r.published_at),
+    updatedAt: r.updated_at ? String(r.updated_at) : String(r.published_at),
+    unpublishedAt: r.unpublished_at ? String(r.unpublished_at) : null,
+    validatedBy: r.validated_by ? String(r.validated_by) : null,
+    validatedAt: r.validated_at ? String(r.validated_at) : null,
+  };
+}
+
+/** Public listing: PUBLIÉ only — a draft/under-review/archived item must never appear here,
+ * regardless of whether its id or slug is guessed. */
+export async function listMediaArticles(): Promise<MediaArticle[]> {
+  const rows = await getDb().queryAll<Record<string, unknown>>(
+    "SELECT * FROM media_articles WHERE status = 'PUBLIÉ' ORDER BY published_at DESC"
+  );
+  return rows.map(mapMediaArticleRow);
+}
+
+export async function listMediaVideos(): Promise<MediaVideo[]> {
+  const rows = await getDb().queryAll<Record<string, unknown>>(
+    "SELECT * FROM media_videos WHERE status = 'PUBLIÉ' ORDER BY published_at DESC"
+  );
+  return rows.map(mapMediaVideoRow);
 }
 
 const PROCEDURAL_FAQ: ChatSource[] = [
@@ -629,46 +741,196 @@ export async function retrieveRagSources(params: {
   return { sources: topSources, authorizedCaseSummary };
 }
 
+/**
+ * @deprecated Kept as a thin alias for existing callers (e.g. tests/pg-migrations.test.ts).
+ * The real implementation — now with a confidentiality threshold applied to every grouped
+ * breakdown (LOT 7) — lives in server/observatory.ts as getPublicObservatoireStats().
+ */
 export async function getObservatoireStats() {
-  const db = getDb();
-  const cases = await db.queryAll<{
-    territory: string;
-    case_type: string;
-    completeness_score: number;
-    workflow_stage: string;
-  }>('SELECT territory, case_type, completeness_score, workflow_stage FROM cases');
+  return getPublicObservatoireStats();
+}
 
-  const missingRows = await db.queryAll<{ title: string; cnt: number }>(
-    `SELECT title, COUNT(*) as cnt
-     FROM document_requirements
-     WHERE status IN ('MISSING', 'REJECTED')
-     GROUP BY code, title
-     ORDER BY cnt DESC
-     LIMIT 6`
+// ---------------------------------------------------------------------------
+// LOT 3 — Transmission status transition history (append-only audit trail,
+// never deduplicated: every attempt, applied or rejected, is recorded).
+// ---------------------------------------------------------------------------
+
+/**
+ * Records one transmission status transition attempt (applied or rejected). Like
+ * `createNotification()`, this NEVER throws: it is a read/audit convenience derived from a
+ * business decision already made and persisted elsewhere (`transmissions.status` /
+ * `sale_proof_history`), so a failure here must never roll back or hide that decision. Callers
+ * do not need their own try/catch.
+ */
+export async function recordTransmissionStatusHistory(
+  params: {
+    transmissionId: string;
+    fromStatus: TransmissionStatus | null;
+    toStatus: TransmissionStatus;
+    outcome: 'APPLIED' | 'REJECTED';
+    actorUserId: string;
+    actorName: string;
+    actorRole: string;
+    reason?: string | null;
+    isReceiptAcknowledgement?: boolean;
+    receiptNote?: string | null;
+    notificationEventType?: string | null;
+  },
+  client?: DbClient
+): Promise<void> {
+  const db = client ?? getDb();
+  try {
+    await db.execute(
+      `INSERT INTO transmission_status_history (
+         id, transmission_id, from_status, to_status, outcome, actor_user_id, actor_name, actor_role,
+         reason, is_receipt_acknowledgement, receipt_note, notification_event_type, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        `tsh-${crypto.randomUUID().slice(0, 8)}`,
+        params.transmissionId,
+        params.fromStatus ?? null,
+        params.toStatus,
+        params.outcome,
+        params.actorUserId,
+        params.actorName,
+        params.actorRole,
+        params.reason ?? null,
+        params.isReceiptAcknowledgement ? 1 : 0,
+        params.receiptNote ?? null,
+        params.notificationEventType ?? null,
+        new Date().toISOString(),
+      ]
+    );
+  } catch (err) {
+    console.error(`Failed to record transmission status history (transmission=${params.transmissionId}):`, err);
+  }
+}
+
+/**
+ * Full transmission history for a case: pre-transmission blocked attempts
+ * (`transmission_attempts`) plus, for every transmission the case has had, its merged chronological
+ * timeline of generic status transitions (`transmission_status_history`) and sale-proof stages
+ * (`sale_proof_history`). Read-only; callers MUST authorize the caller against this caseId
+ * (e.g. via `authorizeCaseAccess`) before calling this function — it performs no authorization
+ * itself, exactly like `getCaseDetail()`.
+ */
+export async function getTransmissionHistoryForCase(
+  caseId: string,
+  client?: DbClient
+): Promise<CaseTransmissionHistory> {
+  const db = client ?? getDb();
+
+  const attemptRows = await db.queryAll<Record<string, unknown>>(
+    'SELECT * FROM transmission_attempts WHERE case_id = ? ORDER BY created_at ASC',
+    [caseId]
   );
 
-  const byTerritoryMap = new Map<string, number>();
-  const byTypeMap = new Map<string, number>();
-  let totalScore = 0;
+  const transRows = await db.queryAll<Record<string, unknown>>(
+    'SELECT id, recipient_name, recipient_type, status, created_at, updated_at FROM transmissions WHERE case_id = ? ORDER BY created_at ASC',
+    [caseId]
+  );
 
-  for (const c of cases) {
-    byTerritoryMap.set(c.territory, (byTerritoryMap.get(c.territory) ?? 0) + 1);
-    byTypeMap.set(c.case_type, (byTypeMap.get(c.case_type) ?? 0) + 1);
-    totalScore += Number(c.completeness_score);
+  const transmissions: TransmissionHistoryEntry[] = [];
+  for (const t of transRows) {
+    const transmissionId = String(t.id);
+
+    const statusRows = await db.queryAll<Record<string, unknown>>(
+      'SELECT * FROM transmission_status_history WHERE transmission_id = ? ORDER BY created_at ASC',
+      [transmissionId]
+    );
+    const saleRows = await db.queryAll<Record<string, unknown>>(
+      `SELECT sph.*, u.role as actor_role
+       FROM sale_proof_history sph
+       LEFT JOIN users u ON u.id = sph.actor_user_id
+       WHERE sph.transmission_id = ?
+       ORDER BY sph.created_at ASC`,
+      [transmissionId]
+    );
+
+    // Resolve proof document file names in one batch, scoped to THIS case only — never
+    // trusts a cross-case id even if one somehow existed in the row.
+    const proofDocIds = Array.from(
+      new Set(saleRows.map((r) => (r.proof_document_id ? String(r.proof_document_id) : null)).filter((v): v is string => Boolean(v)))
+    );
+    const docMap = new Map<string, string>();
+    if (proofDocIds.length > 0) {
+      const docRows = await db.queryAll<{ id: string; file_name: string }>(
+        `SELECT id, file_name FROM documents WHERE case_id = ? AND id IN (${proofDocIds.map(() => '?').join(', ')})`,
+        [caseId, ...proofDocIds]
+      );
+      for (const d of docRows) docMap.set(String(d.id), String(d.file_name));
+    }
+
+    const timeline: TransmissionStatusHistoryEntry[] = [];
+    for (const r of statusRows) {
+      timeline.push({
+        id: String(r.id),
+        transmissionId,
+        kind: 'STATUS_TRANSITION',
+        fromStatus: r.from_status ? (String(r.from_status) as TransmissionStatus) : null,
+        toStatus: r.to_status ? (String(r.to_status) as TransmissionStatus) : null,
+        stage: null,
+        outcome: r.outcome as 'APPLIED' | 'REJECTED',
+        actorName: String(r.actor_name),
+        actorRole: String(r.actor_role),
+        reason: r.reason ? String(r.reason) : null,
+        proofType: null,
+        proofReference: null,
+        proofDocument: null,
+        isReceiptAcknowledgement: Boolean(r.is_receipt_acknowledgement),
+        receiptNote: r.receipt_note ? String(r.receipt_note) : null,
+        notificationEventType: r.notification_event_type ? String(r.notification_event_type) : null,
+        createdAt: String(r.created_at),
+      });
+    }
+    for (const r of saleRows) {
+      const proofDocId = r.proof_document_id ? String(r.proof_document_id) : null;
+      timeline.push({
+        id: String(r.id),
+        transmissionId,
+        kind: 'SALE_PROOF',
+        fromStatus: null,
+        toStatus: null,
+        stage: r.stage as 'DECLARED' | 'JUSTIFIED' | 'VALIDATED' | 'REJECTED',
+        outcome: r.stage === 'REJECTED' ? 'REJECTED' : 'APPLIED',
+        actorName: String(r.actor_name),
+        actorRole: r.actor_role ? String(r.actor_role) : '',
+        reason: r.notes ? String(r.notes) : null,
+        proofType: r.proof_type ? (String(r.proof_type) as SaleProofType) : null,
+        proofReference: r.proof_reference ? String(r.proof_reference) : null,
+        proofDocument: proofDocId && docMap.has(proofDocId) ? { id: proofDocId, fileName: docMap.get(proofDocId)! } : null,
+        isReceiptAcknowledgement: false,
+        receiptNote: null,
+        notificationEventType: null,
+        createdAt: String(r.created_at),
+      });
+    }
+    timeline.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+
+    transmissions.push({
+      transmission: {
+        id: transmissionId,
+        recipientName: String(t.recipient_name),
+        recipientType: t.recipient_type as TransmissionRecord['recipientType'],
+        status: t.status as TransmissionStatus,
+        createdAt: String(t.created_at),
+        updatedAt: String(t.updated_at),
+      },
+      timeline,
+    });
   }
 
-  const docRow = await db.queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM documents WHERE deleted_at IS NULL');
-  const docCount = Number(docRow?.cnt ?? 0);
-
   return {
-    anonymizationNotice:
-      'Données strictement agrégées et anonymisées à des fins d’intelligence territoriale et de suivi qualité. Aucune donnée personnelle brute n’est exposée ni vendue.',
-    totalCases: cases.length,
-    averageCompletenessScore: cases.length > 0 ? Math.round(totalScore / cases.length) : 0,
-    totalDocumentsAnalyzed: docCount,
-    averageDocsPerCase: cases.length > 0 ? Number((docCount / cases.length).toFixed(1)) : 0,
-    byTerritory: Array.from(byTerritoryMap.entries()).map(([territory, count]) => ({ territory, count })),
-    byCaseType: Array.from(byTypeMap.entries()).map(([caseType, count]) => ({ caseType, count })),
-    topMissingDocuments: missingRows.map((r) => ({ title: r.title, cnt: Number(r.cnt) })),
+    caseId,
+    attempts: attemptRows.map((a) => ({
+      id: String(a.id),
+      caseId: String(a.case_id),
+      actorUserId: String(a.actor_user_id),
+      allowed: Boolean(a.allowed),
+      rejectionReasons: a.rejection_reasons_json ? (JSON.parse(String(a.rejection_reasons_json)) as string[]) : [],
+      completenessScore: Number(a.completeness_score),
+      createdAt: String(a.created_at),
+    })),
+    transmissions,
   };
 }

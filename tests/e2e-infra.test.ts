@@ -4,12 +4,18 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { createConfiguredExpressApp } from '../server/app';
-import { assertDestructiveTestEnvironmentSafe, getStorageConfig, verifyPgServerTestTargetIdentity } from '../server/config';
+import {
+  assertDestructiveTestEnvironmentSafe,
+  getStorageConfig,
+  loadTestDatabaseGuardContext,
+  verifyPgServerTestTargetIdentity,
+} from '../server/config';
 import { createDbAdapter, seedDatabaseIfEmpty, setDbAdapterForTesting } from '../server/db';
 import { runMigrationsUp } from '../server/migrations';
 import { getEncryptedObject } from '../server/storage';
 
-const testPgUrl = process.env.TEST_DATABASE_URL?.trim();
+const guardContext = loadTestDatabaseGuardContext();
+const testPgUrl = guardContext.testDatabaseUrl;
 const s3Ready = Boolean(
   process.env.STORAGE_BACKEND === 's3' &&
     process.env.S3_BUCKET?.trim() &&
@@ -20,7 +26,7 @@ const s3Ready = Boolean(
 const clamReady = Boolean(process.env.CLAMAV_HOST?.trim() || process.env.CLAMAV_SOCKET?.trim());
 
 test('E2E INFRA RÉELLE: PostgreSQL (lrp-test) + ClamAV réel + AES-256-GCM + Scaleway S3 privé', async (t) => {
-  assertDestructiveTestEnvironmentSafe(testPgUrl);
+  assertDestructiveTestEnvironmentSafe(guardContext);
 
   const missing: string[] = [];
   if (!testPgUrl) missing.push('TEST_DATABASE_URL (Supabase lrp-test)');
@@ -49,7 +55,7 @@ test('E2E INFRA RÉELLE: PostgreSQL (lrp-test) + ClamAV réel + AES-256-GCM + Sc
   const baseUrl = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}`;
 
   try {
-    await verifyPgServerTestTargetIdentity(pgDb, testPgUrl!);
+    await verifyPgServerTestTargetIdentity(pgDb, guardContext);
     await runMigrationsUp(pgDb);
     await seedDatabaseIfEmpty(pgDb);
 

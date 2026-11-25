@@ -4,6 +4,8 @@ import { api } from '../api/client';
 
 interface ObservatoireData {
   anonymizationNotice: string;
+  confidentialityNotice?: string;
+  methodologyVersion?: string;
   totalCases: number;
   averageCompletenessScore: number;
   totalDocumentsAnalyzed: number;
@@ -42,6 +44,13 @@ export function ObservatoireView() {
         <Lock className="w-4 h-4 text-[#16A34A] shrink-0 mt-0.5" />
         <span>{data?.anonymizationNotice || 'Agrégation anonymisée — aucune donnée personnelle brute.'}</span>
       </div>
+
+      {/* Never let the dashboard read as exhaustive when groups were redacted for confidentiality. */}
+      {data?.confidentialityNotice && (
+        <div className="bg-[#FFFBEB] border border-[#FDE68A] px-4 py-3 text-xs text-[#92400E]">
+          {data.confidentialityNotice}
+        </div>
+      )}
 
       {error && <p className="text-sm text-[#B91C1C]">{error}</p>}
 

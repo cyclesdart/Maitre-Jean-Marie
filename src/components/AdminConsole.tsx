@@ -1,7 +1,23 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Lock, Plus } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Lock, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
-import type { FeatureTruthStatus, MediaArticle, ScaleSimulationRow, UserSession } from '../shared/types';
+import type { FeatureTruthStatus, MediaArticle, MediaEditorialStatus, MediaVideo, ScaleSimulationRow, UserSession } from '../shared/types';
+
+const ARTICLE_NEXT_STATUSES: Record<MediaEditorialStatus, MediaEditorialStatus[]> = {
+  BROUILLON: ['EN_REVUE'],
+  EN_REVUE: ['VALIDÉ', 'BROUILLON'],
+  VALIDÉ: ['PUBLIÉ', 'BROUILLON'],
+  PUBLIÉ: ['ARCHIVÉ', 'EN_REVUE'],
+  ARCHIVÉ: [],
+};
+
+const STATUS_LABELS: Record<MediaEditorialStatus, string> = {
+  BROUILLON: 'Brouillon',
+  EN_REVUE: 'En revue',
+  VALIDÉ: 'Validé',
+  PUBLIÉ: 'Publié',
+  ARCHIVÉ: 'Archivé',
+};
 
 interface AdminConsoleProps {
   session: UserSession | null;
@@ -75,6 +91,12 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
   const [artCat, setArtCat] = useState<MediaArticle['category']>('Guides');
   const [artTerritory, setArtTerritory] = useState('Guadeloupe');
   const [artBody, setArtBody] = useState('');
+  const [adminArticles, setAdminArticles] = useState<MediaArticle[]>([]);
+  const [adminVideos, setAdminVideos] = useState<MediaVideo[]>([]);
+  const [cmsError, setCmsError] = useState<string | null>(null);
+  const [vidTitle, setVidTitle] = useState('');
+  const [vidUrl, setVidUrl] = useState('');
+  const [vidSeries, setVidSeries] = useState('');
 
   useEffect(() => {
     if (!session || session.role !== 'admin') return;
@@ -88,6 +110,81 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Accès refusé'));
   }, [session?.token, session?.role]);
+
+  function refreshAdminMedia(token: string) {
+    api.getAdminArticles(token).then((res) => setAdminArticles(res.articles)).catch(() => undefined);
+    api.getAdminVideos(token).then((res) => setAdminVideos(res.videos)).catch(() => undefined);
+  }
+
+  useEffect(() => {
+    if (!session || session.role !== 'admin') return;
+    refreshAdminMedia(session.token);
+  }, [session?.token, session?.role]);
+
+  async function handleArticleTransition(id: string, toStatus: MediaEditorialStatus) {
+    if (!session) return;
+    setCmsError(null);
+    try {
+      const res = await api.transitionArticleStatus(id, toStatus, session.token);
+      setAdminArticles((prev) => prev.map((a) => (a.id === id ? res.article : a)));
+      // Only a transition that can change public visibility (publish/archive/back-to-review)
+      // needs to refresh the public article list consumed by MediaHub/LandingPage.
+      onMediaUpdated(res.articles);
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Transition refusée.');
+    }
+  }
+
+  async function handleArticleDelete(id: string) {
+    if (!session) return;
+    setCmsError(null);
+    try {
+      const res = await api.deleteArticle(id, session.token);
+      setAdminArticles(res.articles);
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Suppression refusée.');
+    }
+  }
+
+  async function handleCreateVideo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!session || !vidTitle.trim()) return;
+    setCmsError(null);
+    try {
+      const res = await api.createVideo(
+        { title: vidTitle, series: vidSeries || undefined, videoUrl: vidUrl || undefined },
+        session.token
+      );
+      setAdminVideos(res.videos);
+      setVidTitle('');
+      setVidUrl('');
+      setVidSeries('');
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Création refusée.');
+    }
+  }
+
+  async function handleVideoTransition(id: string, toStatus: MediaEditorialStatus) {
+    if (!session) return;
+    setCmsError(null);
+    try {
+      const res = await api.transitionVideoStatus(id, toStatus, session.token);
+      setAdminVideos((prev) => prev.map((v) => (v.id === id ? res.video : v)));
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Transition refusée.');
+    }
+  }
+
+  async function handleVideoDelete(id: string) {
+    if (!session) return;
+    setCmsError(null);
+    try {
+      const res = await api.deleteVideo(id, session.token);
+      setAdminVideos(res.videos);
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Suppression refusée.');
+    }
+  }
 
   if (!session || session.role !== 'admin') {
     return (
@@ -119,23 +216,28 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
     setSaveMsg('Configuration interne enregistrée (statut : À VALIDER JURIDIQUEMENT).');
   }
 
-  async function handlePublishArticle(e: React.FormEvent) {
+  async function handleCreateDraftArticle(e: React.FormEvent) {
     e.preventDefault();
     if (!session || !artTitle.trim() || !artBody.trim()) return;
-    const res = await api.publishArticle(
-      {
-        title: artTitle,
-        category: artCat,
-        excerpt: artBody.slice(0, 140),
-        body: artBody,
-        territoryFocus: artTerritory,
-      },
-      session.token
-    );
-    onMediaUpdated(res.articles);
-    setArtTitle('');
-    setArtBody('');
-    setSaveMsg('Article publié dans le Média M432Hz et indexé pour le RAG du chatbot.');
+    setCmsError(null);
+    try {
+      const res = await api.publishArticle(
+        {
+          title: artTitle,
+          category: artCat,
+          excerpt: artBody.slice(0, 140),
+          body: artBody,
+          territoryFocus: artTerritory,
+        },
+        session.token
+      );
+      setAdminArticles(res.articles);
+      setArtTitle('');
+      setArtBody('');
+      setSaveMsg('Brouillon créé. Soumettez-le en revue puis validez-le pour le publier dans le Média M432Hz.');
+    } catch (err) {
+      setCmsError(err instanceof Error ? err.message : 'Création refusée.');
+    }
   }
 
   return (
@@ -337,68 +439,192 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
         )}
 
         {tab === 'cms' && (
-          <div className="bg-[#141414] border border-[#262626] p-6 max-w-2xl space-y-4">
-            <h2 className="text-lg font-display font-bold">
-              CMS Journaliste M432Hz — Publier vers Média + RAG IA
-            </h2>
-            <form onSubmit={handlePublishArticle} className="space-y-4">
-              <div>
-                <label htmlFor="cms-title" className="block text-xs text-[#A3A3A3]">Titre SEO de l’article</label>
-                <input
-                  id="cms-title"
-                  type="text"
-                  required
-                  value={artTitle}
-                  onChange={(e) => setArtTitle(e.target.value)}
-                  className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-4">
+          <div className="space-y-6">
+            {cmsError && <p className="text-xs text-[#FCA5A5] bg-[#1F0A0A] border border-[#7F1D1D] px-4 py-2.5">{cmsError}</p>}
+
+            <div className="bg-[#141414] border border-[#262626] p-6 max-w-2xl space-y-4">
+              <h2 className="text-lg font-display font-bold">
+                CMS Journaliste M432Hz — Nouveau brouillon d’article
+              </h2>
+              <p className="text-xs text-[#A3A3A3]">
+                Un nouvel article démarre toujours en BROUILLON. Il doit passer par EN_REVUE puis VALIDÉ avant de pouvoir être PUBLIÉ dans le Média M432Hz et indexé par le RAG.
+              </p>
+              <form onSubmit={handleCreateDraftArticle} className="space-y-4">
                 <div>
-                  <label htmlFor="cms-cat" className="block text-xs text-[#A3A3A3]">Catégorie</label>
-                  <select
-                    id="cms-cat"
-                    value={artCat}
-                    onChange={(e) => setArtCat(e.target.value as MediaArticle['category'])}
-                    className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
-                  >
-                    <option value="Guides">Guides</option>
-                    <option value="Actualités">Actualités</option>
-                    <option value="Cas concrets">Cas concrets</option>
-                    <option value="Interviews">Interviews</option>
-                    <option value="Questions fréquentes">Questions fréquentes</option>
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="cms-terr" className="block text-xs text-[#A3A3A3]">Territoire</label>
+                  <label htmlFor="cms-title" className="block text-xs text-[#A3A3A3]">Titre SEO de l’article</label>
                   <input
-                    id="cms-terr"
+                    id="cms-title"
                     type="text"
-                    value={artTerritory}
-                    onChange={(e) => setArtTerritory(e.target.value)}
+                    required
+                    value={artTitle}
+                    onChange={(e) => setArtTitle(e.target.value)}
                     className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
                   />
                 </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="cms-cat" className="block text-xs text-[#A3A3A3]">Catégorie</label>
+                    <select
+                      id="cms-cat"
+                      value={artCat}
+                      onChange={(e) => setArtCat(e.target.value as MediaArticle['category'])}
+                      className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                    >
+                      <option value="Guides">Guides</option>
+                      <option value="Actualités">Actualités</option>
+                      <option value="Cas concrets">Cas concrets</option>
+                      <option value="Interviews">Interviews</option>
+                      <option value="Questions fréquentes">Questions fréquentes</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="cms-terr" className="block text-xs text-[#A3A3A3]">Territoire</label>
+                    <input
+                      id="cms-terr"
+                      type="text"
+                      value={artTerritory}
+                      onChange={(e) => setArtTerritory(e.target.value)}
+                      className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="cms-body" className="block text-xs text-[#A3A3A3]">Contenu éditorial (indexé automatiquement par le chatbot une fois PUBLIÉ)</label>
+                  <textarea
+                    id="cms-body"
+                    rows={5}
+                    required
+                    value={artBody}
+                    onChange={(e) => setArtBody(e.target.value)}
+                    className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FF5A44] text-white text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Créer le brouillon</span>
+                </button>
+              </form>
+            </div>
+
+            <div className="bg-[#141414] border border-[#262626] p-6 space-y-3">
+              <h2 className="text-lg font-display font-bold">Articles — workflow éditorial</h2>
+              <div className="space-y-2">
+                {adminArticles.length === 0 && <p className="text-xs text-[#A3A3A3]">Aucun article.</p>}
+                {adminArticles.map((a) => (
+                  <div key={a.id} className="border border-[#262626] p-3 flex flex-wrap items-center gap-3 text-xs">
+                    <span className="px-2 py-0.5 bg-[#262626] font-semibold">{STATUS_LABELS[a.status]}</span>
+                    <span className="flex-1 min-w-[200px] text-[#D4D4D4]">{a.title}</span>
+                    <span className="text-[#737373]">{a.category}</span>
+                    {ARTICLE_NEXT_STATUSES[a.status].map((next) => (
+                      <button
+                        key={next}
+                        type="button"
+                        onClick={() => handleArticleTransition(a.id, next)}
+                        className="px-2.5 py-1 bg-[#1D4ED8] text-white font-semibold hover:bg-[#2563EB]"
+                      >
+                        → {STATUS_LABELS[next]}
+                      </button>
+                    ))}
+                    {a.status === 'BROUILLON' && (
+                      <button
+                        type="button"
+                        onClick={() => handleArticleDelete(a.id)}
+                        aria-label={`Supprimer ${a.title}`}
+                        className="p-1.5 text-[#FCA5A5] hover:bg-[#1F0A0A]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
-              <div>
-                <label htmlFor="cms-body" className="block text-xs text-[#A3A3A3]">Contenu éditorial (indexé automatiquement par le chatbot)</label>
-                <textarea
-                  id="cms-body"
-                  rows={5}
-                  required
-                  value={artBody}
-                  onChange={(e) => setArtBody(e.target.value)}
-                  className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
-                />
+            </div>
+
+            <div className="bg-[#141414] border border-[#262626] p-6 max-w-2xl space-y-4">
+              <h2 className="text-lg font-display font-bold">Nouvelle vidéo (lien déjà hébergé)</h2>
+              <p className="text-xs text-[#A3A3A3]">
+                Aucun hébergeur vidéo n’est imposé : renseignez l’URL d’une vidéo déjà hébergée. Le stockage interne est une abstraction préparée (voir PROJECT_OPEN_DECISIONS.md D7) mais non implémentée tant que le fournisseur n’est pas choisi.
+              </p>
+              <form onSubmit={handleCreateVideo} className="space-y-4">
+                <div>
+                  <label htmlFor="vid-title" className="block text-xs text-[#A3A3A3]">Titre</label>
+                  <input
+                    id="vid-title"
+                    type="text"
+                    required
+                    value={vidTitle}
+                    onChange={(e) => setVidTitle(e.target.value)}
+                    className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="vid-series" className="block text-xs text-[#A3A3A3]">Série</label>
+                    <input
+                      id="vid-series"
+                      type="text"
+                      value={vidSeries}
+                      onChange={(e) => setVidSeries(e.target.value)}
+                      className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="vid-url" className="block text-xs text-[#A3A3A3]">URL déjà hébergée</label>
+                    <input
+                      id="vid-url"
+                      type="url"
+                      value={vidUrl}
+                      onChange={(e) => setVidUrl(e.target.value)}
+                      className="mt-1 w-full bg-[#0B0B0B] border border-[#333333] px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FF5A44] text-white text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Créer le brouillon vidéo</span>
+                </button>
+              </form>
+            </div>
+
+            <div className="bg-[#141414] border border-[#262626] p-6 space-y-3">
+              <h2 className="text-lg font-display font-bold">Vidéos — workflow éditorial</h2>
+              <div className="space-y-2">
+                {adminVideos.length === 0 && <p className="text-xs text-[#A3A3A3]">Aucune vidéo.</p>}
+                {adminVideos.map((v) => (
+                  <div key={v.id} className="border border-[#262626] p-3 flex flex-wrap items-center gap-3 text-xs">
+                    <span className="px-2 py-0.5 bg-[#262626] font-semibold">{STATUS_LABELS[v.status]}</span>
+                    <span className="flex-1 min-w-[200px] text-[#D4D4D4]">{v.title}</span>
+                    <span className="text-[#737373]">{v.series}</span>
+                    {ARTICLE_NEXT_STATUSES[v.status].map((next) => (
+                      <button
+                        key={next}
+                        type="button"
+                        onClick={() => handleVideoTransition(v.id, next)}
+                        className="px-2.5 py-1 bg-[#1D4ED8] text-white font-semibold hover:bg-[#2563EB]"
+                      >
+                        → {STATUS_LABELS[next]}
+                      </button>
+                    ))}
+                    {v.status === 'BROUILLON' && (
+                      <button
+                        type="button"
+                        onClick={() => handleVideoDelete(v.id)}
+                        aria-label={`Supprimer ${v.title}`}
+                        className="p-1.5 text-[#FCA5A5] hover:bg-[#1F0A0A]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#FF5A44] text-white text-xs font-semibold"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Publier dans M432Hz Média</span>
-              </button>
-            </form>
+            </div>
           </div>
         )}
 

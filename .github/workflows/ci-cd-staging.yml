@@ -58,6 +58,75 @@ jobs:
             netlify.toml
           retention-days: 3
 
+  pg-ephemeral-tests:
+    name: PostgreSQL Tests on Ephemeral Service Container (LOT3, auth lockout, outbox, migrations)
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          # Bootstrap-only password: replaced by a random per-run password before any use.
+          POSTGRES_USER: lrp_ci
+          POSTGRES_PASSWORD: lrp_ci_bootstrap
+          POSTGRES_DB: lrp_ephemeral_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lrp_ci -d lrp_ephemeral_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The only database used by this job is the service container above, created empty for
+      # this run. Credentials and confirmation token are random per run, masked, and generated
+      # after `npm ci` so dependency install scripts never see them. Tests run as a non-superuser
+      # role that only owns the test database; the bootstrap superuser password is discarded.
+      - name: Generate per-run credentials, least-privilege test role and confirmation token
+        env:
+          PGPASSWORD: lrp_ci_bootstrap
+        run: |
+          password="$(openssl rand -hex 24)"
+          admin_password="$(openssl rand -hex 24)"
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$admin_password"
+          echo "::add-mask::$token"
+          pg() { psql -h localhost -p 5432 -U lrp_ci -d lrp_ephemeral_ci -v ON_ERROR_STOP=1 -q -c "$1"; }
+          pg "CREATE ROLE lrp_ci_tests LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${password}'"
+          pg "ALTER DATABASE lrp_ephemeral_ci OWNER TO lrp_ci_tests"
+          pg "ALTER ROLE lrp_ci PASSWORD '${admin_password}'"
+          echo "TEST_DATABASE_URL=postgresql://lrp_ci_tests:${password}@localhost:5432/lrp_ephemeral_ci" >> "$GITHUB_ENV"
+          echo "TEST_DATABASE_EPHEMERAL_TOKEN=${token}" >> "$GITHUB_ENV"
+
+      - name: Confirm the freshly created service database as ephemeral
+        env:
+          TEST_DATABASE_EPHEMERAL: 'true'
+        run: npm run test:pg:provision
+
+      - name: Run destructive PostgreSQL tests on the confirmed ephemeral database only
+        env:
+          TEST_DATABASE_EPHEMERAL: 'true'
+        run: |
+          set -o pipefail
+          npm run test:pg 2>&1 | tee pg-tests.log
+          if ! grep -Eq '^# skipped 0$' pg-tests.log; then
+            echo "::error::PostgreSQL tests must not be skipped in this job."
+            exit 1
+          fi
+
   pg-integration-tests:
     name: PostgreSQL Integration Tests (lrp-test only)
     needs: verify-and-build
@@ -90,6 +159,17 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the lrp-test environment marker (read-only, never writes)
+        env:
+          NODE_ENV: test
+          TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+          EXPECTED_TEST_SUPABASE_REF: afugxnknltuphtmhpdwn
+          PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv,${{ vars.PRODUCTION_SUPABASE_REF }}
+          DATABASE_SSL: 'true'
+          DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
+          DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
+        run: npm run test:pg:supabase:init-guard -- --check
+
       - name: Run real PostgreSQL migrations, RLS & concurrency tests on lrp-test
         env:
           NODE_ENV: test
@@ -99,12 +179,12 @@ jobs:
           DATABASE_SSL: 'true'
           DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
-        run: npm run test:pg
+        run: npm run test:pg:supabase
 
   migrate-and-deploy-staging:
     name: Migrate Supabase Staging & Deploy
-    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')) || inputs.run_staging_deploy == true
-    needs: [verify-and-build, pg-integration-tests]
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') && ((github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.run_staging_deploy == true))
+    needs: [verify-and-build, pg-ephemeral-tests, pg-integration-tests]
     runs-on: ubuntu-latest
     environment: staging
     steps:
