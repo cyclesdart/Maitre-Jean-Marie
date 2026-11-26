@@ -57,8 +57,15 @@ export function LandingPage({
               </button>
               <button
                 type="button"
-                onClick={onOpenChat}
+                onClick={() => onNavigate('outils')}
                 className="inline-flex items-center gap-2 bg-white text-[#111111] border border-[#111111] px-5 py-3.5 text-sm font-semibold hover:bg-[#F3F2EE] transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>10 micro-outils gratuits</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenChat}
+                className="inline-flex items-center gap-2 text-sm font-semibold text-[#111111] underline underline-offset-4 hover:opacity-80 whitespace-nowrap shrink-0"
               >
                 <span>J&apos;ai une question</span>
               </button>

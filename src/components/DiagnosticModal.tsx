@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { CaseTypeCode, DiagnosticInput, TerritoryCode } from '../shared/types';
 
@@ -8,6 +8,7 @@ interface DiagnosticModalProps {
   onSubmit: (input: DiagnosticInput) => Promise<void>;
   isAuthenticated: boolean;
   onRequestAuthFirst: (pendingInput: DiagnosticInput) => void;
+  initialValues?: Partial<DiagnosticInput> | null;
 }
 
 export function DiagnosticModal({
@@ -16,6 +17,7 @@ export function DiagnosticModal({
   onSubmit,
   isAuthenticated,
   onRequestAuthFirst,
+  initialValues,
 }: DiagnosticModalProps) {
   const [title, setTitle] = useState('');
   const [caseType, setCaseType] = useState<CaseTypeCode>('indivision');
@@ -27,6 +29,18 @@ export function DiagnosticModal({
   const [summary, setSummary] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !initialValues) return;
+    if (initialValues.caseType) setCaseType(initialValues.caseType);
+    if (initialValues.territory) setTerritory(initialValues.territory);
+    if (initialValues.commune) setCommune(initialValues.commune);
+    if (typeof initialValues.heirCount === 'number' && initialValues.heirCount >= 1) {
+      setHeirCount(initialValues.heirCount);
+    }
+    if (initialValues.summary) setSummary(initialValues.summary);
+    if (initialValues.title) setTitle(initialValues.title);
+  }, [isOpen, initialValues]);
 
   if (!isOpen) return null;
 
