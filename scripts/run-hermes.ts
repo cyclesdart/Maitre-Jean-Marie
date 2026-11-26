@@ -4,17 +4,20 @@ import { runHermesForCase } from '../server/hermes/loop';
 import { isHermesEnabled } from '../server/hermes/policy';
 import { verifyDatabaseSchemaReady } from '../server/migrations';
 
-// Step 1 executor: one pass over open cases, proposals only. Nothing is executed here.
-// Usage: tsx scripts/run-hermes.ts [--json]   (requires HERMES_ENABLED=true)
-async function main(): Promise<void> {
-  const json = process.argv.includes('--json');
-  const adapter = createDbAdapter();
-  setDbAdapterForTesting(adapter);
-  await verifyDatabaseSchemaReady(adapter);
+// Step 1 executor: proposals only. Nothing is approved or executed here.
+// Usage: run-hermes [--json] [--loop] [--interval-ms=<ms>]   (requires HERMES_ENABLED=true)
+//   --loop  repeats a pass every interval (default 300000 ms, min 10000), stops on SIGINT/SIGTERM.
+//   The kill switch and HERMES_ENABLED are re-read at every pass: a disabled pass does nothing.
 
+function intervalMs(): number {
+  const arg = process.argv.find((a) => a.startsWith('--interval-ms='));
+  const n = arg ? Number(arg.split('=')[1]) : 300_000;
+  return Number.isFinite(n) ? Math.max(10_000, Math.trunc(n)) : 300_000;
+}
+
+async function pass(json: boolean): Promise<void> {
   if (!(await isHermesEnabled())) {
     console.log('Hermes désactivé (HERMES_ENABLED absent/false ou kill switch actif). Rien à faire.');
-    await adapter.close();
     return;
   }
   const cases = await getDb().queryAll<{ id: string }>(
@@ -23,7 +26,42 @@ async function main(): Promise<void> {
   const results = [];
   for (const c of cases) results.push(await runHermesForCase({ caseId: c.id }));
   if (json) console.log(JSON.stringify(results, null, 2));
-  else for (const r of results) console.log(`${r.caseId}: ${r.status}, ${r.proposals.filter((p) => p.created).length} proposition(s)${r.reason ? ` (${r.reason})` : ''}`);
+  else {
+    for (const r of results) {
+      console.log(
+        `${r.caseId}: ${r.status}, ${r.proposals.filter((p) => p.created).length} proposition(s)${r.reason ? ` (${r.reason})` : ''}`
+      );
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const json = process.argv.includes('--json');
+  const loop = process.argv.includes('--loop');
+  const adapter = createDbAdapter();
+  setDbAdapterForTesting(adapter);
+  await verifyDatabaseSchemaReady(adapter);
+
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  do {
+    try {
+      await pass(json);
+    } catch (err) {
+      // A failed pass must not kill the worker: log and retry at the next interval.
+      console.error('Passage Hermes échoué :', err instanceof Error ? err.message : err);
+      if (!loop) throw err;
+    }
+    if (!loop) break;
+    const until = Date.now() + intervalMs();
+    while (!stopping && Date.now() < until) await new Promise((r) => setTimeout(r, 1000));
+  } while (!stopping);
+
   await adapter.close();
 }
 

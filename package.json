@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build && npm run build:server",
-    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts scripts/process-storage-outbox.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
+    "build:server": "esbuild server.ts scripts/migrate.ts scripts/cleanup-orphans.ts scripts/process-storage-outbox.ts scripts/run-hermes.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outbase=. --outdir=dist-server --out-extension:.js=.mjs",
     "start": "NODE_ENV=production node dist-server/server.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
