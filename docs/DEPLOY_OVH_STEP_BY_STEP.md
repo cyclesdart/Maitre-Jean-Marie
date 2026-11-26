@@ -42,6 +42,28 @@ L'approbation et l'exécution d'une relance se font dans l'application Netlify, 
 - **`DATABASE_URL`** : la chaîne de connexion de la base. Mode de connexion : prenez celui que l'application utilise déjà sur Netlify, ou une connexion directe/session. À vérifier : le worker ouvre des transactions, donc évitez un mode qui ne les supporte pas.
 - **Certificat racine** : le fichier PEM que Supabase fournit pour vérifier la connexion TLS (section SSL des réglages de base de données). À copier sur le VPS en `deploy/ovh/secrets/db-ca.pem`.
 
+## 4 bis. Créer le rôle limité du worker
+
+1. Dans l'éditeur SQL du projet **de test** (`lrp-test`), ouvrez `deploy/ovh/hermes_worker_role.sql`, générez un mot de passe (`openssl rand -base64 32 | tr -d '/+=' | cut -c1-40`) et remplacez `REPLACE_WITH_GENERATED_PASSWORD` **dans l'éditeur uniquement**.
+2. Exécutez le script. La dernière requête affiche 14 lignes : la colonne `ok` doit être `true` partout.
+3. Supprimez la requête de l'historique de l'éditeur (elle contient le mot de passe).
+4. Testez le worker contre `lrp-test` avec ce rôle (voir ci-dessous) avant de répéter l'opération en production.
+
+**Chaîne de connexion du rôle.** Dans Supabase, la chaîne d'une connexion directe ou en mode session a la forme `postgresql://hermes_worker:<mot_de_passe>@<hôte>:5432/postgres`. Sur le pooler, l'utilisateur est suffixé par la référence du projet (`hermes_worker.<ref>`). Reprenez l'hôte et le port de la chaîne de l'application et changez seulement l'utilisateur et le mot de passe ; à vérifier dans le tableau de bord. Utilisez le mode session ou direct (port 5432), pas le mode transaction (6543) : le worker ouvre des transactions.
+
+**Dans `.env.production` du VPS :**
+
+```
+DATABASE_URL="postgresql://hermes_worker:<mot_de_passe>@<hôte>:5432/postgres"
+DATABASE_SSL="true"
+DATABASE_SSL_REJECT_UNAUTHORIZED="true"
+DATABASE_SSL_CA_PATH="/run/secrets/db-ca.pem"
+```
+
+Rien d'autre ne change. Le mot de passe du rôle n'est connu que de ce fichier (`chmod 600`) et de votre gestionnaire de mots de passe. Pour le changer : `ALTER ROLE hermes_worker PASSWORD '...'` puis mettre à jour le fichier et relancer `./deploy.sh`.
+
+**Test contre `lrp-test`, depuis votre machine :** appliquez les migrations sur `lrp-test`, mettez la chaîne du rôle dans `DATABASE_URL`, puis `HERMES_ENABLED=true npx tsx scripts/run-hermes.ts`. Le résultat attendu est une ligne par dossier ; une erreur `permission denied for table …` indique un droit manquant dans le script.
+
 ## 5. Déployer
 
 ```bash
@@ -83,7 +105,8 @@ Commandes utiles : `./deploy.sh --status` (état et journal), `./deploy.sh --sto
 
 ## 8. Points ouverts et risques à connaître
 
-1. **Droits de la base.** Le worker utilise la même `DATABASE_URL` que l'application : il a donc tous ses droits. Le plus sûr serait un rôle PostgreSQL dédié, limité à la lecture des tables de dossiers et à l'écriture de `hermes_actions`, `hermes_settings` et `audit_logs`. Ce rôle n'est **pas encore écrit**. À faire avant de mettre de vraies données.
+1. **Droits de la base : rôle `hermes_worker`.** Ne mettez **pas** la `DATABASE_URL` de l'application sur le VPS : elle donne tous les droits. Le script [`deploy/ovh/hermes_worker_role.sql`](../deploy/ovh/hermes_worker_role.sql) crée un rôle limité (lecture des tables de dossiers, insertion dans `hermes_actions` et `audit_logs`, verrous dans `hermes_settings`, aucune modification de dossier, aucun accès aux mots de passe). Il est **non testé** : à exécuter d'abord sur le projet de test, puis en production, après avoir vérifié que Supabase accepte un rôle `BYPASSRLS`. Voir la section 4 bis.
+   **Limite restante :** le worker lit encore des données personnelles (texte OCR des pièces, noms, messages des héritiers) parce que `getCaseDetail` charge tout le dossier. Un rôle limité réduit ce qu'un vol d'identifiants permet d'écrire, pas ce qu'il permet de lire. Une lecture dédiée aux seules colonnes utiles est un chantier à part.
 2. **Antivirus de l'application Netlify.** Une fonction Netlify ne peut pas faire tourner ClamAV. En production, le code exige un accès à un serveur clamd **par TLS** (`CLAMAV_HOST` avec `CLAMAV_TLS=true`) ou par socket Unix. Aucun clamd distant n'est défini dans l'infrastructure décrite : sans lui, le dépôt de pièces reste bloqué (fail-closed). Décision ouverte ; le VPS OVH pourrait l'héberger, mais ce n'est pas ce guide.
 3. **Gemini.** Garder `GEMINI_API_KEY` vide, sur le VPS et sur Netlify, tant que la pseudonymisation n'existe pas : avec une clé, les pièces complètes partent chez Google.
 4. **Délai de relance** (168 h par défaut) : valeur provisoire, à fixer avec le juriste.
