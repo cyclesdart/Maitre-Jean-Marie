@@ -3,11 +3,16 @@
 // transmission status or validate a sale proof; those stay behind
 // canTransitionTransmissionStatus and validateSaleProofInput, driven by a human.
 
-export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG';
+export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION';
 
 export type HermesActionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
 
-export const HERMES_ACTION_TYPES: readonly HermesActionType[] = ['REMINDER', 'CHECKLIST_REVIEW', 'DOCUMENT_FLAG'];
+export const HERMES_ACTION_TYPES: readonly HermesActionType[] = [
+  'REMINDER',
+  'CHECKLIST_REVIEW',
+  'DOCUMENT_FLAG',
+  'READY_FOR_INSTRUCTION',
+];
 
 const ALLOWED_TRANSITIONS: Record<HermesActionStatus, readonly HermesActionStatus[]> = {
   PROPOSED: ['APPROVED', 'REJECTED'],

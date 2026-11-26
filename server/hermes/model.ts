@@ -33,18 +33,30 @@ function lastResult(transcript: HermesMessage[], tool: string): unknown {
   return null;
 }
 
-/** Deterministic policy: read the case, then propose a reminder and a checklist review if needed. */
+/**
+ * Deterministic policy: read the case, then propose a reminder and a checklist review if pieces are
+ * missing, or « ready for instruction » when the readiness check passes.
+ */
 export const defaultScript: HermesScript = ({ transcript, stepIndex }) => {
   if (stepIndex === 0) {
-    return { toolCalls: [{ name: 'get_case_snapshot', input: {} }, { name: 'list_missing_documents', input: {} }] };
+    return {
+      toolCalls: [
+        { name: 'get_case_snapshot', input: {} },
+        { name: 'list_missing_documents', input: {} },
+        { name: 'get_transmission_readiness', input: {} },
+      ],
+    };
   }
   if (stepIndex === 1) {
     const missing = (lastResult(transcript, 'list_missing_documents') as { missing?: Array<{ code: string }> } | null)?.missing ?? [];
     const snapshot = lastResult(transcript, 'get_case_snapshot') as { completenessScore?: number; isBlocked?: boolean } | null;
+    const readiness = lastResult(transcript, 'get_transmission_readiness') as { ready?: boolean } | null;
     const calls = [];
     if (missing.length > 0) {
       calls.push({ name: 'propose_reminder', input: { requirementCodes: missing.map((m) => m.code) } });
       calls.push({ name: 'propose_checklist_review', input: { findings: ['MISSING_REQUIRED'] } });
+    } else if (readiness?.ready) {
+      calls.push({ name: 'propose_ready_for_instruction', input: {} });
     } else if (snapshot?.isBlocked) {
       calls.push({ name: 'propose_checklist_review', input: { findings: ['CASE_BLOCKED'] } });
     }

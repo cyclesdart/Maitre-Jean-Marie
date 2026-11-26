@@ -84,5 +84,6 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
 function proposalType(toolName: string) {
   if (toolName === 'propose_reminder') return 'REMINDER' as const;
   if (toolName === 'propose_checklist_review') return 'CHECKLIST_REVIEW' as const;
+  if (toolName === 'propose_ready_for_instruction') return 'READY_FOR_INSTRUCTION' as const;
   return 'DOCUMENT_FLAG' as const;
 }

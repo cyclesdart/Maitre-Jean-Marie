@@ -24,7 +24,9 @@ test('registry has only read/propose tools and none of the forbidden capabilitie
   for (const t of tools) {
     assert.ok(t.kind === 'read' || t.kind === 'propose');
     assert.equal((HERMES_FORBIDDEN_TOOL_NAMES as readonly string[]).includes(t.name), false);
-    assert.doesNotMatch(t.name, /status|transmi|sale|proof|validate|delete/i);
+    if (t.kind === 'propose') assert.doesNotMatch(t.name, /status|transmi|sale|proof|validate|delete/i);
+    // Les outils de lecture sont strictement get_* / list_* (ex. get_transmission_readiness lit, ne change rien).
+    else assert.match(t.name, /^(get|list)_/);
   }
 });
 
