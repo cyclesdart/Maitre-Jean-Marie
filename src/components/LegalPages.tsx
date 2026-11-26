@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Mail, Scale, ShieldCheck } from 'lucide-react';
-import { CERTIFICATE_VERIFIER_ENABLED, MANDATORY_LEGAL_DISCLAIMER } from '../shared/outilsCatalog';
+import { MANDATORY_LEGAL_DISCLAIMER } from '../shared/outilsCatalog';
 import { SeoHead } from './outils/SeoHead';
 
 export type PublicSecondaryRoute =
@@ -124,7 +124,7 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
               <section className="space-y-2">
                 <h2 className="text-lg font-display font-bold text-[#1B2A4A]">1. Principe de Confidentialité privée par défaut</h2>
                 <p>
-                  Les 10 micro-outils accessibles dans l’Espace Public (<code>/outils/*</code>) s’exécutent localement dans votre navigateur sans création de compte et sans enregistrement de données nominatives. Aucun dossier personnel n’est indexé ni exposé publiquement.
+                  Les micro-outils accessibles dans l’Espace Public (<code>/outils/*</code>) s’exécutent localement dans votre navigateur sans création de compte et sans enregistrement de données nominatives. Aucun dossier personnel n’est indexé ni exposé publiquement.
                 </p>
               </section>
               <section className="space-y-2">
@@ -174,30 +174,12 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
           {route === '/certificat/information' && (
             <>
               <section className="space-y-2">
-                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">Qu’est-ce que le Certificat de Titrement documentaire ?</h2>
+                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">Le Certificat de Titrement documentaire : un projet en cours de définition</h2>
                 <p>
-                  Émis à l’issue du contrôle de complétude humaine et documentaire au sein de la plateforme, le Certificat de Titrement atteste qu’un dossier préparatoire réunit un socle cohérent de pièces (titres antérieurs, état civil des souches, repères cadastraux) permettant son instruction efficace par un notaire ou un géomètre-expert.
+                  Nous étudions la création d’un document de synthèse qui récapitulerait l’état documentaire d’un dossier préparatoire : les pièces réunies, les validations effectuées, les réserves et les points restant à vérifier. Ce document n’est pas encore disponible.
                 </p>
-              </section>
-              <section className="space-y-2">
-                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">Vérification publique sans exposition de données</h2>
                 <p>
-                  Chaque certificat comporte un identifiant unique et une empreinte SHA-256 vérifiables publiquement sur{' '}
-                  {CERTIFICATE_VERIFIER_ENABLED ? (
-                    <a
-                      href="/outils/verification-certificat-titrement"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        onNavigatePath('/outils/verification-certificat-titrement');
-                      }}
-                      className="font-semibold text-[#D96B43] underline underline-offset-4"
-                    >
-                      notre vérificateur de certificat
-                    </a>
-                  ) : (
-                    <span>notre vérificateur de certificat (bientôt disponible)</span>
-                  )}
-                  , sans jamais dévoiler le nom des ayants droit ni les pièces du dossier.
+                  S’il était proposé, il aurait uniquement une portée documentaire et informative. Il ne constituerait ni un titre de propriété, ni un acte authentique, ni un avis juridique, et ne remplacerait aucune démarche relevant d’un notaire, d’un géomètre-expert ou d’une autorité publique.
                 </p>
               </section>
             </>
@@ -206,9 +188,9 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
           {route === '/tarifs-et-accompagnement' && (
             <>
               <section className="space-y-2">
-                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">100 % gratuit pour les particuliers</h2>
+                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">Gratuit pour les particuliers</h2>
                 <p>
-                  L’utilisation des 10 micro-outils en ligne, la constitution du coffre-fort documentaire, l’analyse IA préparatoire et la transmission structurée de votre dossier au professionnel compétent sont entièrement gratuits pour les familles.
+                  Les outils pédagogiques en ligne, la constitution de votre dossier et sa préparation en vue de sa transmission à un professionnel sont mis à disposition des particuliers sans frais à ce jour. M432Hz peut être rémunérée par des professionnels pour des prestations qui leur sont propres. Cette rémunération n’est pas facturée aux particuliers.
                 </p>
               </section>
               <section className="space-y-2">
