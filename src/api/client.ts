@@ -55,7 +55,27 @@ async function apiFetch<T>(url: string, options: RequestInit = {}, token?: strin
   return data as T;
 }
 
+/** Télécharge un PDF protégé par jeton (un lien direct ne peut pas porter l'en-tête Authorization). */
+async function downloadPdf(url: string, token: string, fallbackName: string): Promise<void> {
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || `Erreur serveur (${res.status})`);
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? fallbackName;
+  const blobUrl = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(blobUrl);
+}
+
 export const api = {
+  downloadDossierPdf: (caseId: string, token: string) =>
+    downloadPdf(`/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/dossier.pdf`, token, 'dossier.pdf'),
+
   getHealth: () =>
     apiFetch<{
       ok: boolean;

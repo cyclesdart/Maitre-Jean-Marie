@@ -161,6 +161,17 @@ export function FacilitatorDashboard({
     }
   }
 
+  async function handleDossierPdf(detail: CaseDetail) {
+    setActionError(null);
+    setActionFeedback(null);
+    try {
+      await api.downloadDossierPdf(detail.id, session!.token);
+      setActionFeedback('Dossier PDF généré. Le visa reste à apposer avant toute transmission.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Génération du dossier PDF impossible.');
+    }
+  }
+
   function exportDossierPackage(detail: CaseDetail) {
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -340,6 +351,14 @@ export function FacilitatorDashboard({
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Exporter synthèse</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDossierPdf(selectedCase)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#111111] hover:bg-[#F3F2EE] text-xs font-semibold"
+                    >
+                      <FileCheck2 className="w-3.5 h-3.5" />
+                      <span>Générer le dossier PDF</span>
                     </button>
                   </div>
                 </div>

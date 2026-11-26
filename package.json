@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "DOTENV_CONFIG_PATH=.env.test DOTENV_CONFIG_OVERRIDE=true DOTENV_CONFIG_QUIET=true NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts tests/storage-outbox.test.ts tests/notifications.test.ts tests/transmission-history.test.ts tests/gemini.test.ts tests/document-reconciliation.test.ts tests/media-workflow.test.ts tests/observatory.test.ts tests/integrations.test.ts tests/case-reference.test.ts tests/netlify-bundle.test.ts tests/hermes-queue.test.ts tests/hermes-tools.test.ts tests/hermes-loop.test.ts tests/hermes-injection.test.ts tests/hermes-authz.test.ts tests/hermes-audit.test.ts",
+    "test": "DOTENV_CONFIG_PATH=.env.test DOTENV_CONFIG_OVERRIDE=true DOTENV_CONFIG_QUIET=true NODE_ENV=test tsx --test tests/lot0.test.ts src/shared/workflow.test.ts tests/security.test.ts tests/storage-outbox.test.ts tests/notifications.test.ts tests/transmission-history.test.ts tests/gemini.test.ts tests/document-reconciliation.test.ts tests/media-workflow.test.ts tests/observatory.test.ts tests/integrations.test.ts tests/case-reference.test.ts tests/netlify-bundle.test.ts tests/hermes-queue.test.ts tests/hermes-tools.test.ts tests/hermes-loop.test.ts tests/hermes-injection.test.ts tests/hermes-authz.test.ts tests/hermes-audit.test.ts tests/dossier-pdf.test.ts",
     "test:pg": "node -e \"if(!process.env.TEST_DATABASE_URL){console.error('test:pg exige TEST_DATABASE_URL (PostgreSQL réel) : aucun repli SQLite.');process.exit(1)}\" && DOTENV_CONFIG_PATH=.env.test DOTENV_CONFIG_QUIET=true NODE_ENV=test tsx --test --test-concurrency=1 tests/pg-critical-paths.test.ts tests/pg-migrations.test.ts tests/storage-outbox.test.ts",
     "test:pg:provision": "NODE_ENV=test tsx scripts/provision-ephemeral-test-db.ts",
     "test:pg:supabase:init-guard": "NODE_ENV=test tsx scripts/init-lrp-test-environment-guard.ts",
@@ -49,6 +49,7 @@
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "multer": "^2.5.0",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
@@ -56,6 +57,7 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -63,7 +65,6 @@
     "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

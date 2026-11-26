@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, OctagonX, X } from 'lucide-react';
+import { Check, FileCheck2, OctagonX, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { CaseSummary, Proposition, PropositionType, UserSession } from '../shared/types';
 
@@ -106,6 +106,17 @@ export function HermesConsole({ session, cases, onChanged }: HermesConsoleProps)
     }
   }
 
+  async function generatePdf(caseId: string) {
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.downloadDossierPdf(caseId, session.token);
+      setFeedback('Dossier PDF généré. Le visa reste à apposer avant toute transmission.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Génération du dossier PDF impossible.');
+    }
+  }
+
   async function toggleKillSwitch() {
     setError(null);
     try {
@@ -182,6 +193,14 @@ export function HermesConsole({ session, cases, onChanged }: HermesConsoleProps)
                 </div>
               </div>
               <p className="text-xs text-[#4A4945]">{describe(p)}</p>
+              <button
+                type="button"
+                onClick={() => generatePdf(p.caseId)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#D8D5CD] hover:border-[#111111] text-xs font-semibold text-[#111111]"
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                Générer le dossier PDF
+              </button>
               {p.error && <p className="text-xs text-[#DC2626]">{p.error}</p>}
               {p.decisionNote && <p className="text-xs text-[#6B6A65]">Note : {p.decisionNote}</p>}
               {p.status === 'PROPOSED' && (
