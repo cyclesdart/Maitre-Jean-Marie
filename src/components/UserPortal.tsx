@@ -146,7 +146,7 @@ export function UserPortal({
       );
       onCaseUpdated(res.case);
       setUploadNotice(
-        `Document « ${file.name} » analysé (${res.aiEngineUsed === 'gemini-4-hydrogen' ? 'Gemini OCR & classification' : 'analyse structurelle locale'}). Vérifiez la PROPOSITION IA ci-dessous.`
+        `Document « ${file.name} » analysé (${res.aiEngineUsed === 'gemini-4-hydrogen' ? 'OCR & classification automatiques' : 'analyse structurelle locale'}). Vérifiez la PROPOSITION IA ci-dessous.`
       );
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "Échec de l'envoi du document.");
@@ -425,7 +425,7 @@ export function UserPortal({
                       Déposer un document (PDF prioritaire)
                     </h2>
                     <p className="text-xs text-[#6B6A65]">
-                      Analyse automatique OCR + classification IA (affichée comme PROPOSITION IA)
+                      Analyse automatique OCR + classification (affichée comme proposition à confirmer)
                     </p>
                   </div>
                   <select
@@ -434,7 +434,7 @@ export function UserPortal({
                     onChange={(e) => setTargetReqId(e.target.value)}
                     className="border border-[#D8D5CD] bg-[#FAF9F6] px-3 py-1.5 text-xs text-[#111111] max-w-xs"
                   >
-                    <option value="">Détection automatique par l&apos;IA</option>
+                    <option value="">Détection automatique</option>
                     {selectedCase.requirements.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.title}
@@ -464,12 +464,12 @@ export function UserPortal({
                     Glissez-déposez un fichier PDF (ou image JPG/PNG) ici
                   </p>
                   <p className="mt-1 text-xs text-[#6B6A65]">
-                    Contrôle antivirus, vérification signature fichier et analyse IA sécurisée (max 15 Mo)
+                    Contrôle antivirus, vérification signature fichier et analyse automatique sécurisée (max 15 Mo)
                   </p>
 
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                     <label className="cursor-pointer px-4 py-2 bg-[#111111] text-white text-xs font-semibold hover:bg-[#FF5A44] transition-colors">
-                      <span>{uploading ? 'Analyse IA en cours...' : 'Sélectionner un PDF'}</span>
+                      <span>{uploading ? 'Analyse en cours...' : 'Sélectionner un PDF'}</span>
                       <input
                         type="file"
                         accept=".pdf,application/pdf,image/png,image/jpeg"
@@ -555,7 +555,7 @@ export function UserPortal({
                   <h2 className="text-lg font-display font-bold text-[#111111]">
                     Mes documents ({selectedCase.documents.length})
                   </h2>
-                  <span className="text-xs text-[#6B6A65]">IA ≠ Validation humaine</span>
+                  <span className="text-xs text-[#6B6A65]">Analyse automatique ≠ Validation humaine</span>
                 </div>
 
                 {selectedCase.documents.length === 0 ? (
@@ -582,10 +582,10 @@ export function UserPortal({
                               }`}
                             >
                               {doc.validationState === 'HUMAN_VALIDATED'
-                                ? `Validé (${doc.validatedBy === 'M432HZ_SUPPORT' ? 'Support M432Hz' : 'Maître Jean-Marie'})`
+                                ? `Validé (${doc.validatedBy === 'M432HZ_SUPPORT' ? 'Support' : 'Maître Jean-Marie'})`
                                 : doc.validationState === 'EXCEPTION_REVIEW'
                                 ? 'À vérifier par le facilitateur'
-                                : 'PROPOSITION IA (en attente de validation humaine)'}
+                                : 'PROPOSITION AUTOMATIQUE (en attente de validation humaine)'}
                             </span>
                             <button
                               type="button"
@@ -600,9 +600,9 @@ export function UserPortal({
                         {doc.analysis && (
                           <div className="bg-[#FAF9F6] border border-[#E5E3DC] p-3 text-xs text-[#3A3935] space-y-1">
                             <p className="font-semibold text-[#111111]">
-                              {doc.analysis.labelBadge} · {doc.analysis.proposedDocType} (confiance {Math.round(doc.analysis.confidence * 100)} %)
+                              PROPOSITION AUTOMATIQUE · {doc.analysis.proposedDocType} (confiance {Math.round(doc.analysis.confidence * 100)} %)
                             </p>
-                            <p>{doc.analysis.summary}</p>
+                            <p>{doc.analysis.summary.replace(/^PROPOSITION IA\s*:\s*/i, "")}</p>
                             {doc.analysis.extractedParcels.length > 0 && (
                               <p className="font-mono text-[11px] text-[#4A4945]">
                                 Parcelles détectées : {doc.analysis.extractedParcels.join(', ')}

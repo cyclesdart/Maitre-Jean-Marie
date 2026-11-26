@@ -39,7 +39,7 @@ export function Header({
     navItems.push({ id: 'facilitateur', label: 'Facilitateur' });
   }
   if (session?.role === 'admin') {
-    navItems.push({ id: 'm432hz', label: 'M432Hz Interne' });
+    navItems.push({ id: 'm432hz', label: 'Administration' });
   }
 
   return (

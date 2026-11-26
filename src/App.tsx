@@ -343,7 +343,7 @@ export default function App() {
         <div className="max-w-[1440px] mx-auto flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
           <div>
             <p className="font-semibold text-[#111111]">
-              La Route du Patrimoine · Maître Jean-Marie &amp; Observatoire GTIPP · Infrastructure opérée par M432Hz
+              La Route du Patrimoine · Maître Jean-Marie &amp; Observatoire GTIPP
             </p>
             <p className="mt-1 text-[#6B6A65]">
               Service préparatoire gratuit pour l’utilisateur · Transmission vers notaire ou professionnel compétent · Confidentialité privée par défaut.

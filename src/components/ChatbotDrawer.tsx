@@ -30,7 +30,7 @@ export function ChatbotDrawer({
     {
       id: 'welcome',
       sender: 'assistant',
-      text: "Bonjour, je suis l'Agent IA de facilitation patrimoniale. Posez-moi une question sur les documents d'indivision, les étapes du parcours, ou sur l'avancement de votre dossier après connexion.",
+      text: "Bonjour, je suis l'assistant d'orientation de la plateforme. Posez-moi une question sur les documents d'indivision, les étapes du parcours, ou sur l'avancement de votre dossier après connexion.",
     },
   ]);
   const [input, setInput] = useState('');
@@ -83,7 +83,7 @@ export function ChatbotDrawer({
         <button
           type="button"
           onClick={() => onToggle(true)}
-          aria-label="Ouvrir l'assistant IA de facilitation patrimoniale"
+          aria-label="Ouvrir l'assistant d'orientation"
           className="fixed bottom-5 right-5 z-40 flex items-center gap-2.5 bg-[#111111] text-white px-4 py-3 text-sm font-semibold shadow-lg hover:bg-[#FF5A44] transition-colors"
         >
           <MessageSquare className="w-4 h-4" />
@@ -93,14 +93,14 @@ export function ChatbotDrawer({
 
       {isOpen && (
         <aside
-          aria-label="Agent IA de facilitation patrimoniale"
+          aria-label="Assistant d'orientation"
           className="fixed bottom-4 right-4 z-50 w-[calc(100vw-2rem)] max-w-md bg-white border border-[#111111] shadow-2xl flex flex-col max-h-[82vh]"
         >
           <div className="px-4 py-3.5 bg-[#111111] text-white flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-display font-semibold">Agent IA de facilitation</h2>
+              <h2 className="text-sm font-display font-semibold">Assistant d&apos;orientation</h2>
               <p className="text-xs text-[#C7C5BE]">
-                {session ? `Connecté : ${session.fullName}` : 'Mode public · Base documentaire M432Hz'}
+                {session ? `Connecté : ${session.fullName}` : 'Mode public · Base documentaire'}
               </p>
             </div>
             <div className="flex items-center gap-2">

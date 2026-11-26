@@ -36,7 +36,7 @@ export function ObservatoireView() {
           Observatoire de l’Indivision
         </h1>
         <p className="mt-2 text-sm text-[#4A4945] max-w-3xl">
-          Indicateurs strictement agrégés et anonymisés issus des dossiers préparés sur l’infrastructure M432Hz. Ce module n’est plus le produit central mais valorise la donnée territoriale dans le respect strict du RGPD.
+          Indicateurs strictement agrégés et anonymisés issus des dossiers préparés sur la plateforme. Ce module n’est plus le produit central mais valorise la donnée territoriale dans le respect strict du RGPD.
         </p>
       </div>
 
