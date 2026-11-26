@@ -360,7 +360,7 @@ export interface ScaleSimulationRow {
 }
 
 
-export type PropositionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG';
+export type PropositionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION';
 export type PropositionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
 
 export interface Proposition {

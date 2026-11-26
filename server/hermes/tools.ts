@@ -1,4 +1,5 @@
 import type { CaseDetail } from '../../src/shared/types';
+import { evaluateTransmissionReadiness } from '../../src/shared/workflow';
 import { getCaseDetail } from '../repository';
 import { writeAuditLog } from '../security';
 import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES } from './policy';
@@ -105,6 +106,46 @@ const TOOLS: HermesTool[] = [
         output: JSON.stringify({ missing: missingRequirements(detail).map((r) => ({ code: r.code, title: r.title })) }),
         untrustedTexts: [],
       };
+    },
+  },
+  {
+    name: 'get_transmission_readiness',
+    kind: 'read',
+    description: 'Le dossier est-il prêt à instruire ? (booléen, pièces obligatoires validées / total, nombre de blocages).',
+    async run(_ctx, _input, detail) {
+      const r = evaluateTransmissionReadiness(detail);
+      return {
+        output: JSON.stringify({
+          ready: r.ready,
+          requiredTotal: r.requiredTotal,
+          requiredValidated: r.requiredValidated,
+          blockers: r.reasons.length,
+        }),
+        untrustedTexts: [],
+      };
+    },
+  },
+  {
+    name: 'propose_ready_for_instruction',
+    kind: 'propose',
+    description: 'Propose au facilitateur de générer et viser le PDF d’un dossier prêt à instruire. Refusé si le dossier n’est pas prêt.',
+    async run(ctx, _input, detail) {
+      // Contrôle côté serveur : le modèle ne peut pas déclarer « prêt » un dossier qui ne l'est pas.
+      const readiness = evaluateTransmissionReadiness(detail);
+      if (!readiness.ready) {
+        throw new HermesToolError('INVALID_INPUT', 'Le dossier n’est pas prêt à instruire : proposition refusée.');
+      }
+      if (detail.workflowStage === 'TRANSMIS' || detail.workflowStage === 'SUIVI') {
+        throw new HermesToolError('INVALID_INPUT', 'Le dossier est déjà transmis : proposition inutile.');
+      }
+      const result = await proposeAction({
+        caseId: ctx.caseId,
+        actionType: 'READY_FOR_INSTRUCTION',
+        payload: { requiredTotal: readiness.requiredTotal },
+        model: ctx.modelName,
+        usage: ctx.usage,
+      });
+      return { output: JSON.stringify(result), untrustedTexts: [] };
     },
   },
   {

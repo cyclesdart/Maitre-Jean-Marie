@@ -110,13 +110,14 @@ export interface ProposeInput {
 export interface ProposeResult {
   id: string | null;
   created: boolean;
-  reason?: 'DUPLICATE_KEY' | 'OPEN_PROPOSAL_EXISTS' | 'RECENTLY_EXECUTED';
+  reason?: 'DUPLICATE_KEY' | 'OPEN_PROPOSAL_EXISTS' | 'RECENTLY_EXECUTED' | 'RECENTLY_REJECTED';
 }
 
 export async function proposeAction(input: ProposeInput, client?: DbClient): Promise<ProposeResult> {
   const db = client ?? getDb();
   const limits = getHermesLimits();
-  const windowHours = input.actionType === 'REMINDER' ? limits.reminderMinIntervalHours : 24;
+  const windowHours =
+    input.actionType === 'REMINDER' || input.actionType === 'READY_FOR_INSTRUCTION' ? limits.reminderMinIntervalHours : 24;
   const bucket = Math.floor(Date.now() / (windowHours * 3_600_000));
   const key = buildIdempotencyKey(input.caseId, input.actionType, input.payload, bucket);
 
@@ -134,6 +135,29 @@ export async function proposeAction(input: ProposeInput, client?: DbClient): Pro
         [input.caseId, since]
       );
       if (recent) return { id: null, created: false, reason: 'RECENTLY_EXECUTED' as const };
+    }
+
+    // « Dossier prêt » : une seule proposition par dossier tant que la précédente n'est ni approuvée
+    // ni rejetée. Une proposition déjà traitée (exécutée ou rejetée) bloque une nouvelle pendant le
+    // même délai que les relances (HERMES_REMINDER_MIN_INTERVAL_HOURS), pour ne pas relancer le
+    // facilitateur en boucle.
+    if (input.actionType === 'READY_FOR_INSTRUCTION') {
+      const open = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = 'READY_FOR_INSTRUCTION' AND status IN ('PROPOSED', 'APPROVED') LIMIT 1`,
+        [input.caseId]
+      );
+      if (open) return { id: null, created: false, reason: 'OPEN_PROPOSAL_EXISTS' as const };
+      const since = new Date(Date.now() - limits.reminderMinIntervalHours * 3_600_000).toISOString();
+      const executed = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = 'READY_FOR_INSTRUCTION' AND status = 'EXECUTED' AND executed_at >= ? LIMIT 1`,
+        [input.caseId, since]
+      );
+      if (executed) return { id: null, created: false, reason: 'RECENTLY_EXECUTED' as const };
+      const rejected = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = 'READY_FOR_INSTRUCTION' AND status = 'REJECTED' AND decided_at >= ? LIMIT 1`,
+        [input.caseId, since]
+      );
+      if (rejected) return { id: null, created: false, reason: 'RECENTLY_REJECTED' as const };
     }
 
     const id = `hact-${crypto.randomUUID().slice(0, 12)}`;
@@ -318,8 +342,9 @@ export async function executeAction(params: {
           [`msg-${crypto.randomUUID().slice(0, 8)}`, conv.id, action.caseId, 'system', 'Relance', text, now]
         );
       }
-      // CHECKLIST_REVIEW and DOCUMENT_FLAG are informational: approving acknowledges them.
-      // They change no case state; validate-document stays a separate human route.
+      // CHECKLIST_REVIEW, DOCUMENT_FLAG and READY_FOR_INSTRUCTION are informational: approving
+      // acknowledges them. They change no case state: validate-document, the transmission status
+      // and the PDF visa all stay separate human actions.
       const res = await tx.execute(`UPDATE hermes_actions SET status = 'EXECUTED', executed_at = ?, error = NULL WHERE id = ? AND status = 'APPROVED'`, [
         new Date().toISOString(),
         action.id,

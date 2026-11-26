@@ -13,6 +13,7 @@ const TYPE_LABEL: Record<PropositionType, string> = {
   REMINDER: 'Relance à l’héritier',
   CHECKLIST_REVIEW: 'Revue de checklist',
   DOCUMENT_FLAG: 'Pièce à vérifier',
+  READY_FOR_INSTRUCTION: 'Dossier prêt à instruire',
 };
 
 const FINDING_LABEL: Record<string, string> = {
@@ -45,6 +46,9 @@ function describe(p: Proposition): string {
   if (p.actionType === 'CHECKLIST_REVIEW') {
     const f = Array.isArray(payload.findings) ? payload.findings.map((x) => FINDING_LABEL[String(x)] ?? String(x)) : [];
     return `Constats : ${f.join(', ') || '—'}. Aucune modification du dossier.`;
+  }
+  if (p.actionType === 'READY_FOR_INSTRUCTION') {
+    return 'Dossier prêt à instruire : veuillez générer et viser le PDF. L’approbation prend acte de la proposition ; le visa et la transmission restent vos décisions.';
   }
   const reason = REASON_LABEL[String(payload.reason)] ?? String(payload.reason ?? '—');
   return `${reason}. Cette proposition ne valide ni ne rejette la pièce.`;
