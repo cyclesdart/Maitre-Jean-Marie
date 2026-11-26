@@ -1,89 +1,31 @@
-# VPS OVH (France/UE) : application + worker Hermes + ClamAV + proxy HTTPS.
-# Base de données : PostgreSQL managé externe (TLS obligatoire en production, voir README).
-# Stockage des pièces : S3 compatible (obligatoire en production).
-# Usage : voir deploy/ovh/README.md et deploy.sh. Fichier d'environnement : .env.production (non versionné).
+# VPS OVH (France) : UNIQUEMENT le worker Hermes.
+# L'application (front + API) est sur Netlify, la base sur Supabase : rien de cela ici.
+# Le worker lit la base Supabase directement et n'écrit que des propositions (PROPOSED).
+# Fichier d'environnement : .env.production (non versionné). Guide : docs/DEPLOY_OVH_STEP_BY_STEP.md
 
-name: lrp
-
-x-app-common: &app-common
-  build:
-    context: ../..
-    dockerfile: deploy/ovh/Dockerfile
-    args:
-      VITE_ADSENSE_CLIENT_ID: ${VITE_ADSENSE_CLIENT_ID:-}
-      VITE_ENABLE_CERT_VERIFIER: ${VITE_ENABLE_CERT_VERIFIER:-false}
-  image: lrp-app:local
-  env_file: .env.production
-  restart: unless-stopped
-  security_opt:
-    - no-new-privileges:true
-  cap_drop:
-    - ALL
-  networks: [internal]
+name: lrp-hermes
 
 services:
-  app:
-    <<: *app-common
-    expose:
-      - "3000"
-    volumes:
-      # Socket Unix partagé avec ClamAV (pas de TCP en clair : TLS exigé en production).
-      - clamav-run:/run/clamav
-      # Autorité de certification du PostgreSQL managé (DATABASE_SSL_CA_PATH=/run/secrets/db-ca.pem).
-      - ./secrets/db-ca.pem:/run/secrets/db-ca.pem:ro
-    depends_on:
-      clamav:
-        condition: service_healthy
-
   hermes:
-    <<: *app-common
-    # Worker administratif : propose uniquement, un humain approuve. Aucun port exposé.
-    command: ["node", "dist-server/scripts/run-hermes.mjs", "--loop", "--interval-ms=300000"]
-    healthcheck:
-      disable: true
-    volumes:
-      - ./secrets/db-ca.pem:/run/secrets/db-ca.pem:ro
-    depends_on:
-      - app
-
-  clamav:
-    image: clamav/clamav:stable
+    build:
+      context: ../..
+      dockerfile: deploy/ovh/Dockerfile
+    image: lrp-hermes:local
+    env_file: .env.production
     restart: unless-stopped
+    # Aucun port exposé : le worker n'écoute rien, il se connecte seulement vers l'extérieur.
+    read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
-      - ./clamd.conf:/etc/clamav/clamd.conf:ro
-      - clamav-run:/run/clamav
-      - clamav-db:/var/lib/clamav
-    healthcheck:
-      test: ["CMD-SHELL", "clamdscan --ping 1 || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 180s
-    networks: [internal]
-
-  caddy:
-    image: caddy:2
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    environment:
-      DOMAIN: ${DOMAIN:?DOMAIN manquant dans .env.production}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on:
-      - app
-    networks: [internal]
-
-networks:
-  internal:
-
-volumes:
-  clamav-run:
-  clamav-db:
-  caddy-data:
-  caddy-config:
+      # Certificat racine de Supabase pour la vérification TLS stricte (DATABASE_SSL_CA_PATH).
+      - ./secrets/db-ca.pem:/run/secrets/db-ca.pem:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

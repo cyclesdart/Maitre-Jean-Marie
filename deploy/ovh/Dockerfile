@@ -1,18 +1,14 @@
 # syntax=docker/dockerfile:1
-# Production image for the OVH VPS. Build context = repository root (see docker-compose.yml).
-# One image, two entrypoints: the web app (default) and the Hermes worker (compose overrides CMD).
+# Image du worker Hermes UNIQUEMENT (VPS OVH). L'application tourne sur Netlify, la base sur Supabase.
+# Contexte de build = racine du dépôt (voir docker-compose.yml). Pas de frontend, pas de port exposé.
 
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-# Public build-time flags (VITE_* are baked into the frontend bundle).
-ARG VITE_ADSENSE_CLIENT_ID=""
-ARG VITE_ENABLE_CERT_VERIFIER="false"
-ENV VITE_ADSENSE_CLIENT_ID=$VITE_ADSENSE_CLIENT_ID
-ENV VITE_ENABLE_CERT_VERIFIER=$VITE_ENABLE_CERT_VERIFIER
-RUN npm run build
+# Compile uniquement le serveur et les scripts (dont run-hermes), pas le frontend.
+RUN npm run build:server
 
 FROM node:22-bookworm-slim AS prod-deps
 WORKDIR /app
@@ -21,21 +17,16 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 FROM node:22-bookworm-slim AS runner
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV NODE_ENV=production \
-    APP_ENV=production \
-    PORT=3000 \
-    AUTO_MIGRATE_ON_STARTUP=false
+    APP_ENV=production
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/dist-server ./dist-server
+# Lu par la vérification de schéma au démarrage (liste des migrations attendues).
 COPY --from=builder /app/migrations ./migrations
 RUN chown -R node:node /app
 USER node
-EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3000/api/v1/health >/dev/null || exit 1
-CMD ["node", "dist-server/server.mjs"]
+CMD ["node", "dist-server/scripts/run-hermes.mjs", "--loop", "--interval-ms=300000"]

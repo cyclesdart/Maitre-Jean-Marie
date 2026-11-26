@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Déploiement sur le VPS OVH. À lancer depuis deploy/ovh/ sur le serveur.
-#   ./deploy.sh            construit, migre, démarre
-#   ./deploy.sh --status   état des services
-# Jamais de secret affiché. Aucune option ne désactive une garde de sécurité.
+# Déploie le worker Hermes sur le VPS OVH. À lancer depuis deploy/ovh/ sur le serveur.
+#   ./deploy.sh            construit et (re)démarre le worker
+#   ./deploy.sh --status   état et dernières lignes de journal
+#   ./deploy.sh --stop     arrête le worker
+# Les migrations ne se lancent PAS d'ici (voir le guide) : le worker ne modifie pas le schéma.
+# Aucun secret n'est affiché.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -15,45 +17,34 @@ command -v docker >/dev/null || die "docker introuvable."
 docker compose version >/dev/null 2>&1 || die "docker compose (v2) introuvable."
 [ -f "$ENV_FILE" ] || die "$ENV_FILE manquant (copiez .env.production.example et remplissez-le)."
 
-if [ "${1:-}" = "--status" ]; then
-  "${COMPOSE[@]}" ps
-  exit 0
-fi
+case "${1:-}" in
+  --status) "${COMPOSE[@]}" ps; "${COMPOSE[@]}" logs --tail=20 hermes; exit 0 ;;
+  --stop) "${COMPOSE[@]}" down; echo "Worker arrêté."; exit 0 ;;
+  "") ;;
+  *) die "option inconnue : $1" ;;
+esac
 
-# Refuse un fichier d'environnement non rempli (les valeurs d'exemple commencent par REPLACE_).
-if grep -q "REPLACE_" "$ENV_FILE"; then
-  die "$ENV_FILE contient encore des valeurs REPLACE_* : $(grep -c 'REPLACE_' "$ENV_FILE") ligne(s) à renseigner."
-fi
-[ -f secrets/db-ca.pem ] || die "secrets/db-ca.pem manquant (certificat racine du PostgreSQL managé)."
-grep -q '^ENABLE_DEMO_AUTH="false"' "$ENV_FILE" || die "ENABLE_DEMO_AUTH doit valoir \"false\" en production."
+grep -q "REPLACE_" "$ENV_FILE" && die "$ENV_FILE contient encore des valeurs REPLACE_*."
+[ -f secrets/db-ca.pem ] || die "secrets/db-ca.pem manquant (certificat racine de Supabase)."
+grep -q '^DATABASE_SSL_REJECT_UNAUTHORIZED="true"' "$ENV_FILE" || die 'DATABASE_SSL_REJECT_UNAUTHORIZED doit valoir "true".'
+for forbidden in SESSION_SECRET S3_SECRET_ACCESS_KEY DOC_ENCRYPTION_MASTER_KEY GEMINI_API_KEY; do
+  if grep -Eq "^${forbidden}=\"?[^\"]" "$ENV_FILE"; then
+    die "$forbidden ne doit pas être présent sur le VPS Hermes (le worker n'en a pas besoin)."
+  fi
+done
 
 echo "==> Construction de l'image"
-"${COMPOSE[@]}" build app
+"${COMPOSE[@]}" build hermes
 
-echo "==> Démarrage de ClamAV (téléchargement des signatures au premier lancement)"
-"${COMPOSE[@]}" up -d clamav
-echo "    attente de l'état healthy (peut durer plusieurs minutes)..."
-for _ in $(seq 1 60); do
-  state="$("${COMPOSE[@]}" ps --format '{{.Health}}' clamav 2>/dev/null || true)"
-  [ "$state" = "healthy" ] && break
-  sleep 5
-done
-[ "${state:-}" = "healthy" ] || die "ClamAV n'est pas healthy : le dépôt de pièces resterait bloqué (fail-closed)."
+echo "==> Démarrage du worker"
+"${COMPOSE[@]}" up -d hermes
 
-echo "==> Migrations de base de données"
-"${COMPOSE[@]}" run --rm --no-deps app node dist-server/scripts/migrate.mjs up
-
-echo "==> Démarrage de l'application, du worker et du proxy"
-"${COMPOSE[@]}" up -d app hermes caddy
-
-echo "==> Vérification de santé"
-for _ in $(seq 1 30); do
-  if "${COMPOSE[@]}" exec -T app curl -fsS http://127.0.0.1:3000/api/v1/health >/dev/null 2>&1; then
-    echo "OK : application saine."
-    "${COMPOSE[@]}" ps
-    exit 0
-  fi
-  sleep 3
-done
-"${COMPOSE[@]}" logs --tail=50 app >&2 || true
-die "l'application ne répond pas sur /api/v1/health."
+echo "==> Vérification (15 s)"
+sleep 15
+state="$("${COMPOSE[@]}" ps --format '{{.State}}' hermes 2>/dev/null || true)"
+if [ "$state" != "running" ]; then
+  "${COMPOSE[@]}" logs --tail=40 hermes >&2 || true
+  die "le worker ne tourne pas (état : ${state:-inconnu}). Causes fréquentes : certificat de base, URL, migration 012 non appliquée."
+fi
+"${COMPOSE[@]}" logs --tail=10 hermes
+echo "OK : worker démarré. HERMES_ENABLED=$(grep -E '^HERMES_ENABLED=' "$ENV_FILE" | cut -d= -f2)."
