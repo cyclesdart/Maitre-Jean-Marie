@@ -31,6 +31,7 @@ import {
 } from './config';
 import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
 import { getDb } from './db';
+import { registerHermesRoutes } from './hermesRoutes';
 import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
 import { listCrossReferencesForCase, reconcileCaseDocuments, reviewCrossReference } from './documentReconciliation';
 import { integrationRegistry } from './integrations';
@@ -3445,6 +3446,8 @@ export function createApiRouter(): express.Router {
     }
     res.json({ ok: true });
   });
+
+  registerHermesRoutes(router);
 
   // Explicit JSON 404 for unknown API paths
   router.use((_req, res) => {
