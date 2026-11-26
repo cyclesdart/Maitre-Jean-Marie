@@ -43,6 +43,8 @@ export const TABLE_COPY_ORDER = [
   'sale_proof_history',
   'transmission_status_history',
   'notifications',
+  'hermes_actions',
+  'hermes_settings',
   'rate_limit_buckets',
   'storage_operations',
 ];

@@ -66,12 +66,12 @@ interface InternalConsolePayload {
 
 const FEATURE_TRUTH_MATRIX: { module: string; status: FeatureTruthStatus; detail: string }[] = [
   { module: 'Parcours utilisateur gratuit + Diagnostic dynamique', status: 'FUNCTIONNEL', detail: 'Création dossier SQLite, checklist adaptée au territoire/type.' },
-  { module: 'Dépôt PDF + Validation magic-bytes + OCR / Analyse Gemini', status: 'FUNCTIONNEL', detail: 'Affichage PROPOSITION IA explicite, jamais certifié juridiquement.' },
-  { module: 'Dashboard Facilitateur Maître Jean-Marie & Support M432Hz', status: 'FUNCTIONNEL', detail: 'File À vérifier, validation humaine multi-acteurs, relances.' },
+  { module: 'Dépôt PDF + Validation magic-bytes + OCR / Analyse automatique', status: 'FUNCTIONNEL', detail: 'Affichage PROPOSITION explicite, jamais certifié juridiquement.' },
+  { module: 'Dashboard Facilitateur Maître Jean-Marie & Administration', status: 'FUNCTIONNEL', detail: 'File À vérifier, validation humaine multi-acteurs, relances.' },
   { module: 'Transmission structurée & Suivi post-transmission', status: 'FUNCTIONNEL', detail: 'Export JSON complet, statut VENTE RÉALISÉE conditionné à preuve.' },
-  { module: 'Chatbot RAG Patrimonial + Anti-prompt-injection', status: 'FUNCTIONNEL', detail: 'RBAC strict, isolation 50/50, sources Média + Vidéos + Dossier.' },
-  { module: 'Média M432Hz (Articles, Vidéos, Transcriptions, CMS)', status: 'FUNCTIONNEL', detail: 'Publication dynamique alimentant le moteur RAG.' },
-  { module: 'Observatoire agrégé & Console M432Hz (Unit Economics & Simulateur)', status: 'FUNCTIONNEL', detail: 'Agrégation anonymisée + simulateur 1k à 500k dossiers.' },
+  { module: 'Assistant d’orientation + protection contre les contenus piégés', status: 'FUNCTIONNEL', detail: 'RBAC strict, isolation 50/50, sources Média + Vidéos + Dossier.' },
+  { module: 'Média (Articles, Vidéos, Transcriptions, CMS)', status: 'FUNCTIONNEL', detail: 'Publication dynamique alimentant le moteur RAG.' },
+  { module: 'Observatoire agrégé & Console Administration (Unit Economics & Simulateur)', status: 'FUNCTIONNEL', detail: 'Agrégation anonymisée + simulateur 1k à 500k dossiers.' },
   { module: 'Compte Professionnel Notaire & API Partenaires', status: 'PRÉPARÉ POUR EXTENSION', detail: 'Schéma DB et aperçu prêts ; activation commerciale bloquée avant validation.' },
   { module: 'Agent Téléphonique Vocal (VoIP / Live API)', status: 'PRÉPARÉ POUR EXTENSION', detail: 'Point d’accroche UI et estimation coût/dossier intégrés.' },
   { module: 'Transcodage vidéo cloud & Antivirus ClamAV dédié', status: 'À DÉVELOPPER', detail: 'Upload lecteur actuel par miniature/chapitres + contrôle signature local.' },
@@ -191,10 +191,10 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
       <div className="max-w-3xl mx-auto px-4 py-16 text-center">
         <Lock className="w-8 h-8 mx-auto text-[#DC2626]" />
         <h1 className="mt-3 text-2xl font-display font-bold text-[#111111]">
-          Module strictement interne — Opérateur M432Hz uniquement
+          Module strictement interne — Administration uniquement
         </h1>
         <p className="mt-2 text-sm text-[#4A4945]">
-          Les données financières internes, la configuration de répartition 50 % / 50 % et le simulateur économique ne sont jamais accessibles aux utilisateurs, au média ni au chatbot.
+          Les données financières internes, la configuration de répartition 50 % / 50 % et le simulateur économique ne sont jamais accessibles aux utilisateurs, au média ni à l’assistant d’orientation.
         </p>
       </div>
     );
@@ -234,7 +234,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
       setAdminArticles(res.articles);
       setArtTitle('');
       setArtBody('');
-      setSaveMsg('Brouillon créé. Soumettez-le en revue puis validez-le pour le publier dans le Média M432Hz.');
+      setSaveMsg('Brouillon créé. Soumettez-le en revue puis validez-le pour le publier dans le Média.');
     } catch (err) {
       setCmsError(err instanceof Error ? err.message : 'Création refusée.');
     }
@@ -246,7 +246,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
         <div className="border-b border-[#262626] pb-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <p className="text-xs font-semibold text-[#FF5A44]">
-              Actif technologique M432Hz · Accès strictement interne
+              Actif technologique · Accès strictement interne
             </p>
             <h1 className="mt-1 text-3xl font-display font-bold">
               Console Opérateur, Finance &amp; Architecture
@@ -303,7 +303,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
                   <div className="grid grid-cols-2 gap-4">
                     <div>
                       <label htmlFor="m432-pct" className="block text-xs text-[#A3A3A3]">
-                        Part M432Hz (%)
+                        Part Administration (%)
                       </label>
                       <input
                         id="m432-pct"
@@ -336,7 +336,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
 
               <div className="lg:col-span-7 bg-[#141414] border border-[#262626] p-6 space-y-4">
                 <h2 className="text-lg font-display font-bold">
-                  Suivi des flux potentiels vs réalisés (M432Hz / Maître Jean-Marie)
+                  Suivi des flux potentiels vs réalisés (Administration / Maître Jean-Marie)
                 </h2>
                 <div className="divide-y divide-[#262626]">
                   {data.financialEvents.map((ev) => (
@@ -370,7 +370,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
                 <p className="mt-1 text-xl font-display font-bold tabular-nums">{data.unitEconomics.coutMoyenDossierEur} €</p>
               </div>
               <div className="p-4">
-                <p className="text-xs text-[#A3A3A3]">Coût IA / dossier</p>
+                <p className="text-xs text-[#A3A3A3]">Coût automatisation / dossier</p>
                 <p className="mt-1 text-xl font-display font-bold tabular-nums">{data.unitEconomics.coutIaMoyenEur} €</p>
               </div>
               <div className="p-4">
@@ -406,7 +406,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
                     <th className="p-4">Volume dossiers</th>
                     <th className="p-4 text-right">Infra</th>
                     <th className="p-4 text-right">Stockage</th>
-                    <th className="p-4 text-right">IA &amp; OCR</th>
+                    <th className="p-4 text-right">Automatisation &amp; OCR</th>
                     <th className="p-4 text-right">Support</th>
                     <th className="p-4 text-right">Coût total</th>
                     <th className="p-4 text-right">Coût / dossier</th>
@@ -444,10 +444,10 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
 
             <div className="bg-[#141414] border border-[#262626] p-6 max-w-2xl space-y-4">
               <h2 className="text-lg font-display font-bold">
-                CMS Journaliste M432Hz — Nouveau brouillon d’article
+                CMS Journaliste — Nouveau brouillon d’article
               </h2>
               <p className="text-xs text-[#A3A3A3]">
-                Un nouvel article démarre toujours en BROUILLON. Il doit passer par EN_REVUE puis VALIDÉ avant de pouvoir être PUBLIÉ dans le Média M432Hz et indexé par le RAG.
+                Un nouvel article démarre toujours en BROUILLON. Il doit passer par EN_REVUE puis VALIDÉ avant de pouvoir être PUBLIÉ dans le Média et indexé par le RAG.
               </p>
               <form onSubmit={handleCreateDraftArticle} className="space-y-4">
                 <div>
@@ -489,7 +489,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
                   </div>
                 </div>
                 <div>
-                  <label htmlFor="cms-body" className="block text-xs text-[#A3A3A3]">Contenu éditorial (indexé automatiquement par le chatbot une fois PUBLIÉ)</label>
+                  <label htmlFor="cms-body" className="block text-xs text-[#A3A3A3]">Contenu éditorial (indexé automatiquement par l’assistant d’orientation une fois PUBLIÉ)</label>
                   <textarea
                     id="cms-body"
                     rows={5}
@@ -635,7 +635,7 @@ export function AdminConsole({ session, onMediaUpdated }: AdminConsoleProps) {
                 Étude objective : Odoo vs Architecture SaaS Native (Décision : SaaS Natif)
               </h2>
               <p className="text-sm text-[#D4D4D4] leading-relaxed">
-                Le cœur du produit (workflow documentaire, OCR/IA Gemini, scoring de complétude, RBAC strict, RAG et média) est construit en architecture SaaS native indépendante (React + Express + SQLite/PostgreSQL). Odoo n’est pas retenu pour le cœur produit afin d’éviter un verrou sur l’UX mobile, la sécurité IA/prompt-injection et la latence API, mais peut être connecté ultérieurement comme brique CRM/facturation B2B si nécessaire.
+                Le cœur du produit (workflow documentaire, OCR / automatisation, scoring de complétude, RBAC strict, RAG et média) est construit en architecture SaaS native indépendante (React + Express + SQLite/PostgreSQL). Odoo n’est pas retenu pour le cœur produit afin d’éviter un verrou sur l’UX mobile, la sécurité IA/prompt-injection et la latence API, mais peut être connecté ultérieurement comme brique CRM/facturation B2B si nécessaire.
               </p>
             </div>
 

@@ -336,17 +336,17 @@ test('4, 5 & 6. Test DB isolation guard, migrations up->down->up, PG placeholder
   const migDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: migDbPath });
   try {
     const up1 = await runMigrationsUp(migDb);
-    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']);
+    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012']);
 
     const upAgain = await runMigrationsUp(migDb);
     assert.deepEqual(upAgain.applied, []);
-    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011']);
+    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012']);
 
     const down = await rollbackLastMigration(migDb);
-    assert.equal(down.rolledBack, '011');
+    assert.equal(down.rolledBack, '012');
 
     const up2 = await runMigrationsUp(migDb);
-    assert.deepEqual(up2.applied, ['011']);
+    assert.deepEqual(up2.applied, ['012']);
 
     const indexes = await migDb.queryAll<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
@@ -997,7 +997,7 @@ test('20. Migration advisory lock uses single dedicated session, blocks :6543 tr
   assert.ok(TABLE_COPY_ORDER.includes('tasks'), 'TABLE_COPY_ORDER must include tasks table');
   assert.ok(TABLE_COPY_ORDER.includes('case_assignments'), 'TABLE_COPY_ORDER must include case_assignments table');
   assert.ok(TABLE_COPY_ORDER.includes('storage_operations'), 'TABLE_COPY_ORDER must include storage_operations table');
-  assert.equal(TABLE_COPY_ORDER.length, 39, 'TABLE_COPY_ORDER must cover all 39 application tables');
+  assert.equal(TABLE_COPY_ORDER.length, 41, 'TABLE_COPY_ORDER must cover all 41 application tables');
 
   // Transaction pooler (:6543) must be refused for DDL migrations + session advisory locks
   const fakeTxPoolerClient: DbClient = {
@@ -1065,7 +1065,7 @@ test('20. Migration advisory lock uses single dedicated session, blocks :6543 tr
     await runMigrationsUp(readyDb);
     const check = await verifyDatabaseSchemaReady(readyDb);
     assert.equal(check.ready, true);
-    assert.equal(check.appliedCount, 11);
+    assert.equal(check.appliedCount, 12);
   } finally {
     await readyDb.close();
   }

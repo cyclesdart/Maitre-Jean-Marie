@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { HermesConsole } from './HermesConsole';
 import type { CaseDetail, CaseSummary, SaleProofType, TransmissionStatus, UserSession } from '../shared/types';
 import { evaluateTransmissionReadiness } from '../shared/workflow';
 
@@ -48,16 +49,16 @@ export function FacilitatorDashboard({
   const [saleProofDocId, setSaleProofDocId] = useState('');
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [showProPortalPreview, setShowProPortalPreview] = useState(false);
+  const [view, setView] = useState<'dossiers' | 'propositions'>('dossiers');
 
   if (!session || (session.role !== 'facilitator' && session.role !== 'admin')) {
     return (
       <div className="max-w-3xl mx-auto px-4 py-16 text-center">
         <h1 className="text-2xl font-display font-bold text-[#111111]">
-          Accès réservé au Facilitateur (Maître Jean-Marie) ou Support M432Hz
+          Accès réservé au Facilitateur (Maître Jean-Marie) ou à l’Administration
         </h1>
         <p className="mt-2 text-sm text-[#4A4945]">
-          Basculez sur le compte Maître Jean-Marie ou M432Hz Opérateur via le menu de connexion pour accéder à ce tableau de bord.
+          Basculez sur le compte Maître Jean-Marie ou Administrateur via le menu de connexion pour accéder à ce tableau de bord.
         </p>
       </div>
     );
@@ -96,7 +97,7 @@ export function FacilitatorDashboard({
       onCaseUpdated(res.case);
       setActionFeedback(
         decision === 'HUMAN_VALIDATED'
-          ? `Document validé par ${session.role === 'admin' ? 'Support M432Hz' : 'Maître Jean-Marie'}.`
+          ? `Document validé par ${session.role === 'admin' ? 'Administration' : 'Maître Jean-Marie'}.`
           : 'Document marqué à redéposer.'
       );
     } catch (err) {
@@ -194,33 +195,36 @@ export function FacilitatorDashboard({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-5 border-b border-[#D8D5CD]">
         <div>
           <p className="text-xs text-[#6B6A65]">
-            Validation humaine multi-acteurs · {session.role === 'admin' ? 'Support M432Hz' : 'Maître Jean-Marie'}
+            Validation humaine multi-acteurs · {session.role === 'admin' ? 'Administration' : 'Maître Jean-Marie'}
           </p>
           <h1 className="text-2xl sm:text-3xl font-display font-bold text-[#111111] mt-1">
             Dashboard Facilitateur &amp; Contrôle
           </h1>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowProPortalPreview((v) => !v)}
-          className="px-4 py-2 bg-white border border-[#D8D5CD] hover:border-[#111111] text-xs font-semibold text-[#111111] whitespace-nowrap shrink-0"
-        >
-          {showProPortalPreview ? 'Masquer aperçu Portail Notaire' : 'Aperçu Compte Professionnel (extension)'}
-        </button>
+        <div className="flex gap-1 p-1 bg-white border border-[#D8D5CD] shrink-0" role="tablist" aria-label="Sections">
+          {([
+            ['dossiers', 'Dossiers'],
+            ['propositions', 'Propositions'],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={view === id}
+              onClick={() => setView(id)}
+              className={`px-4 py-2 text-xs font-semibold ${view === id ? 'bg-[#111111] text-white' : 'text-[#111111] hover:bg-[#F3F2EE]'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {showProPortalPreview && (
-        <div className="bg-white border border-[#1E8BFF] p-5 text-xs space-y-2">
-          <p className="font-display font-bold text-sm text-[#111111]">
-            Compte Professionnel Notaire / Office Notarial · PRÉPARÉ POUR EXTENSION
-          </p>
-          <p className="text-[#4A4945]">
-            Architecture prête pour réception directe par un office notarial (réception des dossiers, pièces, statuts, demandes complémentaires et historique). Modèle commercial volontairement désactivé avant validation juridique et institutionnelle.
-          </p>
-        </div>
-      )}
-
+      {view === 'propositions' ? (
+        <HermesConsole session={session} cases={cases} />
+      ) : (
+        <>
       {/* Axis-style At-a-Glance KPI strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 bg-white border border-[#D8D5CD] divide-y sm:divide-y-0 sm:divide-x divide-[#E5E3DC]">
         <div className="p-4">
@@ -240,7 +244,7 @@ export function FacilitatorDashboard({
           <p className="mt-1 text-2xl font-display font-bold text-[#DC2626] tabular-nums">{stats.bloques}</p>
         </div>
         <div className="p-4">
-          <p className="text-xs text-[#6B6A65]">Exceptions IA</p>
+          <p className="text-xs text-[#6B6A65]">Exceptions</p>
           <p className="mt-1 text-2xl font-display font-bold text-[#D97706] tabular-nums">{stats.exceptionsIa}</p>
         </div>
         <div className="p-4">
@@ -298,7 +302,7 @@ export function FacilitatorDashboard({
                 {c.exceptionCount > 0 && (
                   <p className="mt-1.5 text-xs font-semibold text-[#DC2626] flex items-center gap-1">
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>{c.exceptionCount} exception(s) IA à vérifier</span>
+                    <span>{c.exceptionCount} exception(s) à vérifier</span>
                   </p>
                 )}
               </button>
@@ -362,7 +366,7 @@ export function FacilitatorDashboard({
                         <div className="space-y-1">
                           <p className="text-sm font-semibold text-[#111111]">{doc.fileName}</p>
                           <p className="text-xs text-[#4A4945]">
-                            {doc.analysis?.labelBadge} : {doc.analysis?.proposedDocType || 'Document'} · Confiance {doc.analysis ? Math.round(doc.analysis.confidence * 100) : 0} %
+                            PROPOSITION : {doc.analysis?.proposedDocType || 'Document'} · Confiance {doc.analysis ? Math.round(doc.analysis.confidence * 100) : 0} %
                           </p>
                           {doc.analysis?.hasException && doc.analysis.exceptionReason && (
                             <p className="text-xs font-semibold text-[#DC2626]">
@@ -374,7 +378,7 @@ export function FacilitatorDashboard({
                           {doc.validationState === 'HUMAN_VALIDATED' ? (
                             <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#16A34A]">
                               <CheckCircle2 className="w-4 h-4" />
-                              <span>Validé ({doc.validatedBy === 'M432HZ_SUPPORT' ? 'M432Hz' : 'Maître JM'})</span>
+                              <span>Validé ({doc.validatedBy === 'M432HZ_SUPPORT' ? 'Administration' : 'Maître JM'})</span>
                             </span>
                           ) : (
                             <>
@@ -577,11 +581,13 @@ export function FacilitatorDashboard({
             </>
           ) : (
             <div className="bg-white border border-[#D8D5CD] p-8 text-sm text-[#6B6A65]">
-              Sélectionnez un dossier dans la liste pour vérifier les exceptions IA, valider les pièces ou déclencher la transmission.
+              Sélectionnez un dossier dans la liste pour vérifier les exceptions, valider les pièces ou déclencher la transmission.
             </div>
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

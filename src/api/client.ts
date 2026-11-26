@@ -10,6 +10,8 @@ import type {
   MediaVideo,
   NotificationCategory,
   NotificationRecord,
+  Proposition,
+  PropositionsResponse,
   SaleProofType,
   TerritoryCode,
   TransmissionReadiness,
@@ -188,6 +190,27 @@ export const api = {
     apiFetch<{ case: CaseDetail }>(
       '/api/v1/facilitation/messages',
       { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  listPropositions: (status: 'PROPOSED' | 'ALL', token: string) =>
+    apiFetch<PropositionsResponse>(
+      `/api/v1/facilitation/propositions${status === 'ALL' ? '' : `?status=${status}`}`,
+      {},
+      token
+    ),
+
+  decideProposition: (id: string, decision: 'approve' | 'reject', note: string, token: string) =>
+    apiFetch<{ proposition: Proposition; executed?: boolean }>(
+      `/api/v1/facilitation/propositions/${encodeURIComponent(id)}/${decision}`,
+      { method: 'POST', body: JSON.stringify({ note: note || undefined }) },
+      token
+    ),
+
+  setAutomationKillSwitch: (on: boolean, token: string) =>
+    apiFetch<{ killSwitch: boolean }>(
+      '/api/v1/admin/automation/kill-switch',
+      { method: 'POST', body: JSON.stringify({ on }) },
       token
     ),
 
