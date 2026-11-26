@@ -200,6 +200,9 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       'remuneration_config',
       'consent_records',
       'professional_accounts',
+      // Migration 012 (Hermes): proposal queue and settings (kill switch, per-case locks).
+      'hermes_actions',
+      'hermes_settings',
     ] as const;
 
     // B+C. Per-table ownership + relrowsecurity/relforcerowsecurity, verified INDIVIDUALLY for
@@ -547,11 +550,13 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       `[PG PRIVILEGE AUDIT] résumé : policies=${policies.length}, tables sensibles avec FORCE ROW LEVEL SECURITY=${forceRlsTables.length ? forceRlsTables.join(',') : 'aucune'}`
     );
 
-    // 5. Verify all 38 performance indexes exist (37 pre-existing + 1 added by migration 011 for media_editorial_history)
+    // 5. Verify all 40 performance indexes exist (37 pre-existing + 1 added by migration 011 for media_editorial_history
+    //    + 2 added by migration 012: idx_hermes_actions_status_proposed, idx_hermes_actions_case;
+    //    uq_hermes_actions_idempotency is a unique index and does not match 'idx_%')
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
     );
-    assert.equal(idxRows.length, 38, `Attendu 38 index idx_*, trouvé ${idxRows.length}`);
+    assert.equal(idxRows.length, 40, `Attendu 40 index idx_*, trouvé ${idxRows.length}`);
 
     // 6. Verify foreign key constraints & transaction rollback on error
     await assert.rejects(
