@@ -1,3 +1,4 @@
+import type { PublicCertificateVerificationResult } from '../shared/outilsLogic';
 import type {
   CaseDetail,
   CaseSummary,
@@ -469,5 +470,10 @@ export const api = {
       '/api/v1/partners/remuneration-config',
       { method: 'PATCH', body: JSON.stringify(payload) },
       token
+    ),
+
+  verifyPublicCertificate: (code: string) =>
+    apiFetch<PublicCertificateVerificationResult>(
+      `/api/v1/public/certificates/verify?code=${encodeURIComponent(code)}`
     ),
 };

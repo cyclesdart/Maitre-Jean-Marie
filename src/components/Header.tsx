@@ -3,6 +3,7 @@ import { NotificationBell } from './NotificationBell';
 
 export type AppView =
   | 'landing'
+  | 'outils'
   | 'espace'
   | 'facilitateur'
   | 'media'
@@ -28,6 +29,7 @@ export function Header({
 }: HeaderProps) {
   const navItems: { id: AppView; label: string }[] = [
     { id: 'landing', label: 'Accueil' },
+    { id: 'outils', label: 'Outils' },
     { id: 'espace', label: 'Mon Dossier' },
     { id: 'media', label: 'Média' },
     { id: 'observatoire', label: 'Observatoire' },
