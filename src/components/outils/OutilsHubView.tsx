@@ -1,5 +1,5 @@
 import { ArrowRight, ShieldCheck } from 'lucide-react';
-import { OUTILS_CATALOG } from '../../shared/outilsCatalog';
+import { CERTIFICATE_VERIFIER_ENABLED, OUTILS_CATALOG } from '../../shared/outilsCatalog';
 import { SeoHead } from './SeoHead';
 
 interface OutilsHubViewProps {
@@ -10,11 +10,11 @@ export function OutilsHubView({ onNavigatePath }: OutilsHubViewProps) {
   return (
     <div className="bg-[#FDFBF7] text-[#1B2A4A] min-h-screen">
       <SeoHead
-        title="10 Micro-Outils Fonciers Gratuits — La Route du Patrimoine & GTIPP"
-        description="Espace Public pédagogique GTIPP : simulateur d’indivision, check-list audit foncier, diagnostic de titrement, cadastre historique et vérification de certificat."
+        title={`${OUTILS_CATALOG.length} Micro-Outils Fonciers Gratuits — La Route du Patrimoine & GTIPP`}
+        description={`Espace Public pédagogique GTIPP : simulateur d’indivision, check-list audit foncier, diagnostic de titrement, cadastre historique${CERTIFICATE_VERIFIER_ENABLED ? ' et vérification de certificat' : ''}.`}
         canonicalPath="/outils"
         enableAdSense
-        schemaName="Portail pédagogique des 10 micro-outils La Route du Patrimoine"
+        schemaName={`Portail pédagogique des ${OUTILS_CATALOG.length} micro-outils La Route du Patrimoine`}
       />
 
       <section className="max-w-[1200px] mx-auto px-4 sm:px-8 pt-10 pb-14">
@@ -27,7 +27,7 @@ export function OutilsHubView({ onNavigatePath }: OutilsHubViewProps) {
               className="mt-3 font-display font-bold tracking-tight text-white leading-[1.1]"
               style={{ fontSize: 'clamp(2rem, 3.5vw, 3rem)', textWrap: 'balance' }}
             >
-              Dix micro-outils gratuits pour éclairer votre patrimoine foncier
+              {OUTILS_CATALOG.length} micro-outils gratuits pour éclairer votre patrimoine foncier
             </h1>
             <p className="mt-4 text-sm sm:text-base text-white/85 leading-relaxed max-w-2xl">
               Conçus pour les familles de Pointe-à-Pitre, de Guadeloupe, de Martinique et de France métropolitaine, ces simulateurs et générateurs documentaires préparent le dialogue avec les notaires, géomètres-experts et services d’archives sans exposer aucune donnée personnelle.

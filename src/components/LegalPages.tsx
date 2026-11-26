@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Mail, Scale, ShieldCheck } from 'lucide-react';
-import { MANDATORY_LEGAL_DISCLAIMER } from '../shared/outilsCatalog';
+import { CERTIFICATE_VERIFIER_ENABLED, MANDATORY_LEGAL_DISCLAIMER } from '../shared/outilsCatalog';
 import { SeoHead } from './outils/SeoHead';
 
 export type PublicSecondaryRoute =
@@ -183,16 +183,20 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
                 <h2 className="text-lg font-display font-bold text-[#1B2A4A]">Vérification publique sans exposition de données</h2>
                 <p>
                   Chaque certificat comporte un identifiant unique et une empreinte SHA-256 vérifiables publiquement sur{' '}
-                  <a
-                    href="/outils/verification-certificat-titrement"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onNavigatePath('/outils/verification-certificat-titrement');
-                    }}
-                    className="font-semibold text-[#D96B43] underline underline-offset-4"
-                  >
-                    notre vérificateur de certificat
-                  </a>
+                  {CERTIFICATE_VERIFIER_ENABLED ? (
+                    <a
+                      href="/outils/verification-certificat-titrement"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        onNavigatePath('/outils/verification-certificat-titrement');
+                      }}
+                      className="font-semibold text-[#D96B43] underline underline-offset-4"
+                    >
+                      notre vérificateur de certificat
+                    </a>
+                  ) : (
+                    <span>notre vérificateur de certificat (bientôt disponible)</span>
+                  )}
                   , sans jamais dévoiler le nom des ayants droit ni les pièces du dossier.
                 </p>
               </section>

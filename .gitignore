@@ -11,3 +11,8 @@ uploads/
 !.env.example
 !.env.staging.example
 !.env.test
+
+# Fichiers locaux à ne jamais publier
+.claude/
+founder/
+*.zip

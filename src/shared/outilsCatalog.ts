@@ -30,7 +30,7 @@ export interface OutilMetadata {
 export const MANDATORY_LEGAL_DISCLAIMER =
   'Ce micro-outil et les synthèses produites fournissent un éclairage documentaire et indicatif. Ils ne constituent pas un acte juridique authentique, un avis juridique ou un titre de propriété officiel, et ne se substituent pas aux démarches et actes relevant de la compétence exclusive des notaires, géomètres-experts et autorités publiques.';
 
-export const OUTILS_CATALOG: OutilMetadata[] = [
+const ALL_OUTILS: OutilMetadata[] = [
   {
     slug: 'simulateur-indivision-succession',
     route: '/outils/simulateur-indivision-succession',
@@ -232,6 +232,19 @@ export const OUTILS_CATALOG: OutilMetadata[] = [
     ],
   },
 ];
+
+/**
+ * Le vérificateur de certificat est désactivé par défaut : aucun certificat n'est émis par l'application
+ * et le serveur n'expose pas /api/v1/public/certificates/verify. Il ne reste accessible que si
+ * VITE_ENABLE_CERT_VERIFIER="true" (build). Le code de l'outil est conservé.
+ */
+export const CERTIFICATE_VERIFIER_SLUG: OutilSlug = 'verification-certificat-titrement';
+export const CERTIFICATE_VERIFIER_ENABLED: boolean =
+  (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_ENABLE_CERT_VERIFIER === 'true';
+
+export const OUTILS_CATALOG: OutilMetadata[] = ALL_OUTILS.filter(
+  (o) => o.slug !== CERTIFICATE_VERIFIER_SLUG || CERTIFICATE_VERIFIER_ENABLED,
+);
 
 export function getOutilBySlug(slug: string): OutilMetadata | undefined {
   return OUTILS_CATALOG.find((o) => o.slug === slug);
