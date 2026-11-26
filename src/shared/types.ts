@@ -359,3 +359,26 @@ export interface ScaleSimulationRow {
   marginPercent: number;
 }
 
+
+export type PropositionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG';
+export type PropositionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
+
+export interface Proposition {
+  id: string;
+  caseId: string;
+  actionType: PropositionType;
+  payload: Record<string, unknown>;
+  status: PropositionStatus;
+  proposedAt: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
+  executedAt: string | null;
+  error: string | null;
+}
+
+export interface PropositionsResponse {
+  propositions: Proposition[];
+  enabled: boolean;
+  killSwitch: boolean;
+}
