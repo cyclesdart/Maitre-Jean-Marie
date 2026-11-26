@@ -40,13 +40,13 @@ export function MediaHub({
       <div className="border-b border-[#D8D5CD] pb-6 flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold text-[#FF5A44]">
-            M432Hz — Média du patrimoine, de l’indivision et des enjeux immobiliers
+            Le média du patrimoine, de l’indivision et des enjeux immobiliers
           </p>
           <h1 className="mt-2 text-3xl sm:text-4xl font-display font-bold text-[#111111] tracking-tight">
             Guides, vidéos pédagogiques et retours d’expérience
           </h1>
           <p className="mt-2 text-sm text-[#4A4945] max-w-2xl">
-            Entité éditoriale opérée par M432Hz (distincte juridiquement du service d’accompagnement porté par Maître Jean-Marie). Chaque article et transcription vidéo alimente la base documentaire de l’Agent IA.
+            Contenu éditorial distinct du service d’accompagnement porté par Maître Jean-Marie. Chaque article et transcription vidéo alimente la base documentaire de l’assistant d’orientation.
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
@@ -116,7 +116,7 @@ export function MediaHub({
             <div className="p-4 flex items-center justify-between border-t border-white/15 text-xs">
               <span className="inline-flex items-center gap-1.5 text-[#D8D5CD]">
                 <Play className="w-3.5 h-3.5 text-[#FF5A44]" />
-                <span>Lecteur &amp; chapitres · Transcription indexée pour le chatbot</span>
+                <span>Lecteur &amp; chapitres · Transcription indexée pour la recherche</span>
               </span>
               <div className="flex gap-2">
                 {videos.map((v) => (
@@ -156,7 +156,7 @@ export function MediaHub({
                 onClick={onAskQuestion}
                 className="text-xs font-semibold text-[#1E8BFF] hover:underline"
               >
-                Interroger l’IA sur cette vidéo
+                Poser une question sur cette vidéo
               </button>
               <button
                 type="button"
