@@ -12,7 +12,7 @@ interface LandingPageProps {
 const PARCOURS_STEPS = [
   { num: '01', title: 'Comprendre', desc: 'Identifiez votre situation (indivision, succession, vente, transmission).' },
   { num: '02', title: 'Déposer', desc: 'Importez vos pièces au format PDF depuis ordinateur ou mobile.' },
-  { num: '03', title: 'Vérifier', desc: 'L’IA extrait et classe vos documents en indiquant une proposition à confirmer.' },
+  { num: '03', title: 'Vérifier', desc: 'Vos documents sont lus et classés automatiquement, avec une proposition à confirmer.' },
   { num: '04', title: 'Compléter', desc: 'Visualisez votre score de complétude et comment obtenir chaque pièce manquante.' },
   { num: '05', title: 'Faciliter', desc: 'Maître Jean-Marie supervise les exceptions et valide la cohérence humaine.' },
   { num: '06', title: 'Transmettre', desc: 'Votre dossier structuré est exporté vers le notaire ou professionnel compétent.' },
@@ -100,7 +100,7 @@ export function LandingPage({
           </div>
           <div className="p-5">
             <p className="text-xs text-[#6B6A65]">Contrôle qualité</p>
-            <p className="mt-1 text-xl font-display font-bold">IA + Validation humaine</p>
+            <p className="mt-1 text-xl font-display font-bold">Analyse + Validation humaine</p>
           </div>
           <div className="p-5">
             <p className="text-xs text-[#6B6A65]">Destinataire final</p>
@@ -174,16 +174,16 @@ export function LandingPage({
                     <span>Maître Jean-Marie</span>
                   </p>
                   <p className="mt-1.5 text-xs text-[#4A4945] leading-relaxed">
-                    Interlocuteur utilisateur. Supervise, contrôle les exceptions IA, valide la complétude et facilite le lien humain.
+                    Interlocuteur utilisateur. Supervise, contrôle les exceptions, valide la complétude et facilite le lien humain.
                   </p>
                 </div>
                 <div>
                   <p className="text-xs font-semibold text-[#111111] flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-[#1E8BFF]" />
-                    <span>M432Hz</span>
+                    <span>Éditeur de la plateforme</span>
                   </p>
                   <p className="mt-1.5 text-xs text-[#4A4945] leading-relaxed">
-                    Opérateur technologique : infrastructure, OCR, IA documentaire, sécurité RGPD, plateforme média et analytics.
+                    Éditeur technique de la plateforme.
                   </p>
                 </div>
                 <div>
@@ -201,12 +201,12 @@ export function LandingPage({
         </div>
       </section>
 
-      {/* Media M432Hz Acquisition Bridge */}
+      {/* Media Acquisition Bridge */}
       <section className="max-w-[1440px] mx-auto px-4 sm:px-8 py-14 border-t border-[#D8D5CD]">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
           <div>
             <p className="text-xs font-semibold text-[#6B6A65]">
-              M432Hz — Média du patrimoine, de l’indivision et des enjeux immobiliers
+              Le média du patrimoine, de l’indivision et des enjeux immobiliers
             </p>
             <h2 className="mt-2 text-2xl sm:text-3xl font-display font-bold tracking-tight">
               Comprendre avant d’agir : guides, cas concrets et vidéos
@@ -217,7 +217,7 @@ export function LandingPage({
             onClick={() => onNavigate('media')}
             className="text-sm font-semibold text-[#111111] underline underline-offset-4 hover:text-[#FF5A44] whitespace-nowrap shrink-0"
           >
-            Explorer le média M432Hz
+            Explorer le média
           </button>
         </div>
 

@@ -20,7 +20,7 @@ const DEMO_ACTORS = [
   {
     id: 'user-marc',
     label: 'Marc-Antoine Bellony',
-    roleDesc: 'Utilisateur · Martinique (Exception IA à vérifier)',
+    roleDesc: 'Utilisateur · Martinique (Exception à vérifier)',
   },
   {
     id: 'facilitator-jm',
@@ -29,7 +29,7 @@ const DEMO_ACTORS = [
   },
   {
     id: 'admin-m432hz',
-    label: 'M432Hz Opérateur',
+    label: 'Administrateur',
     roleDesc: 'Opérateur Technique · Finance interne, CMS & Simulateur',
   },
 ];
@@ -123,7 +123,7 @@ export function AuthModal({
               {session ? 'Espace & Sécurité RBAC' : 'Connexion ou création de compte gratuit'}
             </h2>
             <p className="text-xs text-[#6B6A65] mt-1">
-              Séparation stricte des droits entre Utilisateur, Maître Jean-Marie et M432Hz.
+              Séparation stricte des droits entre utilisateur, facilitateur et administrateur.
             </p>
           </div>
           <button
