@@ -23,6 +23,7 @@ const INSTRUCTIONS =
   'Procédure : (1) lis le dossier avec les outils de lecture ; (2) si des pièces obligatoires manquent, propose une relance ' +
   'et une revue de checklist ; (3) si le dossier est prêt à instruire, propose « prêt à instruire » ; ' +
   '(4) si le dossier est bloqué, propose une revue de checklist. N’appelle pas deux fois le même outil avec les mêmes paramètres. ' +
+  'Si un outil répond une erreur INVALID_INPUT, ta demande n’est pas justifiée par le dossier : corrige-la ou conclus sans rien proposer. ' +
   'Quand tu as terminé, réponds sans appeler aucun outil.';
 
 /** Un message système + les résultats d'outils pseudonymisés, sous forme de messages utilisateur balisés. */

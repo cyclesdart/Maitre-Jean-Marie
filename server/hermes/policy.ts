@@ -18,6 +18,19 @@ export const HERMES_FORBIDDEN_TOOL_NAMES = [
   'disable_kill_switch',
 ] as const;
 
+/**
+ * Seuil sous lequel le constat LOW_COMPLETENESS est justifié (score en direct, jamais la colonne stockée).
+ * 85 = la frontière de recomputeCaseMetrics : en dessous, un dossier n'atteint pas VALIDATION_HUMAINE.
+ * TODO(fondateur) : valeur de départ, à confirmer.
+ */
+export const LOW_COMPLETENESS_THRESHOLD = 85;
+
+/**
+ * Nombre maximal de refus INVALID_INPUT tolérés par run (le modèle reçoit le message et peut se corriger).
+ * Au refus suivant, le run passe en failed avec INVALID_INPUT_LIMIT_REACHED.
+ */
+export const INVALID_INPUT_MAX_ATTEMPTS = 3;
+
 export interface HermesLimits {
   maxSteps: number;
   maxToolCallsPerStep: number;

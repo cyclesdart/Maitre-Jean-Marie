@@ -3,7 +3,7 @@ import { detectPromptInjection, sanitizeDocumentForPrompt } from '../../src/shar
 import { getDb } from '../db';
 import { writeAuditLog } from '../security';
 import { getHermesModel } from './model';
-import { getHermesLimits, HERMES_ACTOR_ROLE, isHermesEnabled } from './policy';
+import { getHermesLimits, HERMES_ACTOR_ROLE, INVALID_INPUT_MAX_ATTEMPTS, isHermesEnabled } from './policy';
 import { acquireCaseLock, releaseCaseLock } from './queue';
 import { HermesToolError, listHermesTools, runHermesTool } from './tools';
 import type { HermesMessage, HermesModel, HermesRunResult } from './types';
@@ -33,6 +33,7 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
   const transcript: HermesMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
   const caseType = exists.case_type as CaseTypeCode;
   const tools = listHermesTools(caseType);
+  let invalidInputCount = 0;
 
   try {
     for (let stepIndex = 0; stepIndex < limits.maxSteps; stepIndex++) {
@@ -45,7 +46,30 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
       if (response.done || calls.length === 0) break;
 
       for (const call of calls) {
-        const toolResult = await runHermesTool({ caseId, modelName: response.model ?? model.name, usage: response.usage }, call);
+        let toolResult;
+        try {
+          toolResult = await runHermesTool({ caseId, modelName: response.model ?? model.name, usage: response.usage }, call);
+        } catch (err) {
+          // Seul INVALID_INPUT est récupérable : le modèle reçoit le message et peut se corriger.
+          // UNKNOWN_TOOL et CASE_SCOPE_VIOLATION restent fatals (ils sortent par le catch du run).
+          if (err instanceof HermesToolError && err.code === 'INVALID_INPUT') {
+            invalidInputCount += 1;
+            if (invalidInputCount > INVALID_INPUT_MAX_ATTEMPTS) {
+              return {
+                ...result,
+                status: 'failed',
+                reason: `INVALID_INPUT_LIMIT_REACHED: ${invalidInputCount} refus d’entrée dans ce run (maximum ${INVALID_INPUT_MAX_ATTEMPTS}). Dernier refus : ${err.message}`.slice(0, 400),
+              };
+            }
+            transcript.push({
+              role: 'tool_result',
+              toolName: call.name,
+              content: sanitizeDocumentForPrompt(JSON.stringify({ error: 'INVALID_INPUT', message: err.message }), 8000),
+            });
+            continue;
+          }
+          throw err;
+        }
 
         if (toolResult.untrustedTexts.some(detectPromptInjection) || detectPromptInjection(toolResult.output)) {
           await writeAuditLog({

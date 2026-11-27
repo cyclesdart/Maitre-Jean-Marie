@@ -1,5 +1,5 @@
 import { proposeAction } from '../../queue';
-import { asEnum, documentRefs, personRefs } from '../common';
+import { asEnum, documentRefs, hasPendingException, personRefs } from '../common';
 import { HermesToolError, type HermesTool } from '../types';
 
 /** TODO(juriste) : liste validée par le fondateur, à relire par le juriste. */
@@ -25,8 +25,7 @@ export const proposeBlockerFlag: HermesTool = {
 
     // Contrôles côté serveur : le modèle ne peut pas déclarer un blocage sans fondement observable.
     if (reason === 'EXCEPTION_UNRESOLVED') {
-      const pending = detail.exceptionCount > 0 || detail.documents.some((d) => d.validationState === 'EXCEPTION_REVIEW');
-      if (!pending) throw new HermesToolError('INVALID_INPUT', 'Aucune exception en attente : motif refusé.');
+      if (!hasPendingException(detail)) throw new HermesToolError('INVALID_INPUT', 'Aucune exception en attente : motif refusé.');
     }
     if (reason === 'MISSING_IDENTITY') {
       const identityGap =
