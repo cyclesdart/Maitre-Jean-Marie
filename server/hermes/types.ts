@@ -3,7 +3,9 @@
 // transmission status or validate a sale proof; those stay behind
 // canTransitionTransmissionStatus and validateSaleProofInput, driven by a human.
 
-export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION';
+import type { CaseTypeCode } from '../../src/shared/types';
+
+export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION' | 'BLOCKER_FLAG';
 
 export type HermesActionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
 
@@ -12,6 +14,7 @@ export const HERMES_ACTION_TYPES: readonly HermesActionType[] = [
   'CHECKLIST_REVIEW',
   'DOCUMENT_FLAG',
   'READY_FOR_INSTRUCTION',
+  'BLOCKER_FLAG',
 ];
 
 const ALLOWED_TRANSITIONS: Record<HermesActionStatus, readonly HermesActionStatus[]> = {
@@ -74,9 +77,17 @@ export interface HermesToolSpec {
   description: string;
 }
 
+export interface HermesStepInput {
+  transcript: HermesMessage[];
+  tools: HermesToolSpec[];
+  stepIndex: number;
+  /** Type du dossier : sélectionne le bloc de consignes du domaine. */
+  caseType?: CaseTypeCode;
+}
+
 export interface HermesModel {
   readonly name: string;
-  step(input: { transcript: HermesMessage[]; tools: HermesToolSpec[]; stepIndex: number }): Promise<HermesModelResponse>;
+  step(input: HermesStepInput): Promise<HermesModelResponse>;
 }
 
 export type HermesRunStatus = 'completed' | 'stopped_injection' | 'disabled' | 'locked' | 'failed' | 'case_not_found';

@@ -9,6 +9,11 @@ export const TOOL_PARAMETERS: Record<string, Record<string, unknown>> = {
   propose_reminder: {
     type: 'object',
     properties: {
+      template: {
+        type: 'string',
+        enum: ['MISSING_DOCS', 'REJECTED_DOC'],
+        description: 'MISSING_DOCS (défaut) : pièces manquantes ou refusées. REJECTED_DOC : pièces refusées seulement.',
+      },
       requirementCodes: { type: 'array', items: { type: 'string' }, description: 'Codes des pièces manquantes (list_missing_documents).' },
     },
     required: ['requirementCodes'],
@@ -23,6 +28,21 @@ export const TOOL_PARAMETERS: Record<string, Record<string, unknown>> = {
       },
     },
     required: ['findings'],
+    additionalProperties: false,
+  },
+  get_requirement_details: {
+    type: 'object',
+    properties: { codes: { type: 'array', items: { type: 'string' }, description: 'Filtre optionnel par codes de pièces.' } },
+    additionalProperties: false,
+  },
+  get_case_timeline: EMPTY,
+  propose_blocker_flag: {
+    type: 'object',
+    properties: {
+      reason: { type: 'string', enum: ['HEIR_UNREACHABLE', 'CONFLICTING_DOCS', 'EXCEPTION_UNRESOLVED', 'MISSING_IDENTITY'] },
+      ref: { type: 'string', description: 'Dn (pièce) ou Pn (personne), obtenus via get_requirement_details / get_case_snapshot.' },
+    },
+    required: ['reason'],
     additionalProperties: false,
   },
   propose_document_flag: {

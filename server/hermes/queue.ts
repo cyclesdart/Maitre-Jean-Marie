@@ -160,6 +160,15 @@ export async function proposeAction(input: ProposeInput, client?: DbClient): Pro
       if (rejected) return { id: null, created: false, reason: 'RECENTLY_REJECTED' as const };
     }
 
+    // Blocage : une seule proposition ouverte par motif et par référence.
+    if (input.actionType === 'BLOCKER_FLAG') {
+      const open = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = 'BLOCKER_FLAG' AND status IN ('PROPOSED', 'APPROVED') AND payload_json = ? LIMIT 1`,
+        [input.caseId, JSON.stringify(input.payload)]
+      );
+      if (open) return { id: null, created: false, reason: 'OPEN_PROPOSAL_EXISTS' as const };
+    }
+
     const id = `hact-${crypto.randomUUID().slice(0, 12)}`;
     const res = await tx.execute(
       `INSERT INTO hermes_actions (id, case_id, action_type, payload_json, status, idempotency_key, proposed_by, proposed_at, model, prompt_tokens, output_tokens)
@@ -297,9 +306,15 @@ async function buildReminderText(tx: DbClient, action: HermesAction): Promise<st
     'SELECT code, title, status FROM document_requirements WHERE case_id = ?',
     [action.caseId]
   );
-  const stillMissing = rows.filter((r) => codes.includes(r.code) && (r.status === 'MISSING' || r.status === 'REJECTED'));
+  const rejectedOnly = action.payload.template === 'REJECTED_DOC';
+  const stillMissing = rows.filter(
+    (r) => codes.includes(r.code) && (rejectedOnly ? r.status === 'REJECTED' : r.status === 'MISSING' || r.status === 'REJECTED')
+  );
   if (stillMissing.length === 0) return null;
   const titles = stillMissing.map((r) => r.title).join(', ');
+  if (rejectedOnly) {
+    return `Rappel : ${stillMissing.length} document(s) ont été refusés et doivent être de nouveau transmis : ${titles}.`;
+  }
   return `Rappel : il manque encore ${stillMissing.length} document(s) pour finaliser votre dossier : ${titles}.`;
 }
 

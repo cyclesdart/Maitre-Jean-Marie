@@ -1,4 +1,4 @@
-import type { HermesMessage, HermesModel, HermesModelResponse, HermesToolSpec } from '../types';
+import type { HermesModel, HermesModelResponse, HermesStepInput } from '../types';
 import { LlmAllProvidersFailedError, LlmProviderError } from './errors';
 import { chatCompletion, type FetchLike } from './openaiCompatClient';
 import { buildMessages, buildTools, parseToolCalls } from './promptAdapter';
@@ -38,8 +38,8 @@ export class FallbackHermesModel implements HermesModel {
     this.log = options.log ?? ((line) => console.warn(line));
   }
 
-  async step(input: { transcript: HermesMessage[]; tools: HermesToolSpec[]; stepIndex: number }): Promise<HermesModelResponse> {
-    const messages = buildMessages(input.transcript);
+  async step(input: HermesStepInput): Promise<HermesModelResponse> {
+    const messages = buildMessages(input.transcript, input.caseType);
     const tools = buildTools(input.tools);
     const allowed = new Set(input.tools.map((t) => t.name));
 

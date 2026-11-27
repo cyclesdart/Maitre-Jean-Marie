@@ -1,64 +1,26 @@
-import type { CaseDetail } from '../../src/shared/types';
 import { evaluateTransmissionReadiness } from '../../src/shared/workflow';
+import type { CaseTypeCode } from '../../src/shared/types';
 import { getCaseDetail } from '../repository';
 import { writeAuditLog } from '../security';
 import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES } from './policy';
 import { proposeAction } from './queue';
-import type { HermesToolCall, HermesToolSpec, HermesUsage } from './types';
+import { asStringArray, documentRefs, missingRequirements } from './skills/common';
+import { skillToolsFor, SUCCESSION_TOOLS } from './skills';
+import { HermesToolError, type HermesTool, type HermesToolContext, type HermesToolResult } from './skills/types';
+import type { HermesToolCall, HermesToolSpec } from './types';
 
 /**
  * Tool registry. Only two kinds of tools exist: read (returns pseudonymised data) and propose
  * (writes a PROPOSED row). No tool takes a transmission status or a sale proof: they do not
  * exist here, which is the structural guarantee of the "no automated legal decision" rule.
+ * Generic tools live here; domain tools live in ./skills and are exposed per case type.
  */
 
-export class HermesToolError extends Error {
-  constructor(
-    public readonly code: 'UNKNOWN_TOOL' | 'INVALID_INPUT' | 'CASE_SCOPE_VIOLATION' | 'CASE_NOT_FOUND',
-    message: string
-  ) {
-    super(message);
-    this.name = 'HermesToolError';
-  }
-}
-
-export interface HermesToolContext {
-  /** The single case this run may touch. Any other caseId is refused. */
-  caseId: string;
-  modelName: string;
-  usage?: HermesUsage;
-}
-
-export interface HermesToolResult {
-  /** JSON string given back to the model, always treated as untrusted data. */
-  output: string;
-  /** Free-text fragments derived from user content, scanned for prompt injection by the loop. */
-  untrustedTexts: string[];
-}
-
-interface HermesTool extends HermesToolSpec {
-  run(ctx: HermesToolContext, input: Record<string, unknown>, detail: CaseDetail): Promise<HermesToolResult>;
-}
+export { HermesToolError };
+export type { HermesToolContext, HermesToolResult };
 
 const CHECKLIST_FINDINGS = ['MISSING_REQUIRED', 'EXCEPTION_PENDING', 'LOW_COMPLETENESS', 'CASE_BLOCKED'] as const;
 const DOCUMENT_FLAG_REASONS = ['SUSPECT_TYPE', 'UNREADABLE', 'MISMATCH'] as const;
-
-function missingRequirements(detail: CaseDetail) {
-  return detail.requirements.filter((r) => r.required && (r.status === 'MISSING' || r.status === 'REJECTED'));
-}
-
-function documentRefs(detail: CaseDetail): Map<string, string> {
-  const map = new Map<string, string>();
-  detail.documents.forEach((d, i) => map.set(`D${i + 1}`, d.id));
-  return map;
-}
-
-function asStringArray(value: unknown, field: string): string[] {
-  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
-    throw new HermesToolError('INVALID_INPUT', `${field} doit être une liste de chaînes.`);
-  }
-  return value as string[];
-}
 
 const TOOLS: HermesTool[] = [
   {
@@ -212,19 +174,26 @@ const TOOLS: HermesTool[] = [
 ];
 
 // Fail at load time if someone adds a forbidden capability.
-for (const t of TOOLS) {
+for (const t of [...TOOLS, ...SUCCESSION_TOOLS]) {
   if ((HERMES_FORBIDDEN_TOOL_NAMES as readonly string[]).includes(t.name)) {
     throw new Error(`Hermes : outil interdit dans le registre : ${t.name}`);
   }
 }
 
-export function listHermesTools(): HermesToolSpec[] {
-  return TOOLS.map(({ name, kind, description }) => ({ name, kind, description }));
+/** Outils génériques + outils de domaine du type de dossier. Un outil de domaine remplace le générique de même nom. */
+function toolsFor(caseType: CaseTypeCode | undefined): HermesTool[] {
+  const skills = skillToolsFor(caseType);
+  const overridden = new Set(skills.map((t) => t.name));
+  return [...TOOLS.filter((t) => !overridden.has(t.name)), ...skills];
+}
+
+export function listHermesTools(caseType?: CaseTypeCode): HermesToolSpec[] {
+  return toolsFor(caseType).map(({ name, kind, description }) => ({ name, kind, description }));
 }
 
 export async function runHermesTool(ctx: HermesToolContext, call: HermesToolCall): Promise<HermesToolResult> {
-  const tool = TOOLS.find((t) => t.name === call.name);
-  if (!tool) throw new HermesToolError('UNKNOWN_TOOL', `Outil inconnu : ${call.name}`);
+  const known = [...TOOLS, ...SUCCESSION_TOOLS].some((t) => t.name === call.name);
+  if (!known) throw new HermesToolError('UNKNOWN_TOOL', `Outil inconnu : ${call.name}`);
 
   const requestedCase = call.input?.caseId;
   if (requestedCase !== undefined && requestedCase !== ctx.caseId) {
@@ -241,6 +210,10 @@ export async function runHermesTool(ctx: HermesToolContext, call: HermesToolCall
 
   const detail = await getCaseDetail(ctx.caseId);
   if (!detail) throw new HermesToolError('CASE_NOT_FOUND', 'Dossier introuvable.');
+
+  // Un outil de domaine n'est appelable que sur un dossier du type correspondant.
+  const tool = toolsFor(detail.caseType).find((t) => t.name === call.name);
+  if (!tool) throw new HermesToolError('UNKNOWN_TOOL', `Outil inconnu : ${call.name}`);
 
   const result = await tool.run(ctx, call.input ?? {}, detail);
   await writeAuditLog({
