@@ -1,4 +1,6 @@
 import type { HermesMessage, HermesToolCall, HermesToolSpec } from '../types';
+import type { CaseTypeCode } from '../../../src/shared/types';
+import { INSTRUCTIONS_BY_CASE_TYPE } from '../skills';
 import { Pseudonymizer } from './pseudonymize';
 import { parametersFor } from './toolSchemas';
 
@@ -24,9 +26,10 @@ const INSTRUCTIONS =
   'Quand tu as terminé, réponds sans appeler aucun outil.';
 
 /** Un message système + les résultats d'outils pseudonymisés, sous forme de messages utilisateur balisés. */
-export function buildMessages(transcript: HermesMessage[]): ChatMessage[] {
+export function buildMessages(transcript: HermesMessage[], caseType?: CaseTypeCode): ChatMessage[] {
   const pseudo = new Pseudonymizer();
-  const messages: ChatMessage[] = [{ role: 'system', content: INSTRUCTIONS }];
+  const domain = caseType ? INSTRUCTIONS_BY_CASE_TYPE[caseType] : undefined;
+  const messages: ChatMessage[] = [{ role: 'system', content: domain ? `${INSTRUCTIONS}\n${domain}` : INSTRUCTIONS }];
   messages.push({ role: 'user', content: 'Analyse le dossier de la session et propose les actions utiles, ou conclus sans rien proposer.' });
   for (const m of transcript) {
     if (m.role !== 'tool_result') continue;

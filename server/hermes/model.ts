@@ -1,5 +1,5 @@
 import { FallbackHermesModel } from './llm/fallbackModel';
-import type { HermesMessage, HermesModel, HermesModelResponse, HermesToolSpec } from './types';
+import type { HermesStepInput, HermesMessage, HermesModel, HermesModelResponse, HermesToolSpec } from './types';
 
 /**
  * Step 1: no external model. FakeHermesModel replays a fixed script of tool calls.
@@ -14,7 +14,7 @@ export type HermesScript = (input: {
 export class FakeHermesModel implements HermesModel {
   readonly name = 'fake-hermes-v1';
   constructor(private readonly script: HermesScript = defaultScript) {}
-  async step(input: { transcript: HermesMessage[]; tools: HermesToolSpec[]; stepIndex: number }): Promise<HermesModelResponse> {
+  async step(input: HermesStepInput): Promise<HermesModelResponse> {
     return this.script(input);
   }
 }

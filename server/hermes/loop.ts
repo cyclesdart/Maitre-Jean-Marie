@@ -1,3 +1,4 @@
+import type { CaseTypeCode } from '../../src/shared/types';
 import { detectPromptInjection, sanitizeDocumentForPrompt } from '../../src/shared/workflow';
 import { getDb } from '../db';
 import { writeAuditLog } from '../security';
@@ -21,7 +22,7 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
 
   if (!(await isHermesEnabled())) return { ...result, status: 'disabled', reason: 'HERMES_ENABLED absent ou kill switch actif.' };
 
-  const exists = await getDb().queryOne<{ id: string }>('SELECT id FROM cases WHERE id = ?', [caseId]);
+  const exists = await getDb().queryOne<{ id: string; case_type: string }>('SELECT id, case_type FROM cases WHERE id = ?', [caseId]);
   if (!exists) return { ...result, status: 'case_not_found' };
 
   const model = params.model ?? getHermesModel();
@@ -30,14 +31,15 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
 
   const limits = getHermesLimits();
   const transcript: HermesMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
-  const tools = listHermesTools();
+  const caseType = exists.case_type as CaseTypeCode;
+  const tools = listHermesTools(caseType);
 
   try {
     for (let stepIndex = 0; stepIndex < limits.maxSteps; stepIndex++) {
       // Kill switch is re-read every step: flipping it stops the run before the next model call.
       if (!(await isHermesEnabled())) return { ...result, status: 'disabled', reason: 'Arrêt demandé en cours d’exécution.' };
 
-      const response = await model.step({ transcript, tools, stepIndex });
+      const response = await model.step({ transcript, tools, stepIndex, caseType });
       result.steps = stepIndex + 1;
       const calls = (response.toolCalls ?? []).slice(0, limits.maxToolCallsPerStep);
       if (response.done || calls.length === 0) break;

@@ -336,17 +336,17 @@ test('4, 5 & 6. Test DB isolation guard, migrations up->down->up, PG placeholder
   const migDb = createDbAdapter({ dialect: 'sqlite', sqlitePath: migDbPath });
   try {
     const up1 = await runMigrationsUp(migDb);
-    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013']);
+    assert.deepEqual(up1.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014']);
 
     const upAgain = await runMigrationsUp(migDb);
     assert.deepEqual(upAgain.applied, []);
-    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013']);
+    assert.deepEqual(upAgain.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014']);
 
     const down = await rollbackLastMigration(migDb);
-    assert.equal(down.rolledBack, '013');
+    assert.equal(down.rolledBack, '014');
 
     const up2 = await runMigrationsUp(migDb);
-    assert.deepEqual(up2.applied, ['013']);
+    assert.deepEqual(up2.applied, ['014']);
 
     const indexes = await migDb.queryAll<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
@@ -1065,7 +1065,7 @@ test('20. Migration advisory lock uses single dedicated session, blocks :6543 tr
     await runMigrationsUp(readyDb);
     const check = await verifyDatabaseSchemaReady(readyDb);
     assert.equal(check.ready, true);
-    assert.equal(check.appliedCount, 13);
+    assert.equal(check.appliedCount, 14);
   } finally {
     await readyDb.close();
   }

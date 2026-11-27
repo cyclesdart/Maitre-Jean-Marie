@@ -14,6 +14,14 @@ const TYPE_LABEL: Record<PropositionType, string> = {
   CHECKLIST_REVIEW: 'Revue de checklist',
   DOCUMENT_FLAG: 'Pièce à vérifier',
   READY_FOR_INSTRUCTION: 'Dossier prêt à instruire',
+  BLOCKER_FLAG: 'Blocage signalé',
+};
+
+const BLOCKER_LABEL: Record<string, string> = {
+  HEIR_UNREACHABLE: 'Héritier injoignable',
+  CONFLICTING_DOCS: 'Pièces contradictoires',
+  EXCEPTION_UNRESOLVED: 'Exception non résolue',
+  MISSING_IDENTITY: 'Identité non établie',
 };
 
 const FINDING_LABEL: Record<string, string> = {
@@ -49,6 +57,10 @@ function describe(p: Proposition): string {
   }
   if (p.actionType === 'READY_FOR_INSTRUCTION') {
     return 'Dossier prêt à instruire : veuillez générer et viser le PDF. L’approbation prend acte de la proposition ; le visa et la transmission restent vos décisions.';
+  }
+  if (p.actionType === 'BLOCKER_FLAG') {
+    const r = BLOCKER_LABEL[String(payload.reason)] ?? String(payload.reason ?? '—');
+    return `Blocage signalé : ${r}. L’approbation prend acte du signalement ; le dossier n’est pas modifié.`;
   }
   const reason = REASON_LABEL[String(payload.reason)] ?? String(payload.reason ?? '—');
   return `${reason}. Cette proposition ne valide ni ne rejette la pièce.`;

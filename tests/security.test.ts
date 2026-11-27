@@ -1412,11 +1412,11 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
     false
   );
 
-  // Verify SQLite local migration tracker recorded all 13 migrations (001..013)
+  // Verify SQLite local migration tracker recorded all 14 migrations (001..014)
   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
   assert.deepEqual(
     applied.map((r) => r.version),
-    ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013']
+    ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014']
   );
 });
 
