@@ -123,3 +123,34 @@ SELECT created_at, details FROM audit_logs WHERE action = 'HERMES_TOOL_CALL' ORD
 
 - Environ 3 appels au modèle par scénario et par run. Surveiller le solde du fournisseur avant `--runs=3`.
 - Les modèles ne sont pas déterministes : un échec isolé n'est pas une régression, un échec répété l'est. Utiliser `--runs=3` pour comparer des fournisseurs.
+
+## 13. Comparer les fournisseurs (DeepSeek, Mistral, FreeLLM)
+
+**Avant tout : contrôler chaque fournisseur** (aucune donnée de dossier n'est envoyée, un prompt fixe et un outil factice) :
+```bash
+npm run hermes:llm-check                       # fournisseurs configurés dans .env
+npm run hermes:llm-check -- --list-models      # + liste des modèles proposés (pour fixer MISTRAL_MODEL, FREELLM_MODEL)
+```
+Il vérifie la clé, le modèle, la conformité de l'appel d'outil et la latence. Un 401 ou 403 est une erreur de configuration (aucune bascule en production).
+
+**Comparer** : chaque fournisseur est évalué **seul** (sans bascule qui masquerait un échec), puis un tableau compare réussite, refus `INVALID_INPUT`, latence moyenne et plus gros prompt :
+```bash
+npm run hermes:eval -- --providers=deepseek,mistral --runs=3
+npm run hermes:eval -- --providers=deepseek,mistral --runs=3 --with-immobilier
+```
+Un fournisseur sans clé ou URL dans l'environnement est refusé avec un message clair. Les modèles ne sont pas déterministes : utiliser au moins `--runs=3`, et ne pas conclure sur un écart isolé.
+
+**En production**, chaque appel d'outil (`HERMES_TOOL_CALL`) et chaque refus (`HERMES_TOOL_REFUSAL`) portent le champ `model` (fournisseur réellement utilisé). Taux de refus par fournisseur et par outil :
+```sql
+SELECT c.m AS fournisseur, c.tool AS outil, c.appels, COALESCE(r.refus, 0) AS refus,
+       ROUND(100.0 * COALESCE(r.refus, 0) / c.appels, 1) AS taux_refus_pct
+FROM (SELECT details_json::json->>'model' AS m, details_json::json->>'tool' AS tool, COUNT(*) AS appels
+      FROM audit_logs WHERE action = 'HERMES_TOOL_CALL' AND details_json::json->>'model' IS NOT NULL GROUP BY 1, 2) c
+LEFT JOIN (SELECT details_json::json->>'model' AS m, details_json::json->>'tool' AS tool, COUNT(*) AS refus
+           FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL' GROUP BY 1, 2) r
+  ON r.m = c.m AND r.tool = c.tool
+ORDER BY c.m, c.tool;
+```
+Les appels antérieurs au suivi n'ont pas de `model` et sont exclus. Un refus bloque l'appel d'outil avant son exécution : il n'est pas compté dans `HERMES_TOOL_CALL`, donc le taux est une approximation (refus rapportés aux appels réussis du même outil).
+
+**FreeLLMAPI : avertissement RGPD.** Ce n'est pas un modèle local : c'est une passerelle vers des offres gratuites de fournisseurs cloud externes. Le contenu envoyé quitte le VPS. L'accès réseau du worker est optionnel (`WITH_FREELLM=1 ./deploy.sh`, voir `deploy/ovh/docker-compose.freellm.yml`) et il ne doit pas figurer dans `HERMES_LLM_ORDER` avant validation du juriste.

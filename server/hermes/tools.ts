@@ -257,7 +257,8 @@ export async function runHermesTool(ctx: HermesToolContext, call: HermesToolCall
     action: 'HERMES_TOOL_CALL',
     resourceType: 'case',
     resourceId: ctx.caseId,
-    details: { tool: call.name, kind: tool.kind },
+    // `model` = fournisseur réellement utilisé (ex. deepseek:deepseek-chat) : permet de rapprocher appels et refus.
+    details: { tool: call.name, kind: tool.kind, model: ctx.modelName },
     critical: tool.kind === 'propose',
   });
   return result;

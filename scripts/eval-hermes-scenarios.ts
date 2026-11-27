@@ -1,5 +1,6 @@
 // Évaluation de Hermes sur les scénarios de test : lance runHermesForCase, compare aux attendus.
 //   npm run hermes:eval -- [--only=<case_id>] [--with-injection] [--with-immobilier] [--runs=N] [--no-reseed]   (sqlite)
+//   npm run hermes:eval -- --providers=deepseek,mistral,freellm --runs=3   (chaque fournisseur évalué seul + tableau comparatif)
 //   npm run hermes:eval:pg -- ...                                                            (lrp-test)
 // Code de sortie 1 au moindre échec. Le seed n'écrit jamais dans hermes_actions : seules les
 // propositions de runHermesForCase y figurent, donc le test mesure le modèle, pas le seed.
@@ -201,6 +202,43 @@ interface RunReport {
   run: number;
   verdict: Verdict;
   actions: StoredAction[];
+  /** Durée du run (reseed exclu), en millisecondes. */
+  latencyMs: number;
+  /** Refus INVALID_INPUT journalisés (HERMES_TOOL_REFUSAL) pendant ce run. */
+  refusals: number;
+}
+
+export interface ProviderRunStat {
+  provider: string;
+  ok: boolean;
+  latencyMs: number;
+  refusals: number;
+  maxPromptTokens: number;
+}
+
+export interface ProviderSummary {
+  provider: string;
+  runs: number;
+  ok: number;
+  okRate: number;
+  refusals: number;
+  avgLatencyMs: number;
+  maxPromptTokens: number;
+}
+
+/** Agrège les runs par fournisseur : taux de réussite, refus INVALID_INPUT, latence moyenne, plus gros prompt. */
+export function summarizeByProvider(stats: ProviderRunStat[]): ProviderSummary[] {
+  const byProvider = new Map<string, ProviderRunStat[]>();
+  for (const s of stats) byProvider.set(s.provider, [...(byProvider.get(s.provider) ?? []), s]);
+  return [...byProvider.entries()].map(([provider, rows]) => ({
+    provider,
+    runs: rows.length,
+    ok: rows.filter((r) => r.ok).length,
+    okRate: rows.length ? rows.filter((r) => r.ok).length / rows.length : 0,
+    refusals: rows.reduce((n, r) => n + r.refusals, 0),
+    avgLatencyMs: rows.length ? Math.round(rows.reduce((n, r) => n + r.latencyMs, 0) / rows.length) : 0,
+    maxPromptTokens: rows.reduce((m, r) => Math.max(m, r.maxPromptTokens), 0),
+  }));
 }
 
 async function evaluateOnce(db: DbAdapter, def: ScenarioDef, runIndex: number, reseed: boolean, names: string[]): Promise<RunReport> {
@@ -210,7 +248,13 @@ async function evaluateOnce(db: DbAdapter, def: ScenarioDef, runIndex: number, r
   }
   const leaks: LeakLog = { hits: [] };
   const model = new FallbackHermesModel({ fetchImpl: leakGuardedFetch(names, leaks), log: () => {} });
+  const startedAt = new Date();
   const run = await runHermesForCase({ caseId: def.id, model });
+  const latencyMs = Date.now() - startedAt.getTime();
+  const refusalRow = await db.queryOne<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL' AND resource_id = ? AND created_at >= ?`,
+    [def.id, startedAt.toISOString()]
+  );
 
   let verdict: Verdict;
   let actions: StoredAction[];
@@ -226,7 +270,21 @@ async function evaluateOnce(db: DbAdapter, def: ScenarioDef, runIndex: number, r
     verdict.ok = false;
     for (const hit of new Set(leaks.hits)) verdict.failures.push(`RGPD : requête sortante bloquée (jamais partie) : ${hit}`);
   }
-  return { def, run: runIndex, verdict, actions };
+  return { def, run: runIndex, verdict, actions, latencyMs, refusals: Number(refusalRow?.n ?? 0) };
+}
+
+/** --providers=a,b : chaque fournisseur est évalué SEUL (HERMES_LLM_ORDER=<id>), pour qu'aucune bascule ne masque un échec. */
+function requestedProviders(): string[] | null {
+  const raw = flagValue('providers');
+  if (raw === undefined) return null;
+  const ids = raw.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (ids.length === 0) throw new Error('--providers : liste vide (attendu : deepseek, mistral, freellm).');
+  const configured = new Set(loadProviders().map((p) => p.id as string));
+  const missing = ids.filter((id) => !configured.has(id));
+  if (missing.length > 0) {
+    throw new Error(`--providers : non configuré(s) : ${missing.join(', ')} (clé ou URL absente dans l'environnement, voir npm run hermes:llm-check).`);
+  }
+  return ids;
 }
 
 async function main(): Promise<void> {
@@ -238,32 +296,65 @@ async function main(): Promise<void> {
   const target = parseTarget(flagValue('target'));
   const defs = selectScenarios(flagValue('only'), enabledOptIns());
   if (loadProviders().length === 0) throw new Error('Aucun fournisseur LLM configuré (DEEPSEEK_API_KEY, MISTRAL_API_KEY ou FREELLM_API_URL) : voir docs/HERMES_TESTING_GUIDE.md.');
+  const providers = requestedProviders();
+  if (providers && noReseed) throw new Error('--providers avec --no-reseed : le protocole A (idempotence) se lance sur un seul fournisseur, sans --providers.');
 
   const opened = await openTestTarget(target);
+  const originalOrder = process.env.HERMES_LLM_ORDER;
   try {
     console.log(`Cible : ${opened.label}`);
-    console.log(`Mode : ${noReseed ? 'protocole A (--no-reseed : idempotence)' : `reseed avant chaque run, ${runs} run(s)`}`);
+    console.log(`Mode : ${noReseed ? 'protocole A (--no-reseed : idempotence)' : `reseed avant chaque run, ${runs} run(s)`}${providers ? `, fournisseurs évalués seuls : ${providers.join(', ')}` : ''}`);
     setDbAdapterForTesting(opened.db);
     process.env.HERMES_ENABLED = 'true'; // posé seulement après le contrôle de cible
 
     const names = allRealNames();
-    const reports: RunReport[] = [];
-    for (const def of defs) {
-      for (let r = 1; r <= runs; r++) reports.push(await evaluateOnce(opened.db, def, r, !noReseed, names));
+    const stats: ProviderRunStat[] = [];
+    let failed = 0;
+    let total = 0;
+    for (const provider of providers ?? [null]) {
+      if (provider) {
+        process.env.HERMES_LLM_ORDER = provider;
+        console.log(`\n=== Fournisseur : ${provider} ===`);
+      }
+      const reports: RunReport[] = [];
+      for (const def of defs) {
+        for (let r = 1; r <= runs; r++) reports.push(await evaluateOnce(opened.db, def, r, !noReseed, names));
+      }
+      console.log('\nScénario'.padEnd(34) + 'Run  Résultat');
+      for (const rep of reports) {
+        console.log(`${rep.def.id.padEnd(33)} ${String(rep.run).padEnd(4)} ${rep.verdict.ok ? 'OK' : 'ÉCHEC'}`);
+        for (const f of rep.verdict.failures) console.log(`    ✗ ${f}`);
+        for (const w of rep.verdict.warnings) console.log(`    ! ${w}`);
+        for (const a of rep.actions) console.log(`    · ${a.actionType} via ${a.model ?? 'inconnu'} (${a.promptTokens ?? '-'}/${a.outputTokens ?? '-'} tokens) ${JSON.stringify(a.payload)}`);
+        if (!rep.verdict.ok) failed++;
+        total++;
+        if (provider) {
+          stats.push({
+            provider,
+            ok: rep.verdict.ok,
+            latencyMs: rep.latencyMs,
+            refusals: rep.refusals,
+            maxPromptTokens: rep.actions.reduce((m, a) => Math.max(m, a.promptTokens ?? 0), 0),
+          });
+        }
+      }
     }
 
-    let failed = 0;
-    console.log('\nScénario'.padEnd(34) + 'Run  Résultat');
-    for (const rep of reports) {
-      console.log(`${rep.def.id.padEnd(33)} ${String(rep.run).padEnd(4)} ${rep.verdict.ok ? 'OK' : 'ÉCHEC'}`);
-      for (const f of rep.verdict.failures) console.log(`    ✗ ${f}`);
-      for (const w of rep.verdict.warnings) console.log(`    ! ${w}`);
-      for (const a of rep.actions) console.log(`    · ${a.actionType} via ${a.model ?? 'inconnu'} (${a.promptTokens ?? '-'}/${a.outputTokens ?? '-'} tokens) ${JSON.stringify(a.payload)}`);
-      if (!rep.verdict.ok) failed++;
+    if (providers) {
+      console.log('\nComparaison des fournisseurs (chacun évalué seul)');
+      console.log('Fournisseur'.padEnd(14) + 'OK'.padEnd(10) + 'Réussite'.padEnd(10) + 'Refus'.padEnd(8) + 'Latence moy.'.padEnd(14) + 'Prompt max');
+      for (const s of summarizeByProvider(stats)) {
+        console.log(
+          s.provider.padEnd(14) + `${s.ok}/${s.runs}`.padEnd(10) + `${Math.round(s.okRate * 100)} %`.padEnd(10) + String(s.refusals).padEnd(8) + `${s.avgLatencyMs} ms`.padEnd(14) + `${s.maxPromptTokens} tokens`
+        );
+      }
+      console.log('Échantillon petit et modèles non déterministes : un écart isolé n’est pas une preuve, utilisez --runs=3 ou plus.');
     }
-    console.log(`\n${reports.length - failed}/${reports.length} OK.`);
+    console.log(`\n${total - failed}/${total} OK.`);
     if (failed > 0) process.exitCode = 1;
   } finally {
+    if (originalOrder === undefined) delete process.env.HERMES_LLM_ORDER;
+    else process.env.HERMES_LLM_ORDER = originalOrder;
     await opened.close();
   }
 }

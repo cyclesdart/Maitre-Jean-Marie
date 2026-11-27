@@ -3,6 +3,7 @@
 #   ./deploy.sh            construit et (re)démarre le worker
 #   ./deploy.sh --status   état et dernières lignes de journal
 #   ./deploy.sh --stop     arrête le worker
+#   WITH_FREELLM=1 ./deploy.sh   idem, avec accès au réseau de FreeLLMAPI (optionnel)
 # Les migrations ne se lancent PAS d'ici (voir le guide) : le worker ne modifie pas le schéma.
 # Aucun secret n'est affiché.
 set -euo pipefail
@@ -10,6 +11,8 @@ cd "$(dirname "$0")"
 
 ENV_FILE=".env.production"
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker-compose.yml)
+# Optionnel : WITH_FREELLM=1 rattache le worker au réseau de FreeLLMAPI (voir docker-compose.freellm.yml).
+if [ "${WITH_FREELLM:-}" = "1" ]; then COMPOSE+=(-f docker-compose.freellm.yml); fi
 
 die() { echo "ERREUR : $*" >&2; exit 1; }
 
