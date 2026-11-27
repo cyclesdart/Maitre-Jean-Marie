@@ -171,3 +171,49 @@ test('boucle : UNKNOWN_TOOL et CASE_SCOPE_VIOLATION restent fatals (aucun retour
   assert.match(scope.reason ?? '', /^CASE_SCOPE_VIOLATION/);
   assert.equal(scope.steps, 1);
 });
+
+// --- Journalisation des refus INVALID_INPUT (audit_logs) ---
+
+async function refusalRows(caseId: string) {
+  const rows = await getDb().queryAll<{ actor_role: string; resource_type: string; details_json: string }>(
+    `SELECT actor_role, resource_type, details_json FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL' AND resource_id = ? ORDER BY created_at ASC, id ASC`,
+    [caseId]
+  );
+  return rows.map((r) => ({ ...r, details: JSON.parse(r.details_json) as { tool: string; model: string; message: string; attempt: number; limitReached: boolean } }));
+}
+
+test('journal : un refus INVALID_INPUT écrit HERMES_TOOL_REFUSAL (outil, message, fournisseur, tentative)', async () => {
+  await getDb().execute(`DELETE FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL'`);
+  const before = await fingerprint();
+  const r = await runHermesForCase({
+    caseId: 'case-gp-001',
+    model: new FakeHermesModel(({ stepIndex }) => (stepIndex === 0 ? { toolCalls: [INVALID], model: 'deepseek:deepseek-chat' } : { done: true })),
+  });
+  assert.equal(r.status, 'completed');
+  const rows = await refusalRows('case-gp-001');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].actor_role, 'hermes');
+  assert.equal(rows[0].resource_type, 'case');
+  assert.equal(rows[0].details.tool, 'propose_checklist_review');
+  assert.equal(rows[0].details.model, 'deepseek:deepseek-chat');
+  assert.match(rows[0].details.message, /EXCEPTION_PENDING refusé : aucune exception en attente/);
+  assert.equal(rows[0].details.attempt, 1);
+  assert.equal(rows[0].details.limitReached, false);
+  // Le refus n'écrit que dans audit_logs : aucune autre table ne change.
+  assert.deepEqual(changed(before, await fingerprint()), []);
+});
+
+test('journal : chaque refus est tracé, y compris celui qui atteint le plafond ; les erreurs fatales ne le sont pas', async () => {
+  await getDb().execute(`DELETE FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL'`);
+  const r = await run(() => ({ toolCalls: [INVALID] }));
+  assert.equal(r.status, 'failed');
+  const rows = await refusalRows('case-gp-001');
+  assert.deepEqual(rows.map((x) => x.details.attempt), [1, 2, 3, 4]);
+  assert.deepEqual(rows.map((x) => x.details.limitReached), [false, false, false, true]);
+  assert.ok(rows.every((x) => x.details.model === 'fake-hermes-v1'), 'sans modèle précisé, le nom du modèle du run');
+
+  await getDb().execute(`DELETE FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL'`);
+  await run(() => ({ toolCalls: [{ name: 'nope', input: {} }] }));
+  await run(() => ({ toolCalls: [{ name: 'get_case_snapshot', input: { caseId: 'case-mq-002' } }] }));
+  assert.equal((await refusalRows('case-gp-001')).length, 0, 'UNKNOWN_TOOL et CASE_SCOPE_VIOLATION ne sont pas des refus INVALID_INPUT');
+});

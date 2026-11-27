@@ -54,6 +54,25 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
           // UNKNOWN_TOOL et CASE_SCOPE_VIOLATION restent fatals (ils sortent par le catch du run).
           if (err instanceof HermesToolError && err.code === 'INVALID_INPUT') {
             invalidInputCount += 1;
+            // Trace chaque refus (y compris celui qui atteint le plafond) pour comparer la fiabilité des
+            // fournisseurs : `model` = fournisseur réellement utilisé (ex. deepseek:deepseek-chat). Le message
+            // est produit par le serveur (références et listes fermées), jamais une donnée du dossier.
+            // Non critique : un échec d'écriture du journal ne doit pas interrompre le run.
+            await writeAuditLog({
+              actorUserId: null,
+              actorRole: HERMES_ACTOR_ROLE,
+              action: 'HERMES_TOOL_REFUSAL',
+              resourceType: 'case',
+              resourceId: caseId,
+              details: {
+                tool: call.name,
+                model: response.model ?? model.name,
+                message: err.message.slice(0, 300),
+                attempt: invalidInputCount,
+                limitReached: invalidInputCount > INVALID_INPUT_MAX_ATTEMPTS,
+              },
+              critical: false,
+            });
             if (invalidInputCount > INVALID_INPUT_MAX_ATTEMPTS) {
               return {
                 ...result,
