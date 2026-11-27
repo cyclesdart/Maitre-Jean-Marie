@@ -1,0 +1,20 @@
+# Surcharge OPTIONNELLE : rattache le worker au réseau Docker de FreeLLMAPI, pour que
+# FREELLM_API_URL="http://freellmapi:3001/v1" soit résolu depuis le conteneur Hermes.
+# Sans cette surcharge, le worker (réseau lrp-hermes_default) ne voit pas le service freellmapi
+# (réseau freellmapi_default) : le troisième fournisseur échouerait par « erreur réseau ».
+#
+# Usage : WITH_FREELLM=1 ./deploy.sh   (le réseau freellmapi_default doit exister : pile ~/freellmapi démarrée)
+#
+# AVERTISSEMENT (juriste) : FreeLLMAPI n'est pas un modèle local. C'est une passerelle vers des offres
+# gratuites de fournisseurs cloud externes ; le contenu envoyé quitte le VPS. Ne pas l'activer en
+# production (HERMES_LLM_ORDER) avant validation.
+services:
+  hermes:
+    networks:
+      - default
+      - freellmapi
+
+networks:
+  freellmapi:
+    external: true
+    name: freellmapi_default
