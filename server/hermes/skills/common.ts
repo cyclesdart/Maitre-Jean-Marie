@@ -32,3 +32,11 @@ export function asEnum<T extends string>(value: unknown, allowed: readonly T[], 
   }
   return value as T;
 }
+
+/**
+ * Une exception documentaire est-elle en attente ? Prédicat unique, partagé par
+ * propose_blocker_flag (EXCEPTION_UNRESOLVED) et propose_checklist_review (EXCEPTION_PENDING).
+ */
+export function hasPendingException(detail: CaseDetail): boolean {
+  return detail.exceptionCount > 0 || detail.documents.some((d) => d.validationState === 'EXCEPTION_REVIEW');
+}

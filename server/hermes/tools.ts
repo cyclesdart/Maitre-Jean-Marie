@@ -1,10 +1,10 @@
-import { evaluateTransmissionReadiness } from '../../src/shared/workflow';
-import type { CaseTypeCode } from '../../src/shared/types';
+import { calculateCompletenessScore, evaluateTransmissionReadiness } from '../../src/shared/workflow';
+import type { CaseDetail, CaseTypeCode } from '../../src/shared/types';
 import { getCaseDetail } from '../repository';
 import { writeAuditLog } from '../security';
-import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES } from './policy';
+import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES, LOW_COMPLETENESS_THRESHOLD } from './policy';
 import { proposeAction } from './queue';
-import { asStringArray, documentRefs, missingRequirements } from './skills/common';
+import { asStringArray, documentRefs, hasPendingException, missingRequirements } from './skills/common';
 import { skillToolsFor, SUCCESSION_TOOLS } from './skills';
 import { HermesToolError, type HermesTool, type HermesToolContext, type HermesToolResult } from './skills/types';
 import type { HermesToolCall, HermesToolSpec } from './types';
@@ -20,6 +20,31 @@ export { HermesToolError };
 export type { HermesToolContext, HermesToolResult };
 
 const CHECKLIST_FINDINGS = ['MISSING_REQUIRED', 'EXCEPTION_PENDING', 'LOW_COMPLETENESS', 'CASE_BLOCKED'] as const;
+type ChecklistFinding = (typeof CHECKLIST_FINDINGS)[number];
+
+/** Pour chaque constat : le fait du dossier qui l'autorise, et le message de refus sinon. */
+function checklistFindingFacts(detail: CaseDetail): Record<ChecklistFinding, { justified: boolean; refusal: string }> {
+  const score = calculateCompletenessScore(detail.requirements).score;
+  return {
+    MISSING_REQUIRED: {
+      justified: missingRequirements(detail).length > 0,
+      refusal: 'MISSING_REQUIRED refusé : aucune pièce obligatoire manquante ou refusée.',
+    },
+    EXCEPTION_PENDING: {
+      justified: hasPendingException(detail),
+      refusal: 'EXCEPTION_PENDING refusé : aucune exception en attente.',
+    },
+    CASE_BLOCKED: {
+      justified: detail.isBlocked === true,
+      refusal: 'CASE_BLOCKED refusé : le dossier n’est pas bloqué.',
+    },
+    LOW_COMPLETENESS: {
+      justified: score < LOW_COMPLETENESS_THRESHOLD,
+      refusal: `LOW_COMPLETENESS refusé : complétude ${score} % (constat réservé aux scores inférieurs à ${LOW_COMPLETENESS_THRESHOLD} %).`,
+    },
+  };
+}
+
 const DOCUMENT_FLAG_REASONS = ['SUSPECT_TYPE', 'UNREADABLE', 'MISMATCH'] as const;
 
 const TOOLS: HermesTool[] = [
@@ -133,11 +158,21 @@ const TOOLS: HermesTool[] = [
   {
     name: 'propose_checklist_review',
     kind: 'propose',
-    description: 'Propose une revue de checklist avec des constats parmi une liste fermée.',
-    async run(ctx, input) {
+    description: 'Propose une revue de checklist avec des constats parmi une liste fermée. Chaque constat est refusé si le dossier ne le justifie pas.',
+    async run(ctx, input, detail) {
       const findings = asStringArray(input.findings, 'findings');
       if (findings.length === 0 || findings.some((f) => !(CHECKLIST_FINDINGS as readonly string[]).includes(f))) {
         throw new HermesToolError('INVALID_INPUT', `findings doit être dans : ${CHECKLIST_FINDINGS.join(', ')}.`);
+      }
+      // Contrôle côté serveur : chaque constat doit être justifié par un fait du dossier (score calculé en direct).
+      const facts = checklistFindingFacts(detail);
+      const refused = [...new Set(findings)].filter((f) => !facts[f as ChecklistFinding].justified);
+      if (refused.length > 0) {
+        const justified = CHECKLIST_FINDINGS.filter((f) => facts[f].justified);
+        throw new HermesToolError(
+          'INVALID_INPUT',
+          `${refused.map((f) => facts[f as ChecklistFinding].refusal).join(' ')} Constats justifiés actuellement : ${justified.length ? justified.join(', ') : 'aucun'}.`
+        );
       }
       const result = await proposeAction({
         caseId: ctx.caseId,

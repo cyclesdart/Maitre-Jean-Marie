@@ -22,3 +22,6 @@ deploy/ovh/secrets/
 # Certificats locaux (jamais dans le dépôt)
 *.crt
 *.pem
+
+# Base locale des scénarios de test Hermes (jamais versionnée)
+.hermes-test/
