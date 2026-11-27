@@ -52,6 +52,14 @@ export function isAcceptableDueDate(value: unknown): value is string {
   return isIsoDate(value) && value >= DUE_DATE_MIN && value <= DUE_DATE_MAX;
 }
 
+/**
+ * Une date de réalisation ne peut pas être dans le futur. Tolérance d'un jour : le jour « aujourd'hui »
+ * saisi par un facilitateur en avance sur l'UTC (France, entre 00 h et 02 h) peut déjà être le lendemain en UTC.
+ */
+export function isNotInFuture(value: string, today: string = todayIso()): boolean {
+  return daysBetween(today, value) <= 1;
+}
+
 export function diagnosticState(status: DiagnosticStatus, validUntil: string | null, today: string): DiagnosticState {
   if (status === 'MISSING') return 'MISSING';
   if (status === 'REJECTED') return 'REJECTED';
@@ -80,6 +88,8 @@ export interface ConditionView {
   kind: ConditionKind;
   status: ConditionStatus;
   dueDate: string;
+  /** Date de clôture (levée ou échouée), null tant que la condition est en cours. */
+  resolvedAt: string | null;
   state: DueState;
   daysOverdue: number;
   daysUntilDue: number;
@@ -106,11 +116,15 @@ function text(v: unknown): string | null {
   return v === null || v === undefined || v === '' ? null : String(v).slice(0, 10);
 }
 
-export function conditionView(row: { id: string; kind: ConditionKind; status: ConditionStatus; due_date: string }, today: string): ConditionView {
-  const due = dueState(row.due_date, today);
-  if (row.status === 'FAILED') return { id: row.id, kind: row.kind, status: row.status, dueDate: row.due_date, state: 'FAILED', daysOverdue: 0, daysUntilDue: 0 };
-  if (row.status !== 'PENDING') return { id: row.id, kind: row.kind, status: row.status, dueDate: row.due_date, state: 'CLOSED', daysOverdue: 0, daysUntilDue: 0 };
-  return { id: row.id, kind: row.kind, status: row.status, dueDate: row.due_date, ...due };
+export function conditionView(
+  row: { id: string; kind: ConditionKind; status: ConditionStatus; due_date: string; resolved_at?: string | null },
+  today: string
+): ConditionView {
+  const base = { id: row.id, kind: row.kind, status: row.status, dueDate: row.due_date, resolvedAt: text(row.resolved_at) };
+  // Une condition clôturée (levée, renoncée ou échouée) n'est jamais « en retard » : aucune alerte de retard.
+  if (row.status === 'FAILED') return { ...base, state: 'FAILED', daysOverdue: 0, daysUntilDue: 0 };
+  if (row.status !== 'PENDING') return { ...base, state: 'CLOSED', daysOverdue: 0, daysUntilDue: 0 };
+  return { ...base, ...dueState(row.due_date, today) };
 }
 
 export function milestoneView(row: { id: string; kind: MilestoneKind; due_date: string; done_at: string | null }, today: string): MilestoneView {
@@ -126,7 +140,7 @@ export async function loadSaleTracking(db: DbClient, caseId: string, today: stri
     [caseId]
   );
   const condRows = await db.queryAll<Record<string, unknown>>(
-    'SELECT id, kind, status, due_date FROM sale_conditions WHERE case_id = ? ORDER BY due_date, id',
+    'SELECT id, kind, status, due_date, resolved_at FROM sale_conditions WHERE case_id = ? ORDER BY due_date, id',
     [caseId]
   );
   const mileRows = await db.queryAll<Record<string, unknown>>(
@@ -149,7 +163,10 @@ export async function loadSaleTracking(db: DbClient, caseId: string, today: stri
       };
     }),
     conditions: condRows.map((r) =>
-      conditionView({ id: String(r.id), kind: String(r.kind) as ConditionKind, status: String(r.status) as ConditionStatus, due_date: String(r.due_date).slice(0, 10) }, today)
+      conditionView(
+        { id: String(r.id), kind: String(r.kind) as ConditionKind, status: String(r.status) as ConditionStatus, due_date: String(r.due_date).slice(0, 10), resolved_at: text(r.resolved_at) },
+        today
+      )
     ),
     milestones: mileRows.map((r) =>
       milestoneView({ id: String(r.id), kind: String(r.kind) as MilestoneKind, due_date: String(r.due_date).slice(0, 10), done_at: text(r.done_at) }, today)

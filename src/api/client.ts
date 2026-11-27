@@ -238,6 +238,34 @@ export const api = {
       token
     ),
 
+  resolveSaleCondition: (caseId: string, conditionId: string, body: { status: 'FULFILLED' | 'FAILED'; resolvedAt: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/conditions/${encodeURIComponent(conditionId)}/resolve`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
+  updateSaleConditionDates: (caseId: string, conditionId: string, body: { dueDate?: string; resolvedAt?: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/conditions/${encodeURIComponent(conditionId)}/dates`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
+  completeSaleMilestone: (caseId: string, milestoneId: string, body: { doneAt: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones/${encodeURIComponent(milestoneId)}/complete`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
+  updateSaleMilestoneDates: (caseId: string, milestoneId: string, body: { dueDate?: string; doneAt?: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones/${encodeURIComponent(milestoneId)}/dates`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
   setDiagnosticStatus: (
     caseId: string,
     diagnosticId: string,
