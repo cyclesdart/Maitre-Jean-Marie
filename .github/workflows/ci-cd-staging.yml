@@ -6,6 +6,13 @@ on:
       - main
       - staging
       - fix/security-audit-transactional-guards
+  # Pull requests : vérification, tests unitaires et tests PostgreSQL sur la base ÉPHÉMÈRE uniquement
+  # (conteneur de service jetable, aucun secret). Les tests sur lrp-test (base distante partagée,
+  # destructive) et le déploiement restent réservés à push et workflow_dispatch : voir les `if` des jobs.
+  pull_request:
+    branches:
+      - main
+      - staging
   workflow_dispatch:
     inputs:
       run_staging_deploy:
@@ -14,9 +21,15 @@ on:
         type: boolean
         default: false
 
+# Moindre privilège : aucun job n'écrit dans le dépôt.
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-${{ github.ref }}
-  cancel-in-progress: false
+  # Sur une PR, un nouveau push annule le run obsolète. Jamais pour push ni workflow_dispatch :
+  # un run de déploiement ne doit pas être interrompu.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify-and-build:
@@ -131,6 +144,8 @@ jobs:
     name: PostgreSQL Integration Tests (lrp-test only)
     needs: verify-and-build
     runs-on: ubuntu-latest
+    # Base distante partagée et destructive (lrp-test) + secrets : jamais sur une pull request
+    # (runs concurrents sur la même base, et secrets indisponibles pour les forks).
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     steps:
       - name: Checkout repository
