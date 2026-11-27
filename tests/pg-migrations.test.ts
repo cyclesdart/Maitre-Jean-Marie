@@ -553,13 +553,14 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
       `[PG PRIVILEGE AUDIT] résumé : policies=${policies.length}, tables sensibles avec FORCE ROW LEVEL SECURITY=${forceRlsTables.length ? forceRlsTables.join(',') : 'aucune'}`
     );
 
-    // 5. Verify all 40 performance indexes exist (37 pre-existing + 1 added by migration 011 for media_editorial_history
-    //    + 2 added by migration 012: idx_hermes_actions_status_proposed, idx_hermes_actions_case;
-    //    uq_hermes_actions_idempotency is a unique index and does not match 'idx_%')
+    // 5. Verify all 43 performance indexes exist (37 pre-existing + 1 added by migration 011 for media_editorial_history
+    //    + 2 added by migration 012: idx_hermes_actions_status_proposed, idx_hermes_actions_case
+    //    + 3 added by migration 015: idx_property_diagnostics_case, idx_sale_conditions_case, idx_sale_milestones_case;
+    //    the uq_* indexes are unique indexes and do not match 'idx_%')
     const idxRows = await pgDb.queryAll<{ indexname: string }>(
       "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_%'"
     );
-    assert.equal(idxRows.length, 40, `Attendu 40 index idx_*, trouvé ${idxRows.length}`);
+    assert.equal(idxRows.length, 43, `Attendu 43 index idx_*, trouvé ${idxRows.length}`);
 
     // 6. Verify foreign key constraints & transaction rollback on error
     await assert.rejects(
