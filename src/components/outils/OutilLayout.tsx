@@ -46,7 +46,7 @@ export function OutilLayout({
               className="inline-flex items-center gap-1.5 font-medium text-[#1B2A4A] hover:text-[#D96B43] transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Catalogue des 10 micro-outils</span>
+              <span>Catalogue des micro-outils</span>
             </a>
             <span aria-hidden="true">/</span>
             <span className="truncate max-w-[240px] sm:max-w-none">{outil.shortTitle}</span>
@@ -173,7 +173,7 @@ export function OutilLayout({
               }}
               className="text-xs font-semibold text-[#1B2A4A] underline underline-offset-4 hover:text-[#D96B43] whitespace-nowrap"
             >
-              Voir les 10 outils
+              Voir tous les outils
             </a>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

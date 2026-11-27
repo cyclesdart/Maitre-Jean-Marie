@@ -39,13 +39,13 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
     },
     '/certificat/information': {
       title: 'Le Certificat de Titrement Documentaire — GTIPP',
-      desc: 'Présentation du Certificat de Titrement documentaire GTIPP : critères de complétude, traçabilité et vérification publique sans exposition de données.',
+      desc: 'Le Certificat de Titrement documentaire GTIPP est un projet en cours de définition : un document de synthèse informatif, qui ne vaut ni titre de propriété ni avis juridique.',
       eyebrow: 'Observatoire GTIPP · Traçabilité documentaire',
       heading: 'Le Certificat de Titrement documentaire',
     },
     '/tarifs-et-accompagnement': {
       title: 'Tarifs & Accompagnement — La Route du Patrimoine',
-      desc: 'Gratuité de la préparation documentaire pour les usagers particuliers et distinction avec les actes réglementés des notaires et géomètres.',
+      desc: 'Préparation documentaire sans frais à ce jour pour les usagers particuliers, et distinction avec les actes réglementés des notaires et géomètres.',
       eyebrow: 'Transparence économique',
       heading: 'Tarifs et modalités d’accompagnement',
     },
@@ -157,9 +157,9 @@ export function SecondaryPublicPage({ route, onNavigatePath, onStartDossier }: S
                 </p>
               </section>
               <section className="space-y-2">
-                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">2. Gratuité pour l’utilisateur particulier</h2>
+                <h2 className="text-lg font-display font-bold text-[#1B2A4A]">2. Accès sans frais pour l’utilisateur particulier</h2>
                 <p>
-                  L’accès aux calculateurs pédagogiques ainsi que l’ouverture et la structuration préparatoire d’un dossier familial sont 100 % gratuits pour l’usager particulier. La plateforme ne facture aucun honoraire juridique ou notarial.
+                  L’accès aux calculateurs pédagogiques ainsi que l’ouverture et la structuration préparatoire d’un dossier familial sont mis à disposition de l’usager particulier sans frais à ce jour. La plateforme ne facture aucun honoraire juridique ou notarial.
                 </p>
               </section>
               <section className="space-y-2">

@@ -60,7 +60,7 @@ export function LandingPage({
                 onClick={() => onNavigate('outils')}
                 className="inline-flex items-center gap-2 bg-white text-[#111111] border border-[#111111] px-5 py-3.5 text-sm font-semibold hover:bg-[#F3F2EE] transition-colors whitespace-nowrap shrink-0"
               >
-                <span>10 micro-outils gratuits</span>
+                <span>Micro-outils gratuits</span>
               </button>
               <button
                 type="button"
@@ -92,7 +92,7 @@ export function LandingPage({
         <div className="grid grid-cols-2 lg:grid-cols-4 border-x border-b border-[#111111] bg-white divide-y sm:divide-y-0 sm:divide-x divide-[#E5E3DC]">
           <div className="p-5">
             <p className="text-xs text-[#6B6A65]">Accès utilisateur</p>
-            <p className="mt-1 text-xl font-display font-bold tabular-nums">100 % Gratuit</p>
+            <p className="mt-1 text-xl font-display font-bold tabular-nums">Sans frais à ce jour</p>
           </div>
           <div className="p-5">
             <p className="text-xs text-[#6B6A65]">Format prioritaire</p>
