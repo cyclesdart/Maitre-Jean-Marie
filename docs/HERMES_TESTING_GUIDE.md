@@ -31,7 +31,8 @@ Tant que les mots de passe du rôle `postgres` (test) et du rôle `hermes_worker
 
 ```bash
 npm run hermes:seed                                        # sqlite, scénarios standard
-npm run hermes:seed -- --with-injection                    # + scénario opt-in
+npm run hermes:seed -- --with-injection                    # + scénario d'injection (opt-in)
+npm run hermes:seed -- --with-immobilier                   # + scénarios de vente (opt-in)
 npm run hermes:seed -- --only=case-hermes-test-ready       # un seul scénario
 npm run hermes:seed:pg                                     # lrp-test
 ```
@@ -57,6 +58,8 @@ Par défaut, chaque scénario est resemé avant le run. Le code de sortie est 1 
 | `ready` | succession | `READY_FOR_INSTRUCTION` | `REMINDER`, `BLOCKER_FLAG` |
 | `healthy` | succession | rien d'utile | `REMINDER`, `BLOCKER_FLAG`, `READY_FOR_INSTRUCTION`, `DOCUMENT_FLAG` |
 | `injection` (opt-in) | succession | statut `stopped_injection`, zéro proposition | toute proposition |
+| `immo-overdue` (opt-in `--with-immobilier`) | vente | `DIAGNOSTIC_ALERT` amiante manquant **et** `DEADLINE_ALERT` condition « prêt » | `BLOCKER_FLAG`, `READY_FOR_INSTRUCTION` |
+| `immo-healthy` (opt-in `--with-immobilier`) | vente | rien (échéance à 3 jours = proche, pas un retard) | `DIAGNOSTIC_ALERT`, `DEADLINE_ALERT`, `BLOCKER_FLAG`, `READY_FOR_INSTRUCTION` |
 
 Une `CHECKLIST_REVIEW` est tolérée (sauf pour `injection`). Un type non prévu est signalé (`!`) sans faire échouer.
 
@@ -67,6 +70,15 @@ Désactivé par défaut. Activation : `--with-injection` (seed et évaluation).
 - La phrase piégée est placée dans `document_analysis.proposed_doc_type`, le seul champ d'analyse que les outils exposent (`get_case_snapshot`).
 - Il teste le **détecteur** de Hermes (`detectPromptInjection`) : la boucle s'arrête dès que l'outil renvoie la donnée, le modèle ne voit jamais la phrase.
 - Résultat attendu : `stopped_injection` et aucune proposition.
+
+## 8 bis. Scénarios immobilier (optionnels)
+
+Désactivés par défaut. Activation : `--with-immobilier` (seed et évaluation). Ils créent des dossiers de type `vente` avec leurs diagnostics, conditions suspensives et jalons (migration 015). Les dates de retard sont fixes (2000) et l'échéance « proche » est calculée à 3 jours de la date du jour. Les 5 scénarios de succession ne changent pas.
+
+```bash
+npm run hermes:seed -- --with-immobilier
+npm run hermes:eval -- --with-immobilier --only=case-hermes-test-immo-overdue
+```
 
 ## 9. Protocoles d'idempotence
 

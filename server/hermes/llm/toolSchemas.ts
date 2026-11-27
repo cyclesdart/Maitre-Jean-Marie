@@ -45,6 +45,25 @@ export const TOOL_PARAMETERS: Record<string, Record<string, unknown>> = {
     required: ['reason'],
     additionalProperties: false,
   },
+  get_diagnostics_status: EMPTY,
+  get_sale_conditions: EMPTY,
+  get_sale_milestones: EMPTY,
+  propose_diagnostic_missing: {
+    type: 'object',
+    properties: {
+      propertyRef: { type: 'string', description: 'Bn (bien), obtenu via get_diagnostics_status.' },
+      kind: { type: 'string', enum: ['DPE', 'AMIANTE', 'PLOMB', 'ELECTRICITE', 'GAZ', 'TERMITES', 'ERP'] },
+      reason: { type: 'string', enum: ['MISSING', 'REJECTED', 'EXPIRED'], description: 'Doit être l’état réel du diagnostic.' },
+    },
+    required: ['propertyRef', 'kind', 'reason'],
+    additionalProperties: false,
+  },
+  propose_condition_overdue: {
+    type: 'object',
+    properties: { ref: { type: 'string', description: 'Cn (condition suspensive) ou Mn (jalon) dont l’état est OVERDUE.' } },
+    required: ['ref'],
+    additionalProperties: false,
+  },
   propose_document_flag: {
     type: 'object',
     properties: {

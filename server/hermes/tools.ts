@@ -5,7 +5,7 @@ import { writeAuditLog } from '../security';
 import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES, LOW_COMPLETENESS_THRESHOLD } from './policy';
 import { proposeAction } from './queue';
 import { asStringArray, documentRefs, hasPendingException, missingRequirements } from './skills/common';
-import { skillToolsFor, SUCCESSION_TOOLS } from './skills';
+import { ALL_SKILL_TOOLS, skillToolsFor } from './skills';
 import { HermesToolError, type HermesTool, type HermesToolContext, type HermesToolResult } from './skills/types';
 import type { HermesToolCall, HermesToolSpec } from './types';
 
@@ -209,7 +209,7 @@ const TOOLS: HermesTool[] = [
 ];
 
 // Fail at load time if someone adds a forbidden capability.
-for (const t of [...TOOLS, ...SUCCESSION_TOOLS]) {
+for (const t of [...TOOLS, ...ALL_SKILL_TOOLS]) {
   if ((HERMES_FORBIDDEN_TOOL_NAMES as readonly string[]).includes(t.name)) {
     throw new Error(`Hermes : outil interdit dans le registre : ${t.name}`);
   }
@@ -227,7 +227,7 @@ export function listHermesTools(caseType?: CaseTypeCode): HermesToolSpec[] {
 }
 
 export async function runHermesTool(ctx: HermesToolContext, call: HermesToolCall): Promise<HermesToolResult> {
-  const known = [...TOOLS, ...SUCCESSION_TOOLS].some((t) => t.name === call.name);
+  const known = [...TOOLS, ...ALL_SKILL_TOOLS].some((t) => t.name === call.name);
   if (!known) throw new HermesToolError('UNKNOWN_TOOL', `Outil inconnu : ${call.name}`);
 
   const requestedCase = call.input?.caseId;

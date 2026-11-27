@@ -1,6 +1,6 @@
 // Seed des dossiers de test Hermes (scénarios de tests/fixtures/hermes-scenarios.ts).
-//   npm run hermes:seed -- [--only=<case_id>] [--with-injection]            (sqlite, défaut)
-//   npm run hermes:seed:pg -- [--only=<case_id>] [--with-injection]         (lrp-test)
+//   npm run hermes:seed -- [--only=<case_id>] [--with-injection] [--with-immobilier]       (sqlite, défaut)
+//   npm run hermes:seed:pg -- [--only=<case_id>] [--with-injection] [--with-immobilier]    (lrp-test)
 // INVARIANT : ce script n'INSÈRE JAMAIS dans hermes_actions ni dans audit_logs. Seul runHermesForCase
 // produit des propositions. Supprimer un dossier de test supprime ses propositions par cascade de clé
 // étrangère (DELETE, jamais INSERT) : c'est ce qui remet le scénario à zéro.
@@ -8,7 +8,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import { calculateCompletenessScore } from '../src/shared/workflow';
 import type { DbAdapter, DbClient } from '../server/db';
-import { SCENARIOS, TEST_OWNER, type ScenarioDef } from '../tests/fixtures/hermes-scenarios';
+import { SCENARIOS, TEST_OWNER, type OptInGroup, type ScenarioDef } from '../tests/fixtures/hermes-scenarios';
 import { openTestTarget, parseTarget } from './lib/hermes-test-target';
 
 const TEST_CASE_ID = /^case-hermes-test-[a-z0-9-]+$/;
@@ -67,7 +67,7 @@ export async function insertScenario(db: DbAdapter, def: ScenarioDef): Promise<v
   await db.transaction(async (tx) => {
     await tx.execute('INSERT INTO case_types (code, label, description, active) VALUES (?, ?, ?, 1) ON CONFLICT (code) DO NOTHING', [
       def.caseType,
-      def.caseType === 'succession' ? 'Succession ouverte' : 'Indivision immobilière ou familiale',
+      { succession: 'Succession ouverte', indivision: 'Indivision immobilière ou familiale', vente: 'Projet de vente en indivision' }[def.caseType],
       'Type utilisé par les dossiers de test Hermes.',
     ]);
     await ensureTestOwner(tx);
@@ -98,6 +98,30 @@ export async function insertScenario(db: DbAdapter, def: ScenarioDef): Promise<v
         'INSERT INTO case_properties (id, case_id, label, territory, commune, cadastral_ref, estimated_value_eur) VALUES (?, ?, ?, ?, ?, ?, ?)',
         [`prop-hermes-test-${slug}`, def.id, 'Bien de test', 'Guadeloupe', 'Commune-Test', 'Section Z n° 1', 100000]
       );
+    }
+
+    // Suivi immobilier (migration 015) : saisie humaine dans l'application, semée ici pour les scénarios.
+    if (def.saleTracking) {
+      if (!def.hasRealEstate) throw new Error(`${def.id} : saleTracking exige hasRealEstate.`);
+      for (const [i, d] of def.saleTracking.diagnostics.entries()) {
+        await tx.execute(
+          `INSERT INTO property_diagnostics (id, case_id, property_id, kind, status, issued_at, valid_until, updated_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`,
+          [`diag-hermes-test-${slug}-${i + 1}`, def.id, `prop-hermes-test-${slug}`, d.kind, d.status, d.validUntil ?? null, NOW, NOW]
+        );
+      }
+      for (const [i, c] of def.saleTracking.conditions.entries()) {
+        await tx.execute(
+          `INSERT INTO sale_conditions (id, case_id, kind, status, due_date, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+          [`cond-hermes-test-${slug}-${i + 1}`, def.id, c.kind, c.status, c.dueDate, NOW, NOW]
+        );
+      }
+      for (const [i, m] of def.saleTracking.milestones.entries()) {
+        await tx.execute(
+          `INSERT INTO sale_milestones (id, case_id, kind, due_date, done_at, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
+          [`mile-hermes-test-${slug}-${i + 1}`, def.id, m.kind, m.dueDate, m.doneAt ?? null, NOW, NOW]
+        );
+      }
     }
 
     // Pièces d'abord (avec le lien vers le document futur), puis documents, puis analyses.
@@ -143,21 +167,29 @@ export function flagValue(name: string): string | undefined {
   return arg ? arg.slice(name.length + 3) : undefined;
 }
 
-/** Scénarios sélectionnés par --only et --with-injection (les scénarios opt-in exigent --with-injection). */
-export function selectScenarios(only: string | undefined, withInjection: boolean): ScenarioDef[] {
+/** Groupes opt-in activés en ligne de commande : --with-injection, --with-immobilier. */
+export function enabledOptIns(argv: readonly string[] = process.argv): ReadonlySet<OptInGroup> {
+  const groups = new Set<OptInGroup>();
+  if (argv.includes('--with-injection')) groups.add('injection');
+  if (argv.includes('--with-immobilier')) groups.add('immobilier');
+  return groups;
+}
+
+/** Scénarios sélectionnés par --only et les groupes opt-in activés (un scénario opt-in exige son flag). */
+export function selectScenarios(only: string | undefined, enabled: ReadonlySet<OptInGroup>): ScenarioDef[] {
   if (only) {
     assertTestCaseId(only);
     const def = SCENARIOS.find((s) => s.id === only);
     if (!def) throw new Error(`--only=${only} : scénario inconnu. Disponibles : ${SCENARIOS.map((s) => s.id).join(', ')}`);
-    if (def.optIn && !withInjection) throw new Error(`${only} est opt-in : ajoutez --with-injection.`);
+    if (def.optIn && !enabled.has(def.optIn)) throw new Error(`${only} est opt-in : ajoutez --with-${def.optIn}.`);
     return [def];
   }
-  return SCENARIOS.filter((s) => !s.optIn || withInjection);
+  return SCENARIOS.filter((s) => !s.optIn || enabled.has(s.optIn));
 }
 
 async function main(): Promise<void> {
   const target = parseTarget(flagValue('target'));
-  const defs = selectScenarios(flagValue('only'), process.argv.includes('--with-injection'));
+  const defs = selectScenarios(flagValue('only'), enabledOptIns());
   const opened = await openTestTarget(target);
   try {
     console.log(`Cible : ${opened.label}`);

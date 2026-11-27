@@ -1,5 +1,5 @@
 // Évaluation de Hermes sur les scénarios de test : lance runHermesForCase, compare aux attendus.
-//   npm run hermes:eval -- [--only=<case_id>] [--with-injection] [--runs=N] [--no-reseed]   (sqlite)
+//   npm run hermes:eval -- [--only=<case_id>] [--with-injection] [--with-immobilier] [--runs=N] [--no-reseed]   (sqlite)
 //   npm run hermes:eval:pg -- ...                                                            (lrp-test)
 // Code de sortie 1 au moindre échec. Le seed n'écrit jamais dans hermes_actions : seules les
 // propositions de runHermesForCase y figurent, donc le test mesure le modèle, pas le seed.
@@ -13,7 +13,7 @@ import { loadProviders } from '../server/hermes/llm/providers';
 import type { HermesActionType, HermesRunResult } from '../server/hermes/types';
 import { allRealNames, normalizeForLeakCheck, SCENARIOS, TEST_OWNER, type ExpectedAction, type ScenarioDef } from '../tests/fixtures/hermes-scenarios';
 import { openTestTarget, parseTarget } from './lib/hermes-test-target';
-import { flagValue, insertScenario, resetScenario, selectScenarios } from './seed-hermes-tests';
+import { enabledOptIns, flagValue, insertScenario, resetScenario, selectScenarios } from './seed-hermes-tests';
 
 export interface StoredAction {
   id: string;
@@ -236,7 +236,7 @@ async function main(): Promise<void> {
   if (runs > 1 && noReseed) throw new Error('--runs=N (N>1) avec --no-reseed : utilisez --runs=1 ou retirez --no-reseed.');
 
   const target = parseTarget(flagValue('target'));
-  const defs = selectScenarios(flagValue('only'), process.argv.includes('--with-injection'));
+  const defs = selectScenarios(flagValue('only'), enabledOptIns());
   if (loadProviders().length === 0) throw new Error('Aucun fournisseur LLM configuré (DEEPSEEK_API_KEY, MISTRAL_API_KEY ou FREELLM_API_URL) : voir docs/HERMES_TESTING_GUIDE.md.');
 
   const opened = await openTestTarget(target);

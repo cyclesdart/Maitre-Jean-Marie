@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { HermesConsole } from './HermesConsole';
+import { SaleTrackingPanel } from './SaleTrackingPanel';
 import type { CaseDetail, CaseSummary, SaleProofType, TransmissionStatus, UserSession } from '../shared/types';
 import { evaluateTransmissionReadiness } from '../shared/workflow';
 
@@ -49,7 +50,7 @@ export function FacilitatorDashboard({
   const [saleProofDocId, setSaleProofDocId] = useState('');
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [view, setView] = useState<'dossiers' | 'propositions'>('dossiers');
+  const [view, setView] = useState<'dossiers' | 'propositions' | 'vente'>('dossiers');
 
   if (!session || (session.role !== 'facilitator' && session.role !== 'admin')) {
     return (
@@ -217,6 +218,7 @@ export function FacilitatorDashboard({
           {([
             ['dossiers', 'Dossiers'],
             ['propositions', 'Propositions'],
+            ['vente', 'Ventes'],
           ] as const).map(([id, label]) => (
             <button
               key={id}
@@ -234,6 +236,8 @@ export function FacilitatorDashboard({
 
       {view === 'propositions' ? (
         <HermesConsole session={session} cases={cases} />
+      ) : view === 'vente' ? (
+        <SaleTrackingPanel session={session} cases={cases} />
       ) : (
         <>
       {/* Axis-style At-a-Glance KPI strip */}

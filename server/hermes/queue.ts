@@ -160,11 +160,11 @@ export async function proposeAction(input: ProposeInput, client?: DbClient): Pro
       if (rejected) return { id: null, created: false, reason: 'RECENTLY_REJECTED' as const };
     }
 
-    // Blocage : une seule proposition ouverte par motif et par référence.
-    if (input.actionType === 'BLOCKER_FLAG') {
+    // Blocage et alertes immobilières : une seule proposition ouverte par type et par payload.
+    if (input.actionType === 'BLOCKER_FLAG' || input.actionType === 'DIAGNOSTIC_ALERT' || input.actionType === 'DEADLINE_ALERT') {
       const open = await tx.queryOne<{ id: string }>(
-        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = 'BLOCKER_FLAG' AND status IN ('PROPOSED', 'APPROVED') AND payload_json = ? LIMIT 1`,
-        [input.caseId, JSON.stringify(input.payload)]
+        `SELECT id FROM hermes_actions WHERE case_id = ? AND action_type = ? AND status IN ('PROPOSED', 'APPROVED') AND payload_json = ? LIMIT 1`,
+        [input.caseId, input.actionType, JSON.stringify(input.payload)]
       );
       if (open) return { id: null, created: false, reason: 'OPEN_PROPOSAL_EXISTS' as const };
     }
