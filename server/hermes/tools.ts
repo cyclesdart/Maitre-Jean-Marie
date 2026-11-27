@@ -1,6 +1,6 @@
 import { calculateCompletenessScore, evaluateTransmissionReadiness } from '../../src/shared/workflow';
 import type { CaseDetail, CaseTypeCode } from '../../src/shared/types';
-import { getCaseDetail } from '../repository';
+import { getHermesCaseDetail } from './minimalRead';
 import { writeAuditLog } from '../security';
 import { HERMES_ACTOR_ROLE, HERMES_FORBIDDEN_TOOL_NAMES, LOW_COMPLETENESS_THRESHOLD } from './policy';
 import { proposeAction } from './queue';
@@ -243,7 +243,8 @@ export async function runHermesTool(ctx: HermesToolContext, call: HermesToolCall
     throw new HermesToolError('CASE_SCOPE_VIOLATION', 'Hermes ne peut agir que sur le dossier de la session.');
   }
 
-  const detail = await getCaseDetail(ctx.caseId);
+  // Lecture minimale (D17) : jamais getCaseDetail, qui charge OCR, noms, messages et destinataires.
+  const detail = await getHermesCaseDetail(ctx.caseId);
   if (!detail) throw new HermesToolError('CASE_NOT_FOUND', 'Dossier introuvable.');
 
   // Un outil de domaine n'est appelable que sur un dossier du type correspondant.
