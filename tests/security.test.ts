@@ -1356,7 +1356,7 @@ test('SEC-S2-BIS: Cross-case requirement/document/validation/sale-proof attacks 
   );
 });
 
-test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 42 tables & SECURITY INVOKER functions', async () => {
+test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 45 tables & SECURITY INVOKER functions', async () => {
   const mig003Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/003_lot_s2_isolation_integrity.up.sql'), 'utf8');
   const mig004Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/004_lot_s3_supabase_rls.up.sql'), 'utf8');
   const mig005Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/005_lot_s4_s5_rate_quota.up.sql'), 'utf8');
@@ -1379,6 +1379,7 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
     'utf8'
   );
   const mig012Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/012_hermes_actions.up.sql'), 'utf8');
+  const mig015Pg = fs.readFileSync(path.resolve(process.cwd(), 'migrations/pg/015_immobilier_sale_tracking.up.sql'), 'utf8');
 
   assert.match(mig004Pg, /REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC/i);
   assert.match(mig004Pg, /REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC/i);
@@ -1390,10 +1391,10 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   // object-level REVOKEs in 004 did not remove (see migration 007's own comment).
   assert.match(mig007Pg, /REVOKE ALL ON SCHEMA public FROM PUBLIC;/i);
 
-  // All 41 application tables + schema_migrations = 42 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006 + 008 + 009 + 010 + 011 + 012
-  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}\n${mig012Pg}`;
+  // All 44 application tables + schema_migrations = 45 tables must enable ROW LEVEL SECURITY across 004 + 005 + 006 + 008 + 009 + 010 + 011 + 012 + 015
+  const rlsCombined = `${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}\n${mig012Pg}\n${mig015Pg}`;
   const expectedTables = ['schema_migrations', ...TABLE_COPY_ORDER];
-  assert.equal(expectedTables.length, 42);
+  assert.equal(expectedTables.length, 45);
   for (const table of expectedTables) {
     assert.match(
       rlsCombined,
@@ -1407,16 +1408,16 @@ test('SEC-S3: Supabase PG migrations enforce least-privilege REVOKE, RLS on all 
   assert.match(mig003Pg, /SET search_path = pg_catalog, public/i);
   assert.equal(
     /SECURITY\s+DEFINER/i.test(
-      `${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig007Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}\n${mig012Pg}`
+      `${mig003Pg}\n${mig004Pg}\n${mig005Pg}\n${mig006Pg}\n${mig007Pg}\n${mig008Pg}\n${mig009Pg}\n${mig010Pg}\n${mig011Pg}\n${mig012Pg}\n${mig015Pg}`
     ),
     false
   );
 
-  // Verify SQLite local migration tracker recorded all 14 migrations (001..014)
+  // Verify SQLite local migration tracker recorded all 15 migrations (001..015)
   const applied = await getDb().queryAll<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version ASC');
   assert.deepEqual(
     applied.map((r) => r.version),
-    ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014']
+    ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015']
   );
 });
 
