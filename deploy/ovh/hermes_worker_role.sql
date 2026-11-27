@@ -40,15 +40,18 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM hermes_worker;
 
 GRANT USAGE ON SCHEMA public TO hermes_worker;
 
--- Lecture (getCaseDetail et la liste des dossiers du script).
-GRANT SELECT ON public.cases                 TO hermes_worker;
-GRANT SELECT ON public.document_requirements TO hermes_worker;
-GRANT SELECT ON public.documents             TO hermes_worker;
-GRANT SELECT ON public.document_analysis     TO hermes_worker;
-GRANT SELECT ON public.case_people           TO hermes_worker;
-GRANT SELECT ON public.case_properties       TO hermes_worker;
-GRANT SELECT ON public.chatbot_messages      TO hermes_worker;
-GRANT SELECT ON public.transmissions         TO hermes_worker;
+-- Lecture MINIMALE (décision D17, server/hermes/minimalRead.ts) : uniquement les colonnes dont les outils
+-- ont besoin. Jamais le texte OCR, les noms, les messages des héritiers, les noms de fichiers, les
+-- destinataires de transmission, ni les notes libres. La liste est identique à HERMES_READ_COLUMNS (un test
+-- le vérifie). Aucun droit de lecture sur public.users : le worker n'a pas besoin du propriétaire du dossier.
+GRANT SELECT (id, case_type, territory, has_real_estate, workflow_stage, completeness_score, exception_count, is_blocked, created_at, updated_at) ON public.cases TO hermes_worker;
+GRANT SELECT (id, case_id, code, title, category, required, status) ON public.document_requirements TO hermes_worker;
+GRANT SELECT (id, case_id, requirement_id, validation_state, antivirus_status, uploaded_at, validated_at, deleted_at) ON public.documents TO hermes_worker;
+GRANT SELECT (id, document_id, proposed_doc_type, prompt_injection_detected, created_at) ON public.document_analysis TO hermes_worker;
+GRANT SELECT (id, case_id, role_in_case, identity_verified) ON public.case_people TO hermes_worker;
+GRANT SELECT (id, case_id) ON public.case_properties TO hermes_worker;
+GRANT SELECT (id, case_id, is_reminder, created_at) ON public.chatbot_messages TO hermes_worker;
+GRANT SELECT (id, case_id, status, created_at) ON public.transmissions TO hermes_worker;
 GRANT SELECT ON public.schema_migrations     TO hermes_worker;
 
 -- Suivi immobilier (migration 015) : lecture seule des trois tables.
@@ -59,9 +62,6 @@ GRANT SELECT ON public.sale_milestones       TO hermes_worker;
 -- Chronologie (get_case_timeline) : colonnes de dates et de statuts seulement, jamais actor_name,
 -- reason ni receipt_note (texte libre).
 GRANT SELECT (transmission_id, to_status, outcome, created_at) ON public.transmission_status_history TO hermes_worker;
-
--- users : trois colonnes seulement (jointure de getCaseDetail). Jamais password_hash.
-GRANT SELECT (id, full_name, email) ON public.users TO hermes_worker;
 
 -- Écriture : uniquement la file de propositions, les verrous et l'audit.
 GRANT SELECT, INSERT                  ON public.hermes_actions  TO hermes_worker;
@@ -78,14 +78,25 @@ UNION ALL SELECT 'lit cases',               has_table_privilege('hermes_worker',
 UNION ALL SELECT 'lit documents',           has_table_privilege('hermes_worker', 'public.documents', 'SELECT')
 UNION ALL SELECT 'insère hermes_actions',   has_table_privilege('hermes_worker', 'public.hermes_actions', 'INSERT')
 UNION ALL SELECT 'insère audit_logs',       has_table_privilege('hermes_worker', 'public.audit_logs', 'INSERT')
-UNION ALL SELECT 'lit users.full_name',     has_column_privilege('hermes_worker', 'public.users', 'full_name', 'SELECT')
 UNION ALL SELECT 'lit property_diagnostics',  has_table_privilege('hermes_worker', 'public.property_diagnostics', 'SELECT')
 UNION ALL SELECT 'lit sale_conditions',       has_table_privilege('hermes_worker', 'public.sale_conditions', 'SELECT')
 UNION ALL SELECT 'lit sale_milestones',       has_table_privilege('hermes_worker', 'public.sale_milestones', 'SELECT')
 UNION ALL SELECT 'lit transmission_status_history.to_status', has_column_privilege('hermes_worker', 'public.transmission_status_history', 'to_status', 'SELECT')
 UNION ALL SELECT 'NE lit PAS transmission_status_history.actor_name', NOT has_column_privilege('hermes_worker', 'public.transmission_status_history', 'actor_name', 'SELECT')
 UNION ALL SELECT 'NE modifie PAS property_diagnostics', NOT has_table_privilege('hermes_worker', 'public.property_diagnostics', 'UPDATE')
-UNION ALL SELECT 'NE lit PAS password_hash',NOT has_column_privilege('hermes_worker', 'public.users', 'password_hash', 'SELECT')
+UNION ALL SELECT 'NE lit AUCUNE colonne de users', NOT (has_column_privilege('hermes_worker', 'public.users', 'full_name', 'SELECT') OR has_column_privilege('hermes_worker', 'public.users', 'email', 'SELECT') OR has_column_privilege('hermes_worker', 'public.users', 'password_hash', 'SELECT'))
+UNION ALL SELECT 'lit documents.validation_state', has_column_privilege('hermes_worker', 'public.documents', 'validation_state', 'SELECT')
+UNION ALL SELECT 'lit document_analysis.proposed_doc_type', has_column_privilege('hermes_worker', 'public.document_analysis', 'proposed_doc_type', 'SELECT')
+UNION ALL SELECT 'NE lit PAS document_analysis.ocr_text', NOT has_column_privilege('hermes_worker', 'public.document_analysis', 'ocr_text', 'SELECT')
+UNION ALL SELECT 'NE lit PAS document_analysis.summary', NOT has_column_privilege('hermes_worker', 'public.document_analysis', 'summary', 'SELECT')
+UNION ALL SELECT 'NE lit PAS documents.file_name', NOT has_column_privilege('hermes_worker', 'public.documents', 'file_name', 'SELECT')
+UNION ALL SELECT 'NE lit PAS case_people.full_name', NOT has_column_privilege('hermes_worker', 'public.case_people', 'full_name', 'SELECT')
+UNION ALL SELECT 'NE lit PAS case_properties.cadastral_ref', NOT has_column_privilege('hermes_worker', 'public.case_properties', 'cadastral_ref', 'SELECT')
+UNION ALL SELECT 'NE lit PAS chatbot_messages.body', NOT has_column_privilege('hermes_worker', 'public.chatbot_messages', 'body', 'SELECT')
+UNION ALL SELECT 'NE lit PAS transmissions.recipient_name', NOT has_column_privilege('hermes_worker', 'public.transmissions', 'recipient_name', 'SELECT')
+UNION ALL SELECT 'NE lit PAS cases.title', NOT has_column_privilege('hermes_worker', 'public.cases', 'title', 'SELECT')
+UNION ALL SELECT 'NE lit PAS cases.facilitator_notes', NOT has_column_privilege('hermes_worker', 'public.cases', 'facilitator_notes', 'SELECT')
+UNION ALL SELECT 'NE lit PAS document_requirements.facilitator_note', NOT has_column_privilege('hermes_worker', 'public.document_requirements', 'facilitator_note', 'SELECT')
 UNION ALL SELECT 'NE modifie PAS cases',    NOT has_table_privilege('hermes_worker', 'public.cases', 'UPDATE')
 UNION ALL SELECT 'NE modifie PAS documents',NOT has_table_privilege('hermes_worker', 'public.documents', 'UPDATE')
 UNION ALL SELECT 'NE supprime PAS cases',   NOT has_table_privilege('hermes_worker', 'public.cases', 'DELETE')

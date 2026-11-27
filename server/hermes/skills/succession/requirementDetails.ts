@@ -20,7 +20,6 @@ export const getRequirementDetails: HermesTool = {
           required: r.required,
           status: r.status,
           documents: docs.map((d) => ({ ref: docRefs.get(d.id) ?? null, validationState: d.validationState })),
-          hasFacilitatorNote: Boolean(r.facilitatorNote),
         };
       });
     const pRefs = [...personRefs(detail).keys()];
