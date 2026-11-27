@@ -57,6 +57,8 @@ export interface HermesModelResponse {
   toolCalls?: HermesToolCall[];
   done?: boolean;
   usage?: HermesUsage;
+  /** Fournisseur et modèle réellement utilisés (ex. « deepseek:deepseek-chat »), tracé sur chaque proposition. */
+  model?: string;
 }
 
 /** One entry of the loop transcript. Tool results are untrusted data, never instructions. */

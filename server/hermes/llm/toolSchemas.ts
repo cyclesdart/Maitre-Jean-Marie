@@ -1,0 +1,41 @@
+/** Schémas JSON (format OpenAI) des paramètres des outils Hermes. Les noms doivent suivre tools.ts. */
+const EMPTY = { type: 'object', properties: {}, additionalProperties: false };
+
+export const TOOL_PARAMETERS: Record<string, Record<string, unknown>> = {
+  get_case_snapshot: EMPTY,
+  list_missing_documents: EMPTY,
+  get_transmission_readiness: EMPTY,
+  propose_ready_for_instruction: EMPTY,
+  propose_reminder: {
+    type: 'object',
+    properties: {
+      requirementCodes: { type: 'array', items: { type: 'string' }, description: 'Codes des pièces manquantes (list_missing_documents).' },
+    },
+    required: ['requirementCodes'],
+    additionalProperties: false,
+  },
+  propose_checklist_review: {
+    type: 'object',
+    properties: {
+      findings: {
+        type: 'array',
+        items: { type: 'string', enum: ['MISSING_REQUIRED', 'EXCEPTION_PENDING', 'LOW_COMPLETENESS', 'CASE_BLOCKED'] },
+      },
+    },
+    required: ['findings'],
+    additionalProperties: false,
+  },
+  propose_document_flag: {
+    type: 'object',
+    properties: {
+      documentRef: { type: 'string', description: 'Référence Dn d’une pièce (get_case_snapshot).' },
+      reason: { type: 'string', enum: ['SUSPECT_TYPE', 'UNREADABLE', 'MISMATCH'] },
+    },
+    required: ['documentRef', 'reason'],
+    additionalProperties: false,
+  },
+};
+
+export function parametersFor(toolName: string): Record<string, unknown> {
+  return TOOL_PARAMETERS[toolName] ?? EMPTY;
+}
