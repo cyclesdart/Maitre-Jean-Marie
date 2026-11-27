@@ -111,20 +111,20 @@ test('PostgreSQL LOT 0-BIS: pool, clean migrations up/down/up, idempotency, 24 i
 
     // 2. Clean migrations from empty application state
     const upClean = await runMigrationsUp(pgDb);
-    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015']);
+    assert.deepEqual(upClean.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016']);
 
     // 3. Idempotence check
     const upIdempotent = await runMigrationsUp(pgDb);
     assert.deepEqual(upIdempotent.applied, []);
-    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015']);
+    assert.deepEqual(upIdempotent.skipped, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016']);
 
     // 4. Full up -> down -> up cycle (007 -> ... -> 001 -> clean -> 001..007)
-    for (const ver of ['015', '014', '013', '012', '011', '010', '009', '008', '007', '006', '005', '004', '003', '002', '001']) {
+    for (const ver of ['016', '015', '014', '013', '012', '011', '010', '009', '008', '007', '006', '005', '004', '003', '002', '001']) {
       const rolled = await rollbackLastMigration(pgDb);
       assert.equal(rolled.rolledBack, ver);
     }
     const upReapplied = await runMigrationsUp(pgDb);
-    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015']);
+    assert.deepEqual(upReapplied.applied, ['001', '002', '003', '004', '005', '006', '007', '008', '009', '010', '011', '012', '013', '014', '015', '016']);
 
     // 4b. Concurrent migrations under PostgreSQL advisory lock (second pool connection)
     const pgDbConcurrent = createDbAdapter({ dialect: 'postgres', connectionString: testPgUrl });
