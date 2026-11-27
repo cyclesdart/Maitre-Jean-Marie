@@ -87,8 +87,9 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
     const c = await loadVenteCase(req, res, 'validate_document');
     if (!c) return;
     const status = req.body?.status;
-    if (status !== 'RECEIVED' && status !== 'REJECTED') {
-      res.status(400).json({ error: 'status doit valoir RECEIVED ou REJECTED.' });
+    // MISSING : remet le diagnostic à « manquant » (marqué reçu ou refusé par erreur) ; les dates sont effacées.
+    if (status !== 'RECEIVED' && status !== 'REJECTED' && status !== 'MISSING') {
+      res.status(400).json({ error: 'status doit valoir RECEIVED, REJECTED ou MISSING.' });
       return;
     }
     const issuedAt = status === 'RECEIVED' && req.body?.issuedAt ? req.body.issuedAt : null;
@@ -104,6 +105,8 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
     const db = getDb();
     const id = String(req.params.id);
     const ok = await db.transaction(async (tx) => {
+      const before = await tx.queryOne<{ status: string }>('SELECT status FROM property_diagnostics WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!before) return false;
       const r = await tx.execute(
         'UPDATE property_diagnostics SET status = ?, issued_at = ?, valid_until = ?, updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ?',
         [status, issuedAt, validUntil, req.user!.id, new Date().toISOString(), id, c.id]
@@ -116,7 +119,7 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
         resourceType: 'case',
         resourceId: c.id,
         ipAddress: req.ip,
-        details: { diagnosticId: id, status },
+        details: { diagnosticId: id, status, previousStatus: before.status },
         client: tx,
       });
       return true;
@@ -445,6 +448,149 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
     }
     if (outcome === 'NOT_DONE') {
       res.status(409).json({ error: 'Ce jalon n’est pas réalisé : il n’y a pas de date de réalisation à corriger.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // ---- Corrections de saisie : rouvrir une clôture, supprimer une saisie erronée ----
+  // Rouvrir ne rétablit pas les alertes passées : si l'élément est de nouveau en retard, Hermes le
+  // repérera à sa prochaine passe. Supprimer est définitif ; une copie des valeurs va au journal d'audit.
+
+  // Rouvrir une condition clôturée (levée, renoncée ou échouée) : retour à « en cours », date de clôture effacée.
+  router.post('/facilitation/cases/:caseId/conditions/:id/reopen', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; status: string; resolved_at: string | null }>('SELECT kind, status, resolved_at FROM sale_conditions WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!row) return 'NOT_FOUND' as const;
+      if (row.status === 'PENDING') return 'OPEN' as const;
+      const r = await tx.execute(
+        `UPDATE sale_conditions SET status = 'PENDING', resolved_at = NULL, updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ? AND status <> 'PENDING'`,
+        [req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      if (r.rowCount === 0) return 'OPEN' as const;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_CONDITION_REOPENED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { conditionId: id, kind: row.kind, previousStatus: row.status, previousResolvedAt: row.resolved_at ? String(row.resolved_at).slice(0, 10) : null },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Condition introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'OPEN') {
+      res.status(409).json({ error: 'Cette condition est déjà en cours : il n’y a rien à rouvrir.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Rouvrir un jalon réalisé : retour à « non réalisé », date de réalisation effacée.
+  router.post('/facilitation/cases/:caseId/milestones/:id/reopen', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; done_at: string | null }>('SELECT kind, done_at FROM sale_milestones WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!row) return 'NOT_FOUND' as const;
+      if (!row.done_at) return 'OPEN' as const;
+      const r = await tx.execute(
+        'UPDATE sale_milestones SET done_at = NULL, updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ? AND done_at IS NOT NULL',
+        [req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      if (r.rowCount === 0) return 'OPEN' as const;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_MILESTONE_REOPENED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { milestoneId: id, kind: row.kind, previousDoneAt: String(row.done_at).slice(0, 10) },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Jalon introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'OPEN') {
+      res.status(409).json({ error: 'Ce jalon n’est pas réalisé : il n’y a rien à rouvrir.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Supprimer une condition saisie par erreur (définitif ; valeurs conservées dans le journal d'audit).
+  router.delete('/facilitation/cases/:caseId/conditions/:id', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const db = getDb();
+    const id = String(req.params.id);
+    const found = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; status: string; due_date: string; resolved_at: string | null }>(
+        'SELECT kind, status, due_date, resolved_at FROM sale_conditions WHERE id = ? AND case_id = ?',
+        [id, c.id]
+      );
+      if (!row) return false;
+      const r = await tx.execute('DELETE FROM sale_conditions WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (r.rowCount === 0) return false;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_CONDITION_DELETED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { conditionId: id, kind: row.kind, status: row.status, dueDate: String(row.due_date).slice(0, 10), resolvedAt: row.resolved_at ? String(row.resolved_at).slice(0, 10) : null },
+        client: tx,
+      });
+      return true;
+    });
+    if (!found) {
+      res.status(404).json({ error: 'Condition introuvable pour ce dossier.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Supprimer un jalon saisi par erreur (définitif ; valeurs conservées dans le journal d'audit).
+  router.delete('/facilitation/cases/:caseId/milestones/:id', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const db = getDb();
+    const id = String(req.params.id);
+    const found = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; due_date: string; done_at: string | null }>('SELECT kind, due_date, done_at FROM sale_milestones WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!row) return false;
+      const r = await tx.execute('DELETE FROM sale_milestones WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (r.rowCount === 0) return false;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_MILESTONE_DELETED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { milestoneId: id, kind: row.kind, dueDate: String(row.due_date).slice(0, 10), doneAt: row.done_at ? String(row.done_at).slice(0, 10) : null },
+        client: tx,
+      });
+      return true;
+    });
+    if (!found) {
+      res.status(404).json({ error: 'Jalon introuvable pour ce dossier.' });
       return;
     }
     res.json(await loadSaleTracking(db, c.id));
