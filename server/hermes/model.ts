@@ -1,8 +1,9 @@
+import { FallbackHermesModel } from './llm/fallbackModel';
 import type { HermesMessage, HermesModel, HermesModelResponse, HermesToolSpec } from './types';
 
 /**
  * Step 1: no external model. FakeHermesModel replays a fixed script of tool calls.
- * The real model (Gemini behind pseudonymisation) arrives in step 2 behind the same interface.
+ * The real models (DeepSeek, then Mistral, then FreeLLMAI, see ./llm) sit behind the same interface.
  */
 export type HermesScript = (input: {
   transcript: HermesMessage[];
@@ -74,9 +75,9 @@ export function setHermesModelForTesting(model: HermesModel | null): void {
 
 export function getHermesModel(): HermesModel {
   if (overrideModel) return overrideModel;
-  // Step 1: only the fake model exists. Never fall back silently to a real one.
-  if ((process.env.HERMES_MODEL ?? 'fake').trim().toLowerCase() !== 'fake') {
-    throw new Error('HERMES_MODEL : seul "fake" est disponible à l’étape 1.');
-  }
-  return new FakeHermesModel();
+  // Jamais de repli silencieux : le modèle réel n'est utilisé que si HERMES_MODEL="llm" est explicite.
+  const mode = (process.env.HERMES_MODEL ?? 'fake').trim().toLowerCase();
+  if (mode === 'fake') return new FakeHermesModel();
+  if (mode === 'llm') return new FallbackHermesModel();
+  throw new Error('HERMES_MODEL : valeurs acceptées « fake » ou « llm ».');
 }

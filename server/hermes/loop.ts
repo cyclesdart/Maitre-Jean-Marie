@@ -43,7 +43,7 @@ export async function runHermesForCase(params: { caseId: string; model?: HermesM
       if (response.done || calls.length === 0) break;
 
       for (const call of calls) {
-        const toolResult = await runHermesTool({ caseId, modelName: model.name, usage: response.usage }, call);
+        const toolResult = await runHermesTool({ caseId, modelName: response.model ?? model.name, usage: response.usage }, call);
 
         if (toolResult.untrustedTexts.some(detectPromptInjection) || detectPromptInjection(toolResult.output)) {
           await writeAuditLog({
