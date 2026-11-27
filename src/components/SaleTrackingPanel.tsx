@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ListChecks, Plus, X } from 'lucide-react';
+import { Check, ListChecks, Pencil, Plus, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { CaseSummary, SaleTrackingResponse, UserSession } from '../shared/types';
 
@@ -59,6 +59,8 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
   const [condForm, setCondForm] = useState<{ kind: string; dueDate: string }>({ kind: 'PRET', dueDate: '' });
   const [mileForm, setMileForm] = useState<{ kind: string; dueDate: string }>({ kind: 'COMPROMIS', dueDate: '' });
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [closeDate, setCloseDate] = useState<Record<string, string>>({});
+  const [edit, setEdit] = useState<{ kind: 'condition' | 'milestone'; id: string; dueDate: string; closedAt: string } | null>(null);
 
   const load = useCallback(async () => {
     if (!caseId) return;
@@ -105,6 +107,38 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
     if (await run(() => api.createSaleMilestone(caseId, { kind: mileKind, dueDate: mileForm.dueDate }, session.token), 'Jalon ajouté.')) {
       setMileForm((f) => ({ ...f, dueDate: '' }));
     }
+  }
+
+  async function resolveCondition(id: string, status: 'FULFILLED' | 'FAILED') {
+    const resolvedAt = closeDate[id] ?? data?.today ?? '';
+    if (!resolvedAt) return;
+    await run(() => api.resolveSaleCondition(caseId, id, { status, resolvedAt }, session.token), status === 'FULFILLED' ? 'Condition marquée levée.' : 'Condition marquée échouée.');
+  }
+
+  async function completeMilestone(id: string) {
+    const doneAt = closeDate[id] ?? data?.today ?? '';
+    if (!doneAt) return;
+    await run(() => api.completeSaleMilestone(caseId, id, { doneAt }, session.token), 'Jalon marqué réalisé.');
+  }
+
+  async function saveDates(e: React.FormEvent) {
+    e.preventDefault();
+    if (!edit || !data) return;
+    const original = edit.kind === 'condition' ? data.conditions.find((c) => c.id === edit.id) : data.milestones.find((m) => m.id === edit.id);
+    if (!original) return;
+    const originalClosed = edit.kind === 'condition' ? (original as typeof data.conditions[number]).resolvedAt : (original as typeof data.milestones[number]).doneAt;
+    // Seuls les champs réellement modifiés sont envoyés.
+    const dueDate = edit.dueDate && edit.dueDate !== original.dueDate ? edit.dueDate : undefined;
+    const closedAt = originalClosed && edit.closedAt && edit.closedAt !== originalClosed ? edit.closedAt : undefined;
+    if (!dueDate && !closedAt) {
+      setEdit(null);
+      return;
+    }
+    const ok =
+      edit.kind === 'condition'
+        ? await run(() => api.updateSaleConditionDates(caseId, edit.id, { dueDate, resolvedAt: closedAt }, session.token), 'Dates de la condition corrigées.')
+        : await run(() => api.updateSaleMilestoneDates(caseId, edit.id, { dueDate, doneAt: closedAt }, session.token), 'Dates du jalon corrigées.');
+    if (ok) setEdit(null);
   }
 
   if (ventes.length === 0) {
@@ -203,15 +237,72 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
             ) : (
               <ul className="divide-y divide-[#E5E3DC]">
                 {data.conditions.map((c) => (
-                  <li key={c.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-semibold text-[#111111]">{KIND_LABEL[c.kind] ?? c.kind}</p>
-                    <p className="text-xs text-[#4A4945]">
-                      Échéance {fmt(c.dueDate)} ·{' '}
-                      <span className={DUE_STATE[c.state].tone}>
-                        {DUE_STATE[c.state].label}
-                        {c.state === 'OVERDUE' ? ` (${c.daysOverdue} j)` : c.state === 'DUE_SOON' ? ` (dans ${c.daysUntilDue} j)` : ''}
-                      </span>
-                    </p>
+                  <li key={c.id} className="py-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-[#111111]">{KIND_LABEL[c.kind] ?? c.kind}</p>
+                      <p className="text-xs text-[#4A4945]">
+                        Échéance {fmt(c.dueDate)} ·{' '}
+                        <span className={DUE_STATE[c.state].tone}>
+                          {c.status === 'FULFILLED' ? 'Levée' : c.status === 'WAIVED' ? 'Renoncée' : c.status === 'FAILED' ? 'Échouée' : DUE_STATE[c.state].label}
+                          {c.resolvedAt ? ` le ${fmt(c.resolvedAt)}` : ''}
+                          {c.state === 'OVERDUE' ? ` (${c.daysOverdue} j)` : c.state === 'DUE_SOON' ? ` (dans ${c.daysUntilDue} j)` : ''}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {c.status === 'PENDING' && (
+                        <>
+                          <label className="sr-only" htmlFor={`close-${c.id}`}>Date de réalisation</label>
+                          <input
+                            id={`close-${c.id}`}
+                            type="date"
+                            max={data.today}
+                            value={closeDate[c.id] ?? data.today}
+                            onChange={(e) => setCloseDate((v) => ({ ...v, [c.id]: e.target.value }))}
+                            className="px-2 py-1.5 text-xs border border-[#D8D5CD] focus:border-[#111111] outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => resolveCondition(c.id, 'FULFILLED')}
+                            className="flex items-center gap-1 px-3 py-1.5 bg-[#111111] text-white text-xs font-semibold hover:bg-[#FF5A44] disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" /> Levée
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => resolveCondition(c.id, 'FAILED')}
+                            className="flex items-center gap-1 px-3 py-1.5 bg-white border border-[#111111] text-[#111111] text-xs font-semibold hover:bg-[#F3F2EE] disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" /> Échouée
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEdit(edit?.id === c.id ? null : { kind: 'condition', id: c.id, dueDate: c.dueDate, closedAt: c.resolvedAt ?? '' })}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4 hover:text-[#111111]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" /> Corriger les dates
+                      </button>
+                    </div>
+                    {edit?.id === c.id && (
+                      <form onSubmit={saveDates} className="flex flex-wrap items-end gap-2 p-3 bg-[#F3F2EE] border border-[#E5E3DC]">
+                        <div>
+                          <label htmlFor={`edit-due-${c.id}`} className="block text-xs font-semibold text-[#111111] mb-1">Échéance</label>
+                          <input id={`edit-due-${c.id}`} type="date" required value={edit.dueDate} onChange={(e) => setEdit({ ...edit, dueDate: e.target.value })} className="px-2 py-1.5 text-xs border border-[#D8D5CD] bg-white focus:border-[#111111] outline-none" />
+                        </div>
+                        {c.resolvedAt && (
+                          <div>
+                            <label htmlFor={`edit-closed-${c.id}`} className="block text-xs font-semibold text-[#111111] mb-1">Date de clôture</label>
+                            <input id={`edit-closed-${c.id}`} type="date" required max={data.today} value={edit.closedAt} onChange={(e) => setEdit({ ...edit, closedAt: e.target.value })} className="px-2 py-1.5 text-xs border border-[#D8D5CD] bg-white focus:border-[#111111] outline-none" />
+                          </div>
+                        )}
+                        <button type="submit" disabled={busy} className="px-4 py-1.5 bg-[#111111] text-white text-xs font-semibold hover:bg-[#FF5A44] disabled:opacity-50">Enregistrer</button>
+                        <button type="button" onClick={() => setEdit(null)} className="px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4">Annuler</button>
+                      </form>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -258,15 +349,63 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
             ) : (
               <ul className="divide-y divide-[#E5E3DC]">
                 {data.milestones.map((m) => (
-                  <li key={m.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-semibold text-[#111111]">{KIND_LABEL[m.kind] ?? m.kind}</p>
-                    <p className="text-xs text-[#4A4945]">
-                      Échéance {fmt(m.dueDate)} ·{' '}
-                      <span className={DUE_STATE[m.state].tone}>
-                        {DUE_STATE[m.state].label}
-                        {m.state === 'OVERDUE' ? ` (${m.daysOverdue} j)` : m.state === 'DUE_SOON' ? ` (dans ${m.daysUntilDue} j)` : ''}
-                      </span>
-                    </p>
+                  <li key={m.id} className="py-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-[#111111]">{KIND_LABEL[m.kind] ?? m.kind}</p>
+                      <p className="text-xs text-[#4A4945]">
+                        Échéance {fmt(m.dueDate)} ·{' '}
+                        <span className={DUE_STATE[m.state].tone}>
+                          {m.doneAt ? `Réalisé le ${fmt(m.doneAt)}` : DUE_STATE[m.state].label}
+                          {m.state === 'OVERDUE' ? ` (${m.daysOverdue} j)` : m.state === 'DUE_SOON' ? ` (dans ${m.daysUntilDue} j)` : ''}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!m.doneAt && (
+                        <>
+                          <label className="sr-only" htmlFor={`done-${m.id}`}>Date effective</label>
+                          <input
+                            id={`done-${m.id}`}
+                            type="date"
+                            max={data.today}
+                            value={closeDate[m.id] ?? data.today}
+                            onChange={(e) => setCloseDate((v) => ({ ...v, [m.id]: e.target.value }))}
+                            className="px-2 py-1.5 text-xs border border-[#D8D5CD] focus:border-[#111111] outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => completeMilestone(m.id)}
+                            className="flex items-center gap-1 px-3 py-1.5 bg-[#111111] text-white text-xs font-semibold hover:bg-[#FF5A44] disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" /> Réalisé
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEdit(edit?.id === m.id ? null : { kind: 'milestone', id: m.id, dueDate: m.dueDate, closedAt: m.doneAt ?? '' })}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4 hover:text-[#111111]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" /> Corriger les dates
+                      </button>
+                    </div>
+                    {edit?.id === m.id && (
+                      <form onSubmit={saveDates} className="flex flex-wrap items-end gap-2 p-3 bg-[#F3F2EE] border border-[#E5E3DC]">
+                        <div>
+                          <label htmlFor={`edit-mdue-${m.id}`} className="block text-xs font-semibold text-[#111111] mb-1">Échéance</label>
+                          <input id={`edit-mdue-${m.id}`} type="date" required value={edit.dueDate} onChange={(e) => setEdit({ ...edit, dueDate: e.target.value })} className="px-2 py-1.5 text-xs border border-[#D8D5CD] bg-white focus:border-[#111111] outline-none" />
+                        </div>
+                        {m.doneAt && (
+                          <div>
+                            <label htmlFor={`edit-mdone-${m.id}`} className="block text-xs font-semibold text-[#111111] mb-1">Date de réalisation</label>
+                            <input id={`edit-mdone-${m.id}`} type="date" required max={data.today} value={edit.closedAt} onChange={(e) => setEdit({ ...edit, closedAt: e.target.value })} className="px-2 py-1.5 text-xs border border-[#D8D5CD] bg-white focus:border-[#111111] outline-none" />
+                          </div>
+                        )}
+                        <button type="submit" disabled={busy} className="px-4 py-1.5 bg-[#111111] text-white text-xs font-semibold hover:bg-[#FF5A44] disabled:opacity-50">Enregistrer</button>
+                        <button type="button" onClick={() => setEdit(null)} className="px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4">Annuler</button>
+                      </form>
+                    )}
                   </li>
                 ))}
               </ul>

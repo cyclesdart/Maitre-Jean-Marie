@@ -401,6 +401,7 @@ export interface SaleTrackingCondition {
   kind: 'PRET' | 'PURGE_PREEMPTION' | 'URBANISME' | 'AUTRE';
   status: 'PENDING' | 'FULFILLED' | 'WAIVED' | 'FAILED';
   dueDate: string;
+  resolvedAt: string | null;
   /** Calculé par le serveur. */
   state: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' | 'DONE' | 'CLOSED' | 'FAILED';
   daysOverdue: number;

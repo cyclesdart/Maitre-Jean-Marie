@@ -8,6 +8,7 @@ import {
   DUE_DATE_MIN,
   isAcceptableDueDate,
   isIsoDate,
+  isNotInFuture,
   loadSaleTracking,
   MILESTONE_KINDS,
   STANDARD_DIAGNOSTICS,
@@ -215,5 +216,237 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
       return;
     }
     res.status(201).json(await loadSaleTracking(db, c.id));
+  });
+
+  // ---- Clôture et correction des conditions suspensives et des jalons ----
+  // Une condition clôturée (levée ou échouée) et un jalon réalisé ne sont plus « en retard » : le serveur
+  // les exclut du calcul des retards, donc des alertes Hermes (propose_condition_overdue les refuse).
+
+  const dateError = (field: string) => `${field} doit être une date AAAA-MM-JJ valide entre ${DUE_DATE_MIN} et ${DUE_DATE_MAX}.`;
+  const futureError = (field: string) => `${field} ne peut pas être dans le futur.`;
+
+  // Marquer une condition levée (FULFILLED) ou échouée (FAILED), avec sa date de réalisation.
+  router.post('/facilitation/cases/:caseId/conditions/:id/resolve', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const status = req.body?.status;
+    const resolvedAt = req.body?.resolvedAt;
+    if (status !== 'FULFILLED' && status !== 'FAILED') {
+      res.status(400).json({ error: 'status doit valoir FULFILLED (levée) ou FAILED (échouée).' });
+      return;
+    }
+    if (!isAcceptableDueDate(resolvedAt)) {
+      res.status(400).json({ error: dateError('resolvedAt') });
+      return;
+    }
+    if (!isNotInFuture(resolvedAt)) {
+      res.status(400).json({ error: futureError('resolvedAt') });
+      return;
+    }
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; status: string }>('SELECT kind, status FROM sale_conditions WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!row) return 'NOT_FOUND' as const;
+      if (row.status !== 'PENDING') return 'CLOSED' as const;
+      const r = await tx.execute(
+        `UPDATE sale_conditions SET status = ?, resolved_at = ?, updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ? AND status = 'PENDING'`,
+        [status, resolvedAt, req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      if (r.rowCount === 0) return 'CLOSED' as const;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_CONDITION_RESOLVED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { conditionId: id, kind: row.kind, status, resolvedAt },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Condition introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'CLOSED') {
+      res.status(409).json({ error: 'Cette condition est déjà clôturée.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Corriger l'échéance d'une condition, et/ou sa date de clôture si elle est clôturée.
+  router.post('/facilitation/cases/:caseId/conditions/:id/dates', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const dueDate = req.body?.dueDate ?? null;
+    const resolvedAt = req.body?.resolvedAt ?? null;
+    if (dueDate === null && resolvedAt === null) {
+      res.status(400).json({ error: 'Renseignez dueDate et/ou resolvedAt.' });
+      return;
+    }
+    if (dueDate !== null && !isAcceptableDueDate(dueDate)) {
+      res.status(400).json({ error: dateError('dueDate') });
+      return;
+    }
+    if (resolvedAt !== null && !isAcceptableDueDate(resolvedAt)) {
+      res.status(400).json({ error: dateError('resolvedAt') });
+      return;
+    }
+    if (resolvedAt !== null && !isNotInFuture(resolvedAt)) {
+      res.status(400).json({ error: futureError('resolvedAt') });
+      return;
+    }
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; status: string; due_date: string; resolved_at: string | null }>(
+        'SELECT kind, status, due_date, resolved_at FROM sale_conditions WHERE id = ? AND case_id = ?',
+        [id, c.id]
+      );
+      if (!row) return 'NOT_FOUND' as const;
+      if (resolvedAt !== null && row.status === 'PENDING') return 'NOT_CLOSED' as const;
+      await tx.execute(
+        'UPDATE sale_conditions SET due_date = COALESCE(?, due_date), resolved_at = COALESCE(?, resolved_at), updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ?',
+        [dueDate, resolvedAt, req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_CONDITION_DATES_UPDATED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: {
+          conditionId: id,
+          kind: row.kind,
+          before: { dueDate: String(row.due_date).slice(0, 10), resolvedAt: row.resolved_at ? String(row.resolved_at).slice(0, 10) : null },
+          after: { dueDate: dueDate ?? String(row.due_date).slice(0, 10), resolvedAt: resolvedAt ?? (row.resolved_at ? String(row.resolved_at).slice(0, 10) : null) },
+        },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Condition introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'NOT_CLOSED') {
+      res.status(409).json({ error: 'Cette condition n’est pas clôturée : il n’y a pas de date de clôture à corriger.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Marquer un jalon réalisé, avec sa date effective.
+  router.post('/facilitation/cases/:caseId/milestones/:id/complete', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const doneAt = req.body?.doneAt;
+    if (!isAcceptableDueDate(doneAt)) {
+      res.status(400).json({ error: dateError('doneAt') });
+      return;
+    }
+    if (!isNotInFuture(doneAt)) {
+      res.status(400).json({ error: futureError('doneAt') });
+      return;
+    }
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; done_at: string | null }>('SELECT kind, done_at FROM sale_milestones WHERE id = ? AND case_id = ?', [id, c.id]);
+      if (!row) return 'NOT_FOUND' as const;
+      if (row.done_at) return 'DONE' as const;
+      const r = await tx.execute(
+        'UPDATE sale_milestones SET done_at = ?, updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ? AND done_at IS NULL',
+        [doneAt, req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      if (r.rowCount === 0) return 'DONE' as const;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_MILESTONE_COMPLETED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { milestoneId: id, kind: row.kind, doneAt },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Jalon introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'DONE') {
+      res.status(409).json({ error: 'Ce jalon est déjà réalisé.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Corriger l'échéance d'un jalon, et/ou sa date de réalisation s'il est réalisé.
+  router.post('/facilitation/cases/:caseId/milestones/:id/dates', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const dueDate = req.body?.dueDate ?? null;
+    const doneAt = req.body?.doneAt ?? null;
+    if (dueDate === null && doneAt === null) {
+      res.status(400).json({ error: 'Renseignez dueDate et/ou doneAt.' });
+      return;
+    }
+    if (dueDate !== null && !isAcceptableDueDate(dueDate)) {
+      res.status(400).json({ error: dateError('dueDate') });
+      return;
+    }
+    if (doneAt !== null && !isAcceptableDueDate(doneAt)) {
+      res.status(400).json({ error: dateError('doneAt') });
+      return;
+    }
+    if (doneAt !== null && !isNotInFuture(doneAt)) {
+      res.status(400).json({ error: futureError('doneAt') });
+      return;
+    }
+    const db = getDb();
+    const id = String(req.params.id);
+    const outcome = await db.transaction(async (tx) => {
+      const row = await tx.queryOne<{ kind: string; due_date: string; done_at: string | null }>(
+        'SELECT kind, due_date, done_at FROM sale_milestones WHERE id = ? AND case_id = ?',
+        [id, c.id]
+      );
+      if (!row) return 'NOT_FOUND' as const;
+      if (doneAt !== null && !row.done_at) return 'NOT_DONE' as const;
+      await tx.execute(
+        'UPDATE sale_milestones SET due_date = COALESCE(?, due_date), done_at = COALESCE(?, done_at), updated_by = ?, updated_at = ? WHERE id = ? AND case_id = ?',
+        [dueDate, doneAt, req.user!.id, new Date().toISOString(), id, c.id]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_MILESTONE_DATES_UPDATED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: {
+          milestoneId: id,
+          kind: row.kind,
+          before: { dueDate: String(row.due_date).slice(0, 10), doneAt: row.done_at ? String(row.done_at).slice(0, 10) : null },
+          after: { dueDate: dueDate ?? String(row.due_date).slice(0, 10), doneAt: doneAt ?? (row.done_at ? String(row.done_at).slice(0, 10) : null) },
+        },
+        client: tx,
+      });
+      return 'OK' as const;
+    });
+    if (outcome === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Jalon introuvable pour ce dossier.' });
+      return;
+    }
+    if (outcome === 'NOT_DONE') {
+      res.status(409).json({ error: 'Ce jalon n’est pas réalisé : il n’y a pas de date de réalisation à corriger.' });
+      return;
+    }
+    res.json(await loadSaleTracking(db, c.id));
   });
 }
