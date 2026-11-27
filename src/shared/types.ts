@@ -360,7 +360,7 @@ export interface ScaleSimulationRow {
 }
 
 
-export type PropositionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION' | 'BLOCKER_FLAG';
+export type PropositionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION' | 'BLOCKER_FLAG' | 'DIAGNOSTIC_ALERT' | 'DEADLINE_ALERT';
 export type PropositionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
 
 export interface Proposition {
@@ -381,4 +381,46 @@ export interface PropositionsResponse {
   propositions: Proposition[];
   enabled: boolean;
   killSwitch: boolean;
+}
+
+export type DiagnosticKind = 'DPE' | 'AMIANTE' | 'PLOMB' | 'ELECTRICITE' | 'GAZ' | 'TERMITES' | 'ERP';
+
+export interface SaleTrackingDiagnostic {
+  id: string;
+  propertyId: string;
+  kind: DiagnosticKind;
+  status: 'MISSING' | 'RECEIVED' | 'REJECTED';
+  issuedAt: string | null;
+  validUntil: string | null;
+  /** Calculé par le serveur. */
+  state: 'OK' | 'EXPIRED' | 'MISSING' | 'REJECTED';
+}
+
+export interface SaleTrackingCondition {
+  id: string;
+  kind: 'PRET' | 'PURGE_PREEMPTION' | 'URBANISME' | 'AUTRE';
+  status: 'PENDING' | 'FULFILLED' | 'WAIVED' | 'FAILED';
+  dueDate: string;
+  /** Calculé par le serveur. */
+  state: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' | 'DONE' | 'CLOSED' | 'FAILED';
+  daysOverdue: number;
+  daysUntilDue: number;
+}
+
+export interface SaleTrackingMilestone {
+  id: string;
+  kind: 'COMPROMIS' | 'SIGNATURE_ACTE';
+  dueDate: string;
+  doneAt: string | null;
+  state: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' | 'DONE' | 'CLOSED' | 'FAILED';
+  daysOverdue: number;
+  daysUntilDue: number;
+}
+
+export interface SaleTrackingResponse {
+  today: string;
+  properties?: Array<{ id: string; label: string }>;
+  diagnostics: SaleTrackingDiagnostic[];
+  conditions: SaleTrackingCondition[];
+  milestones: SaleTrackingMilestone[];
 }

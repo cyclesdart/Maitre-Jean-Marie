@@ -33,6 +33,7 @@ import { decryptDocumentBuffer, encryptDocumentBuffer } from './cryptoEnvelope';
 import { getDb } from './db';
 import { registerDossierRoutes } from './dossierRoutes';
 import { registerHermesRoutes } from './hermesRoutes';
+import { registerSaleTrackingRoutes } from './saleTrackingRoutes';
 import { analyzeUploadedDocument, answerPatrimonialQuestion } from './gemini';
 import { listCrossReferencesForCase, reconcileCaseDocuments, reviewCrossReference } from './documentReconciliation';
 import { integrationRegistry } from './integrations';
@@ -3449,6 +3450,7 @@ export function createApiRouter(): express.Router {
   });
 
   registerHermesRoutes(router);
+  registerSaleTrackingRoutes(router);
   registerDossierRoutes(router);
 
   // Explicit JSON 404 for unknown API paths

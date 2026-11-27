@@ -5,7 +5,7 @@
 
 import type { CaseTypeCode } from '../../src/shared/types';
 
-export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION' | 'BLOCKER_FLAG';
+export type HermesActionType = 'REMINDER' | 'CHECKLIST_REVIEW' | 'DOCUMENT_FLAG' | 'READY_FOR_INSTRUCTION' | 'BLOCKER_FLAG' | 'DIAGNOSTIC_ALERT' | 'DEADLINE_ALERT';
 
 export type HermesActionStatus = 'PROPOSED' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'FAILED';
 
@@ -15,6 +15,8 @@ export const HERMES_ACTION_TYPES: readonly HermesActionType[] = [
   'DOCUMENT_FLAG',
   'READY_FOR_INSTRUCTION',
   'BLOCKER_FLAG',
+  'DIAGNOSTIC_ALERT',
+  'DEADLINE_ALERT',
 ];
 
 const ALLOWED_TRANSITIONS: Record<HermesActionStatus, readonly HermesActionStatus[]> = {

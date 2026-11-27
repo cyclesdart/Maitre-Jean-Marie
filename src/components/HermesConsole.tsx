@@ -15,6 +15,8 @@ const TYPE_LABEL: Record<PropositionType, string> = {
   DOCUMENT_FLAG: 'Pièce à vérifier',
   READY_FOR_INSTRUCTION: 'Dossier prêt à instruire',
   BLOCKER_FLAG: 'Blocage signalé',
+  DIAGNOSTIC_ALERT: 'Diagnostic à traiter',
+  DEADLINE_ALERT: 'Échéance en retard',
 };
 
 const BLOCKER_LABEL: Record<string, string> = {
@@ -61,6 +63,14 @@ function describe(p: Proposition): string {
   if (p.actionType === 'BLOCKER_FLAG') {
     const r = BLOCKER_LABEL[String(payload.reason)] ?? String(payload.reason ?? '—');
     return `Blocage signalé : ${r}. L’approbation prend acte du signalement ; le dossier n’est pas modifié.`;
+  }
+  if (p.actionType === 'DIAGNOSTIC_ALERT') {
+    const state = { MISSING: 'manquant', REJECTED: 'refusé', EXPIRED: 'expiré' }[String(payload.reason)] ?? String(payload.reason ?? '—');
+    return `Diagnostic ${String(payload.kind ?? '—')} ${state}. L’approbation prend acte de l’alerte ; le suivi n’est pas modifié.`;
+  }
+  if (p.actionType === 'DEADLINE_ALERT') {
+    const what = payload.itemType === 'MILESTONE' ? 'Jalon' : 'Condition suspensive';
+    return `${what} ${String(payload.kind ?? '—')} en retard. L’approbation prend acte de l’alerte ; le suivi n’est pas modifié.`;
   }
   const reason = REASON_LABEL[String(payload.reason)] ?? String(payload.reason ?? '—');
   return `${reason}. Cette proposition ne valide ni ne rejette la pièce.`;

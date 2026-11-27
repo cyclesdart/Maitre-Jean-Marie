@@ -13,6 +13,7 @@ import type {
   Proposition,
   PropositionsResponse,
   SaleProofType,
+  SaleTrackingResponse,
   TerritoryCode,
   TransmissionReadiness,
   TransmissionStatus,
@@ -210,6 +211,28 @@ export const api = {
     apiFetch<{ case: CaseDetail }>(
       '/api/v1/facilitation/messages',
       { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  getSaleTracking: (caseId: string, token: string) =>
+    apiFetch<SaleTrackingResponse>(`/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/sale-tracking`, {}, token),
+
+  initSaleTracking: (caseId: string, token: string) =>
+    apiFetch<SaleTrackingResponse & { created: number }>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/sale-tracking/init`,
+      { method: 'POST' },
+      token
+    ),
+
+  setDiagnosticStatus: (
+    caseId: string,
+    diagnosticId: string,
+    body: { status: 'RECEIVED' | 'REJECTED'; issuedAt?: string; validUntil?: string },
+    token: string
+  ) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/diagnostics/${encodeURIComponent(diagnosticId)}/status`,
+      { method: 'POST', body: JSON.stringify(body) },
       token
     ),
 

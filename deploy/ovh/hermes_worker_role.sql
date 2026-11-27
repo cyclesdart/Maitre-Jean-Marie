@@ -51,6 +51,15 @@ GRANT SELECT ON public.chatbot_messages      TO hermes_worker;
 GRANT SELECT ON public.transmissions         TO hermes_worker;
 GRANT SELECT ON public.schema_migrations     TO hermes_worker;
 
+-- Suivi immobilier (migration 015) : lecture seule des trois tables.
+GRANT SELECT ON public.property_diagnostics  TO hermes_worker;
+GRANT SELECT ON public.sale_conditions       TO hermes_worker;
+GRANT SELECT ON public.sale_milestones       TO hermes_worker;
+
+-- Chronologie (get_case_timeline) : colonnes de dates et de statuts seulement, jamais actor_name,
+-- reason ni receipt_note (texte libre).
+GRANT SELECT (transmission_id, to_status, outcome, created_at) ON public.transmission_status_history TO hermes_worker;
+
 -- users : trois colonnes seulement (jointure de getCaseDetail). Jamais password_hash.
 GRANT SELECT (id, full_name, email) ON public.users TO hermes_worker;
 
@@ -70,6 +79,12 @@ UNION ALL SELECT 'lit documents',           has_table_privilege('hermes_worker',
 UNION ALL SELECT 'insère hermes_actions',   has_table_privilege('hermes_worker', 'public.hermes_actions', 'INSERT')
 UNION ALL SELECT 'insère audit_logs',       has_table_privilege('hermes_worker', 'public.audit_logs', 'INSERT')
 UNION ALL SELECT 'lit users.full_name',     has_column_privilege('hermes_worker', 'public.users', 'full_name', 'SELECT')
+UNION ALL SELECT 'lit property_diagnostics',  has_table_privilege('hermes_worker', 'public.property_diagnostics', 'SELECT')
+UNION ALL SELECT 'lit sale_conditions',       has_table_privilege('hermes_worker', 'public.sale_conditions', 'SELECT')
+UNION ALL SELECT 'lit sale_milestones',       has_table_privilege('hermes_worker', 'public.sale_milestones', 'SELECT')
+UNION ALL SELECT 'lit transmission_status_history.to_status', has_column_privilege('hermes_worker', 'public.transmission_status_history', 'to_status', 'SELECT')
+UNION ALL SELECT 'NE lit PAS transmission_status_history.actor_name', NOT has_column_privilege('hermes_worker', 'public.transmission_status_history', 'actor_name', 'SELECT')
+UNION ALL SELECT 'NE modifie PAS property_diagnostics', NOT has_table_privilege('hermes_worker', 'public.property_diagnostics', 'UPDATE')
 UNION ALL SELECT 'NE lit PAS password_hash',NOT has_column_privilege('hermes_worker', 'public.users', 'password_hash', 'SELECT')
 UNION ALL SELECT 'NE modifie PAS cases',    NOT has_table_privilege('hermes_worker', 'public.cases', 'UPDATE')
 UNION ALL SELECT 'NE modifie PAS documents',NOT has_table_privilege('hermes_worker', 'public.documents', 'UPDATE')
