@@ -2,7 +2,16 @@ import crypto from 'node:crypto';
 import type express from 'express';
 import { authorizeCaseAccess, type CaseAction } from './authz';
 import { getDb } from './db';
-import { isIsoDate, loadSaleTracking, STANDARD_DIAGNOSTICS } from './saleTracking';
+import {
+  CONDITION_KINDS,
+  DUE_DATE_MAX,
+  DUE_DATE_MIN,
+  isAcceptableDueDate,
+  isIsoDate,
+  loadSaleTracking,
+  MILESTONE_KINDS,
+  STANDARD_DIAGNOSTICS,
+} from './saleTracking';
 import { requireRole, writeAuditLog, type AuthenticatedRequest } from './security';
 
 /**
@@ -116,5 +125,95 @@ export function registerSaleTrackingRoutes(router: express.Router): void {
       return;
     }
     res.json(await loadSaleTracking(db, c.id));
+  });
+
+  // Création d'une condition suspensive (type et échéance saisis par le facilitateur). Les états
+  // (en retard, échéance proche) restent calculés par loadSaleTracking, jamais envoyés par l'écran.
+  router.post('/facilitation/cases/:caseId/conditions', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const kind = req.body?.kind;
+    const dueDate = req.body?.dueDate;
+    if (typeof kind !== 'string' || !(CONDITION_KINDS as readonly string[]).includes(kind)) {
+      res.status(400).json({ error: `kind doit être dans : ${CONDITION_KINDS.join(', ')}.` });
+      return;
+    }
+    if (!isAcceptableDueDate(dueDate)) {
+      res.status(400).json({ error: `dueDate doit être une date AAAA-MM-JJ valide entre ${DUE_DATE_MIN} et ${DUE_DATE_MAX}.` });
+      return;
+    }
+    const db = getDb();
+    const id = `cond-${crypto.randomUUID().slice(0, 12)}`;
+    const created = await db.transaction(async (tx) => {
+      // Protection contre le double envoi : même type, même échéance, condition encore en cours.
+      const dup = await tx.queryOne<{ id: string }>(
+        `SELECT id FROM sale_conditions WHERE case_id = ? AND kind = ? AND due_date = ? AND status = 'PENDING' LIMIT 1`,
+        [c.id, kind, dueDate]
+      );
+      if (dup) return false;
+      const now = new Date().toISOString();
+      await tx.execute(
+        `INSERT INTO sale_conditions (id, case_id, kind, status, due_date, updated_by, created_at, updated_at) VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?)`,
+        [id, c.id, kind, dueDate, req.user!.id, now, now]
+      );
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_CONDITION_CREATED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { conditionId: id, kind, dueDate },
+        client: tx,
+      });
+      return true;
+    });
+    if (!created) {
+      res.status(409).json({ error: 'Une condition du même type avec la même échéance est déjà en cours.' });
+      return;
+    }
+    res.status(201).json(await loadSaleTracking(db, c.id));
+  });
+
+  // Création d'un jalon (un seul par type et par dossier : contrainte d'unicité de la migration 015).
+  router.post('/facilitation/cases/:caseId/milestones', requireRole('facilitator', 'admin'), async (req: AuthenticatedRequest, res) => {
+    const c = await loadVenteCase(req, res, 'validate_document');
+    if (!c) return;
+    const kind = req.body?.kind;
+    const dueDate = req.body?.dueDate;
+    if (typeof kind !== 'string' || !(MILESTONE_KINDS as readonly string[]).includes(kind)) {
+      res.status(400).json({ error: `kind doit être dans : ${MILESTONE_KINDS.join(', ')}.` });
+      return;
+    }
+    if (!isAcceptableDueDate(dueDate)) {
+      res.status(400).json({ error: `dueDate doit être une date AAAA-MM-JJ valide entre ${DUE_DATE_MIN} et ${DUE_DATE_MAX}.` });
+      return;
+    }
+    const db = getDb();
+    const id = `mile-${crypto.randomUUID().slice(0, 12)}`;
+    const created = await db.transaction(async (tx) => {
+      const r = await tx.execute(
+        `INSERT INTO sale_milestones (id, case_id, kind, due_date, done_at, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?) ON CONFLICT (case_id, kind) DO NOTHING`,
+        [id, c.id, kind, dueDate, req.user!.id, new Date().toISOString(), new Date().toISOString()]
+      );
+      if (r.rowCount === 0) return false;
+      await writeAuditLog({
+        actorUserId: req.user!.id,
+        actorRole: req.user!.role,
+        action: 'SALE_MILESTONE_CREATED',
+        resourceType: 'case',
+        resourceId: c.id,
+        ipAddress: req.ip,
+        details: { milestoneId: id, kind, dueDate },
+        client: tx,
+      });
+      return true;
+    });
+    if (!created) {
+      res.status(409).json({ error: 'Ce jalon est déjà enregistré pour ce dossier.' });
+      return;
+    }
+    res.status(201).json(await loadSaleTracking(db, c.id));
   });
 }

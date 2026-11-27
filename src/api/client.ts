@@ -224,6 +224,20 @@ export const api = {
       token
     ),
 
+  createSaleCondition: (caseId: string, body: { kind: string; dueDate: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/conditions`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
+  createSaleMilestone: (caseId: string, body: { kind: string; dueDate: string }, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token
+    ),
+
   setDiagnosticStatus: (
     caseId: string,
     diagnosticId: string,
