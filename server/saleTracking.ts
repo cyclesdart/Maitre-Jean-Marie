@@ -43,6 +43,15 @@ export function isIsoDate(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 }
 
+/** Bornes d'une échéance saisie : écarte les fautes de frappe grossières (année 0202 ou 20260). */
+export const DUE_DATE_MIN = '2000-01-01';
+export const DUE_DATE_MAX = '2100-12-31';
+
+/** Date ISO valide et dans les bornes de saisie. Une date passée reste autorisée (régularisation). */
+export function isAcceptableDueDate(value: unknown): value is string {
+  return isIsoDate(value) && value >= DUE_DATE_MIN && value <= DUE_DATE_MAX;
+}
+
 export function diagnosticState(status: DiagnosticStatus, validUntil: string | null, today: string): DiagnosticState {
   if (status === 'MISSING') return 'MISSING';
   if (status === 'REJECTED') return 'REJECTED';
