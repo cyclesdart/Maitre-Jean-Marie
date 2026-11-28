@@ -276,8 +276,11 @@ test('Timon : corps JSON signé HMAC-SHA256, secret jamais en argument ni en sor
     const call = s.calls()[0];
     const body = call[call.indexOf('--data-binary') + 1];
     const header = call[call.indexOf('-H', call.indexOf('Content-Type: application/json')) + 1];
-    const expected = createHmac('sha256', SECRET).update(body).digest('hex');
-    assert.equal(header, `X-Timon-Signature: ${expected}`);
+    const sigHeader = call.filter((a) => a.startsWith('X-Timon-Signature: '))[0];
+    const ts = call.filter((a) => a.startsWith('X-Timon-Timestamp: '))[0].split(': ')[1];
+    assert.ok(Math.abs(Number(ts) - Date.now() / 1000) < 60, 'timestamp courant en secondes');
+    const expected = createHmac('sha256', SECRET).update(`${ts}.${body}`).digest('hex');
+    assert.equal(sigHeader, `X-Timon-Signature: ${expected}`);
     assert.equal(call.includes(URL_T), true);
     assert.equal(JSON.parse(body).host, 'vps-test');
     assert.equal(call.join(' ').includes(SECRET), false, 'secret absent des arguments de curl');
@@ -287,7 +290,15 @@ test('Timon : corps JSON signé HMAC-SHA256, secret jamais en argument ni en sor
     assert.equal(custom.status, 0);
     const c2 = s.calls()[1];
     const b2 = c2[c2.indexOf('--data-binary') + 1];
-    assert.ok(c2.includes(`X-Sig: sha256=${createHmac('sha256', SECRET).update(b2).digest('hex')}`));
+    const t2 = c2.filter((a) => a.startsWith('X-Timon-Timestamp: '))[0].split(': ')[1];
+    assert.ok(c2.includes(`X-Sig: sha256=${createHmac('sha256', SECRET).update(`${t2}.${b2}`).digest('hex')}`));
+
+    const bf = s.run(['--test'], { ...env, TIMON_SIGNED_ORDER: 'body_first', TIMON_SIGNED_SEPARATOR: '' });
+    assert.equal(bf.status, 0);
+    const c3 = s.calls()[2];
+    const b3 = c3[c3.indexOf('--data-binary') + 1];
+    const t3 = c3.filter((a) => a.startsWith('X-Timon-Timestamp: '))[0].split(': ')[1];
+    assert.ok(c3.includes(`X-Timon-Signature: ${createHmac('sha256', SECRET).update(`${b3}${t3}`).digest('hex')}`));
 
     const noSecret = s.run([], { ...env, TIMON_WEBHOOK_SECRET: '' }, 'exited false 0');
     assert.equal(noSecret.status, 2);
