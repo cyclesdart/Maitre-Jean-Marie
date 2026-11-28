@@ -17,6 +17,7 @@ uploads/
 founder/
 *.zip
 !deploy/ovh/.env.production.example
+!deploy/ovh/.env.storage.example
 deploy/ovh/secrets/
 
 # Certificats locaux (jamais dans le dépôt)

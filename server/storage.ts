@@ -58,7 +58,8 @@ export async function putEncryptedObject(
           Key: key,
           Body: ciphertext,
           ContentType: 'application/octet-stream',
-          ServerSideEncryption: 'AES256',
+          // Le contenu est déjà chiffré par l'application (AES-256-GCM). SSE-S3 est facultatif : S3_SERVER_SIDE_ENCRYPTION=none le retire.
+          ...(cfg.s3ServerSideEncryption === 'none' ? {} : { ServerSideEncryption: 'AES256' as const }),
           Metadata: metadata,
         })
       );

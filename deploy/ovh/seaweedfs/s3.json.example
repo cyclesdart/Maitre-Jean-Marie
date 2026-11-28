@@ -1,0 +1,18 @@
+{
+  "identities": [
+    {
+      "name": "lrp_api",
+      "credentials": [
+        {
+          "accessKey": "REPLACE_WITH_GENERATED_ACCESS_KEY",
+          "secretKey": "REPLACE_WITH_GENERATED_SECRET_KEY"
+        }
+      ],
+      "actions": [
+        "Read:REPLACE_WITH_BUCKET_NAME",
+        "Write:REPLACE_WITH_BUCKET_NAME",
+        "List:REPLACE_WITH_BUCKET_NAME"
+      ]
+    }
+  ]
+}

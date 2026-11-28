@@ -1,0 +1,11 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$S3_PUBLIC_HOST} {
+	# Fichiers de 15 Mo maximum côté API ; marge pour l'enveloppe de chiffrement.
+	request_body {
+		max_size 32MB
+	}
+	reverse_proxy seaweedfs:8333
+}

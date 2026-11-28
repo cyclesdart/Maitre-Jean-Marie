@@ -1,0 +1,71 @@
+# Stockage S3 des documents : SeaweedFS (Apache 2.0) en single node + Caddy (HTTPS). Pile SÉPARÉE du worker Hermes.
+# Les documents sont déjà chiffrés par l'application (AES-256-GCM) avant d'arriver ici.
+#
+# Exposition : seul Caddy publie des ports (80 pour le certificat, 443). SeaweedFS (master, volume, filer, S3)
+# n'est joignable que par le réseau Docker interne : aucun port de SeaweedFS n'est publié sur le VPS.
+# Données : volume Docker nommé « seaweedfs-data » (survit à restart, down et à la mise à jour de l'image ;
+# PERDU par « down -v » ou « docker volume rm »). Ce n'est PAS une sauvegarde : prévoir une copie hors VPS.
+#
+# Fichiers non versionnés : deploy/ovh/.env.storage (copie de .env.storage.example) et deploy/ovh/secrets/s3.json
+# (copie de seaweedfs/s3.json.example avec les vraies clés, chmod 600). Script : ./deploy-storage.sh
+
+name: lrp-storage
+
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.55
+    command:
+      - server
+      - -dir=/data
+      - -master.volumeSizeLimitMB=1024
+      - -volume.max=100
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+    restart: unless-stopped
+    expose:
+      - "8333"
+    volumes:
+      - seaweedfs-data:/data
+      - ./secrets/s3.json:/etc/seaweedfs/s3.json:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    depends_on:
+      - seaweedfs
+    environment:
+      S3_PUBLIC_HOST: ${S3_PUBLIC_HOST:?S3_PUBLIC_HOST manquant dans .env.storage}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL manquant dans .env.storage}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./seaweedfs/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  seaweedfs-data:
+  caddy-data:
+  caddy-config:
