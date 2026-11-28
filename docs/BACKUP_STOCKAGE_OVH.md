@@ -109,6 +109,8 @@ Un échec laisse un code de sortie non nul et écrit `~/.lrp-backup/last-failure
 
 Trois objets sont rapatriés depuis OVH. Déchiffrez-en un avec l'application et `DOC_ENCRYPTION_MASTER_KEY` pour confirmer que la chaîne complète fonctionne, puis supprimez le dossier : `rm -r ~/restore-test`.
 
+La base de données a sa propre sauvegarde : voir `docs/BACKUP_BASE_DONNEES.md`.
+
 ## Limites connues
 
 - `--immutable` : si un objet est modifié à la source après avoir été sauvegardé, la copie échoue pour cet objet (alerte volontaire). L'application écrit chaque document sous une clé nouvelle, ce cas ne doit pas se produire.
