@@ -2,7 +2,7 @@
 
 Ce guide déploie **uniquement le worker Hermes**. L'application (front + API) reste sur Netlify, la base sur Supabase.
 
-**État :** préparé, non testé. Docker n'est pas installé sur la machine de développement, donc rien de `deploy/ovh/` n'a été exécuté. Le premier déploiement sert de test. Les écrans de Supabase, Netlify et OVH changent : les chemins de menu ci-dessous sont à vérifier dans leur documentation.
+**État :** déployé et exploité depuis le 2026-11-26 (modèle réel DeepSeek, lecture minimale D17 appliquée le 2026-11-28). Docker n'est pas installé sur la machine de développement : tout ce qui touche `deploy/ovh/` se vérifie sur le VPS. Les écrans de Supabase, Netlify et OVH changent : les chemins de menu ci-dessous sont à vérifier dans leur documentation.
 
 ## 1. Qui fait quoi
 
@@ -11,6 +11,8 @@ Ce guide déploie **uniquement le worker Hermes**. L'application (front + API) r
 | Application (front + API) | Netlify | Console du facilitateur, approbation et exécution des propositions, interrupteur d'arrêt |
 | Base de données | Supabase (PostgreSQL) | Dossiers, `hermes_actions`, audit |
 | Worker Hermes | VPS OVH | Lit les dossiers, **écrit seulement des propositions** (PROPOSED) |
+
+Le VPS héberge aussi, **hors de ce dépôt**, un conteneur FreeLLMAPI et un reverse proxy Caddy, et sert à d'autres activités du fondateur : ne supposez pas que le serveur n'exécute que Hermes (voir `deploy/ovh/README.md`).
 
 Le worker **ne parle pas à Netlify** à l'étape 1 : il lit et écrit directement dans la base Supabase. Le lien avec Netlify passe donc par la base :
 
@@ -23,7 +25,7 @@ L'approbation et l'exécution d'une relance se font dans l'application Netlify, 
 ## 2. Prérequis côté Netlify et Supabase (avant le VPS)
 
 1. **Fusionner le code dans `main`** et laisser Netlify redéployer : les routes `/facilitation/propositions` et l'onglet « Propositions » doivent exister.
-2. **Appliquer la migration 012 sur Supabase** depuis votre machine (pas depuis le VPS) :
+2. **Appliquer les migrations sur Supabase** depuis votre machine (pas depuis le VPS). Le worker attend le schéma complet (016 à ce jour) :
    - renseigner `MIGRATION_DATABASE_URL` (connexion directe ou session, pas le pooler en mode transaction sur le port 6543, que le script de migration refuse) ;
    - fournir le certificat racine de Supabase par `DATABASE_SSL_CA_PATH` (sans lui, la connexion échoue avec `SELF_SIGNED_CERT_IN_CHAIN`, comme lors du test précédent ; ne désactivez jamais la vérification TLS) ;
    - lancer `npm run migrate:status`, puis `npm run migrate:up`.
@@ -45,7 +47,7 @@ L'approbation et l'exécution d'une relance se font dans l'application Netlify, 
 ## 4 bis. Créer le rôle limité du worker
 
 1. Dans l'éditeur SQL du projet **de test** (`lrp-test`), ouvrez `deploy/ovh/hermes_worker_role.sql`, générez un mot de passe (`openssl rand -base64 32 | tr -d '/+=' | cut -c1-40`) et remplacez `REPLACE_WITH_GENERATED_PASSWORD` **dans l'éditeur uniquement**.
-2. Exécutez le script. La dernière requête affiche 14 lignes : la colonne `ok` doit être `true` partout.
+2. Exécutez le script. La dernière requête affiche une ligne par vérification : la colonne `ok` doit être `true` partout. Pour un rôle déjà créé, voir `deploy/ovh/hermes_worker_minimal_read.sql` (passage à la lecture minimale par colonnes : déployer d'abord le nouveau code du worker, exécuter ensuite le script).
 3. Supprimez la requête de l'historique de l'éditeur (elle contient le mot de passe).
 4. Testez le worker contre `lrp-test` avec ce rôle (voir ci-dessous) avant de répéter l'opération en production.
 
@@ -81,7 +83,7 @@ nano .env.production       # remplacer DATABASE_URL ; laisser HERMES_ENABLED="fa
 - `DATABASE_SSL_REJECT_UNAUTHORIZED` n'est pas `"true"` ;
 - `.env.production` contient `SESSION_SECRET`, `S3_SECRET_ACCESS_KEY`, `DOC_ENCRYPTION_MASTER_KEY` ou `GEMINI_API_KEY` : le worker n'en a pas besoin, ne les mettez pas sur ce serveur.
 
-Il construit l'image, démarre le worker, attend 15 secondes et vérifie qu'il tourne. Si la migration 012 manque, le worker s'arrête avec « Schéma base de données non initialisé » : appliquez-la (section 2) puis relancez.
+Il construit l'image, démarre le worker, attend 15 secondes et vérifie qu'il tourne. Si une migration manque, le worker s'arrête avec « Schéma base de données non initialisé » : appliquez-la (section 2) puis relancez.
 
 Commandes utiles : `./deploy.sh --status` (état et journal), `./deploy.sh --stop`.
 
@@ -93,20 +95,41 @@ Commandes utiles : `./deploy.sh --status` (état et journal), `./deploy.sh --sto
 4. Mettre `HERMES_ENABLED="true"` sur Netlify (section 2, étape 3) avant d'approuver une relance, sinon l'exécution reste en attente.
 5. L'administrateur peut tout arrêter à tout moment avec « Arrêter l'automatisation » : le worker le relit à chaque passage.
 
-À l'étape 1, le modèle est factice (`HERMES_MODEL="fake"`) : aucun appel externe, aucun fichier envoyé à un tiers.
+Le modèle est réglé par `HERMES_MODEL` : `"fake"` (déterministe, aucun appel externe, pour un premier démarrage) ou `"llm"` (fournisseurs de `HERMES_LLM_ORDER`, aujourd'hui DeepSeek seul ; les données envoyées sont pseudonymisées, voir `docs/FICHE_JURISTE_HERMES.md`).
 
 ## 7. Contrôles et exploitation
 
 - Journal : `docker compose --env-file .env.production logs -f hermes`.
 - Mise à jour : `git pull && cd deploy/ovh && ./deploy.sh`.
 - Si le schéma de la base change, appliquer les migrations **avant** de redémarrer le worker (depuis votre machine, section 2).
-- Pas de supervision ni d'alerte en place : si le worker tombe, personne n'est prévenu. À prévoir.
+- **Surveillance** : voir « Alertes » ci-dessous.
 - Pas de sauvegarde sur le VPS : il ne stocke rien (tout est dans Supabase).
+
+### Alertes (surveillance du worker)
+
+`deploy/ovh/monitor-worker.sh` tourne par cron toutes les 5 minutes et envoie un message (webhook Discord ou Slack, e-mail facultatif) si le conteneur n'est plus `running`, redémarre en boucle, n'a terminé aucune passe depuis 15 minutes ou accumule des erreurs de passe. Il envoie un seul message par problème, un rappel toutes les heures tant qu'il dure, puis un message « rétabli ». Le message ne contient ni extrait de journal, ni URL, ni secret.
+
+Installation sur le VPS, **après avoir déployé la version qui écrit le signal de vie** (`Passe Hermes terminée`, sans quoi les anciens journaux se lisent par les lignes de dossier) :
+
+```bash
+cd ~/lrp && git pull --ff-only origin main
+cp deploy/ovh/hermes-monitor.env.example ~/.hermes-monitor.env
+chmod 600 ~/.hermes-monitor.env
+nano ~/.hermes-monitor.env          # renseigner ALERT_WEBHOOK_URL (et, si souhaité, HEARTBEAT_URL)
+deploy/ovh/monitor-worker.sh --test      # un message de test doit arriver sur le canal
+deploy/ovh/monitor-worker.sh --status    # doit afficher « OK : aucun problème détecté »
+crontab -e                               # ajouter la ligne ci-dessous
+```
+```
+*/5 * * * * PATH=/usr/local/bin:/usr/bin:/bin /home/ubuntu/lrp/deploy/ovh/monitor-worker.sh >> /home/ubuntu/hermes-monitor.log 2>&1
+```
+Vérifier l'alerte réelle : `./deploy.sh --stop`, attendre au plus 5 minutes (message « PROBLÈME »), puis `./deploy.sh` (message « rétabli »).
+
+**Limite** : le script ne peut pas prévenir si le VPS entier ou cron s'arrête. Pour ce cas, renseigner `HEARTBEAT_URL` avec un service de signal de vie externe (type healthchecks.io) qui alerte quand les signaux cessent.
 
 ## 8. Points ouverts et risques à connaître
 
-1. **Droits de la base : rôle `hermes_worker`.** Ne mettez **pas** la `DATABASE_URL` de l'application sur le VPS : elle donne tous les droits. Le script [`deploy/ovh/hermes_worker_role.sql`](../deploy/ovh/hermes_worker_role.sql) crée un rôle limité (lecture des tables de dossiers, insertion dans `hermes_actions` et `audit_logs`, verrous dans `hermes_settings`, aucune modification de dossier, aucun accès aux mots de passe). Il est **non testé** : à exécuter d'abord sur le projet de test, puis en production, après avoir vérifié que Supabase accepte un rôle `BYPASSRLS`. Voir la section 4 bis.
-   **Limite restante :** le worker lit encore des données personnelles (texte OCR des pièces, noms, messages des héritiers) parce que `getCaseDetail` charge tout le dossier. Un rôle limité réduit ce qu'un vol d'identifiants permet d'écrire, pas ce qu'il permet de lire. Une lecture dédiée aux seules colonnes utiles est un chantier à part.
+1. **Droits de la base : rôle `hermes_worker`.** Ne mettez **pas** la `DATABASE_URL` de l'application sur le VPS : elle donne tous les droits. Le rôle limité ([`hermes_worker_role.sql`](../deploy/ovh/hermes_worker_role.sql)) n'écrit que dans `hermes_actions`, ses verrous et le journal d'audit, et ne lit que des **colonnes précises** (décision D17, `server/hermes/minimalRead.ts`) : plus de texte OCR, de noms, de messages d'héritiers, de noms de fichiers ni de destinataires, et aucun droit sur la table des utilisateurs. La liste de colonnes du code et les `GRANT` sont vérifiés identiques par un test. Reste à la charge du juriste le périmètre de la pseudonymisation des données envoyées au modèle : voir `docs/FICHE_JURISTE_HERMES.md`.
 2. **Antivirus de l'application Netlify.** Une fonction Netlify ne peut pas faire tourner ClamAV. En production, le code exige un accès à un serveur clamd **par TLS** (`CLAMAV_HOST` avec `CLAMAV_TLS=true`) ou par socket Unix. Aucun clamd distant n'est défini dans l'infrastructure décrite : sans lui, le dépôt de pièces reste bloqué (fail-closed). Décision ouverte ; le VPS OVH pourrait l'héberger, mais ce n'est pas ce guide.
 3. **Gemini.** Garder `GEMINI_API_KEY` vide, sur le VPS et sur Netlify, tant que la pseudonymisation n'existe pas : avec une clé, les pièces complètes partent chez Google.
 4. **Délai de relance** (168 h par défaut) : valeur provisoire, à fixer avec le juriste.
