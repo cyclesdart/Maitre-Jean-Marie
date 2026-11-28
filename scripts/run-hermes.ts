@@ -33,6 +33,9 @@ async function pass(json: boolean): Promise<void> {
       );
     }
   }
+  // Signal de vie lu par deploy/ovh/monitor-worker.sh. Sur stderr : la sortie --json reste du JSON pur.
+  const created = results.reduce((n, r) => n + r.proposals.filter((p) => p.created).length, 0);
+  process.stderr.write(`Passe Hermes terminée : ${results.length} dossier(s), ${created} proposition(s) créée(s).\n`);
 }
 
 async function main(): Promise<void> {
