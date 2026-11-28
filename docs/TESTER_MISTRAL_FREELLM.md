@@ -33,7 +33,7 @@ FREELLM_API_KEY="sk-local"          # remplacer par la clé du proxy si son inte
 FREELLM_MODEL=""                    # vide = champ « model » omis ; à fixer avec --list-models
 # FREELLM_TIMEOUT_MS="60000"        # modèle gratuit : plus lent, délai plus large
 ```
-FreeLLMAPI doit lui-même disposer de clés de fournisseurs amont (à ajouter dans son interface d'administration, d'après son README) : sans elles, il n'a rien à relayer. Dans Docker, le worker utilise `http://freellmapi:3001/v1` (voir `deploy/ovh/docker-compose.freellm.yml`, `WITH_FREELLM=1 ./deploy.sh`) ; ce n'est pas utile pour les tests locaux.
+D'après son README, FreeLLMAPI stocke lui-même des clés de fournisseurs amont (chiffrées) et choisit parmi elles : vérifie dans son interface qu'il en a configuré, sans quoi il n'aura rien à relayer. Je n'ai pas vérifié ce point sur ton installation. Dans Docker, le worker utilise `http://freellmapi:3001/v1` (voir `deploy/ovh/docker-compose.freellm.yml`, `WITH_FREELLM=1 ./deploy.sh`) ; ce n'est pas utile pour les tests locaux.
 
 ## 3. Contrôler chaque fournisseur
 ```bash
