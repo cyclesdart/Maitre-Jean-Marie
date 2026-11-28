@@ -37,6 +37,9 @@ EMAIL="${ALERT_EMAIL:-}"
 TIMON_URL="${TIMON_WEBHOOK_URL:-}"
 TIMON_SECRET="${TIMON_WEBHOOK_SECRET:-}"
 TIMON_HEADER="${TIMON_SIGNATURE_HEADER:-X-Timon-Signature}"
+TIMON_TS_HEADER="${TIMON_TIMESTAMP_HEADER:-X-Timon-Timestamp}"
+TIMON_ORDER="${TIMON_SIGNED_ORDER:-timestamp_first}"   # timestamp_first : « ts.corps » ; body_first : « corps.ts »
+TIMON_SEP="${TIMON_SIGNED_SEPARATOR-.}"                # séparateur entre les deux (vide autorisé)
 TIMON_PREFIX="${TIMON_SIGNATURE_PREFIX:-}"   # ex. « sha256= » si Timon attend ce préfixe
 HEARTBEAT_URL="${HEARTBEAT_URL:-}"
 
@@ -134,9 +137,12 @@ send() {   # $1 = titre, $2 = corps
     # Corps JSON signé : HMAC-SHA256 hexadécimal du corps exact envoyé. Le secret passe par l'environnement (jamais par argv).
     local tpayload sig
     tpayload="{\"title\":\"$(json_escape "$title")\",\"body\":\"$(json_escape "$body")\",\"text\":\"$(json_escape "$text")\",\"host\":\"$(json_escape "$HOST_LABEL")\"}"
-    sig="$(printf '%s' "$tpayload" | TIMON_KEY="$TIMON_SECRET" perl -MDigest::SHA=hmac_sha256_hex -e 'local $/; print hmac_sha256_hex(<STDIN>, $ENV{TIMON_KEY})' 2>/dev/null)"
+    local ts signed
+    ts="$(date +%s)"
+    if [ "$TIMON_ORDER" = "body_first" ]; then signed="$tpayload$TIMON_SEP$ts"; else signed="$ts$TIMON_SEP$tpayload"; fi
+    sig="$(printf '%s' "$signed" | TIMON_KEY="$TIMON_SECRET" perl -MDigest::SHA=hmac_sha256_hex -e 'local $/; print hmac_sha256_hex(<STDIN>, $ENV{TIMON_KEY})' 2>/dev/null)"
     if [ -n "$sig" ]; then
-      "$CURL" -fsS -m 10 -H 'Content-Type: application/json' -H "$TIMON_HEADER: $TIMON_PREFIX$sig" --data-binary "$tpayload" "$TIMON_URL" >/dev/null 2>&1 && ok=0
+      "$CURL" -fsS -m 10 -H 'Content-Type: application/json' -H "$TIMON_TS_HEADER: $ts" -H "$TIMON_HEADER: $TIMON_PREFIX$sig" --data-binary "$tpayload" "$TIMON_URL" >/dev/null 2>&1 && ok=0
     fi
   fi
   if [ -n "$EMAIL" ] && command -v "$MAIL" >/dev/null 2>&1; then
