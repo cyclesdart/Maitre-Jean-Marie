@@ -148,7 +148,7 @@ nano secrets/s3.json            # clés générées (openssl rand), nom du bucke
 ./deploy-storage.sh && ./deploy-storage.sh --create-bucket
 ```
 
-Le volume `seaweedfs-data` survit aux redémarrages, mais **n'est pas une sauvegarde** (perdu par `docker compose down -v`). Netlify : `STORAGE_BACKEND=s3`, `S3_ENDPOINT=https://s3.m432hz.com`, `S3_REGION=us-east-1`, `S3_FORCE_PATH_STYLE=true`, `S3_SERVER_SIDE_ENCRYPTION=none`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
+Le volume `seaweedfs-data` survit aux redémarrages, mais **n'est pas une sauvegarde** (perdu par `docker compose down -v`). Sauvegarde nocturne vers OVH Object Storage : voir `docs/BACKUP_STOCKAGE_OVH.md`. Netlify : `STORAGE_BACKEND=s3`, `S3_ENDPOINT=https://s3.m432hz.com`, `S3_REGION=us-east-1`, `S3_FORCE_PATH_STYLE=true`, `S3_SERVER_SIDE_ENCRYPTION=none`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
 
 ## 10. Antivirus ClamAV (pile séparée, TLS + certificat client)
 
