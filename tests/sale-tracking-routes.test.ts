@@ -96,7 +96,7 @@ test('marquer reçu / refusé : états recalculés côté serveur, validations d
   assert.equal(rej.state, 'REJECTED');
   assert.equal(rej.validUntil, null, 'une date n’est pas conservée pour un diagnostic refusé');
 
-  assert.equal((await post(status(dpe.id), fac, { status: 'MISSING' })).status, 400);
+  assert.equal((await post(status(dpe.id), fac, { status: 'LIBRE' })).status, 400);
   assert.equal((await post(status(dpe.id), fac, { status: 'RECEIVED', validUntil: '31/12/2099' })).status, 400);
   assert.equal((await post(status(dpe.id), fac, { status: 'RECEIVED', issuedAt: '2026-05-01', validUntil: '2026-01-01' })).status, 400);
   assert.equal((await post(status('inconnu'), fac, { status: 'RECEIVED' })).status, 404);

@@ -252,6 +252,34 @@ export const api = {
       token
     ),
 
+  reopenSaleCondition: (caseId: string, conditionId: string, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/conditions/${encodeURIComponent(conditionId)}/reopen`,
+      { method: 'POST' },
+      token
+    ),
+
+  deleteSaleCondition: (caseId: string, conditionId: string, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/conditions/${encodeURIComponent(conditionId)}`,
+      { method: 'DELETE' },
+      token
+    ),
+
+  reopenSaleMilestone: (caseId: string, milestoneId: string, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones/${encodeURIComponent(milestoneId)}/reopen`,
+      { method: 'POST' },
+      token
+    ),
+
+  deleteSaleMilestone: (caseId: string, milestoneId: string, token: string) =>
+    apiFetch<SaleTrackingResponse>(
+      `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones/${encodeURIComponent(milestoneId)}`,
+      { method: 'DELETE' },
+      token
+    ),
+
   completeSaleMilestone: (caseId: string, milestoneId: string, body: { doneAt: string }, token: string) =>
     apiFetch<SaleTrackingResponse>(
       `/api/v1/facilitation/cases/${encodeURIComponent(caseId)}/milestones/${encodeURIComponent(milestoneId)}/complete`,
@@ -269,7 +297,7 @@ export const api = {
   setDiagnosticStatus: (
     caseId: string,
     diagnosticId: string,
-    body: { status: 'RECEIVED' | 'REJECTED'; issuedAt?: string; validUntil?: string },
+    body: { status: 'RECEIVED' | 'REJECTED' | 'MISSING'; issuedAt?: string; validUntil?: string },
     token: string
   ) =>
     apiFetch<SaleTrackingResponse>(

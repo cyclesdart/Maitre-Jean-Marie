@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ListChecks, Pencil, Plus, X } from 'lucide-react';
+import { Check, ListChecks, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { CaseSummary, SaleTrackingResponse, UserSession } from '../shared/types';
 
@@ -121,6 +121,29 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
     await run(() => api.completeSaleMilestone(caseId, id, { doneAt }, session.token), 'Jalon marqué réalisé.');
   }
 
+  async function resetDiagnostic(id: string) {
+    await run(() => api.setDiagnosticStatus(caseId, id, { status: 'MISSING' }, session.token), 'Diagnostic remis à « manquant ».');
+  }
+
+  async function reopenCondition(id: string) {
+    await run(() => api.reopenSaleCondition(caseId, id, session.token), 'Condition rouverte : elle est de nouveau en cours.');
+  }
+
+  async function reopenMilestone(id: string) {
+    await run(() => api.reopenSaleMilestone(caseId, id, session.token), 'Jalon rouvert : il n’est plus marqué réalisé.');
+  }
+
+  // Suppression définitive : confirmation explicite ; les valeurs restent dans le journal d'audit.
+  async function deleteItem(kind: 'condition' | 'milestone', id: string) {
+    const label = kind === 'condition' ? 'cette condition suspensive' : 'ce jalon';
+    if (!window.confirm(`Supprimer ${label} ? La suppression est définitive (les valeurs restent dans le journal d’audit).`)) return;
+    if (edit?.id === id) setEdit(null);
+    await run(
+      () => (kind === 'condition' ? api.deleteSaleCondition(caseId, id, session.token) : api.deleteSaleMilestone(caseId, id, session.token)),
+      kind === 'condition' ? 'Condition supprimée.' : 'Jalon supprimé.'
+    );
+  }
+
   async function saveDates(e: React.FormEvent) {
     e.preventDefault();
     if (!edit || !data) return;
@@ -223,6 +246,16 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
                       >
                         <X className="w-3.5 h-3.5" /> Refusé
                       </button>
+                      {d.status !== 'MISSING' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => resetDiagnostic(d.id)}
+                          className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4 hover:text-[#111111] disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Remettre à manquant
+                        </button>
+                      )}
                     </div>
                   </li>
                 ))}
@@ -279,12 +312,30 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
                           </button>
                         </>
                       )}
+                      {c.status !== 'PENDING' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => reopenCondition(c.id)}
+                          className="flex items-center gap-1 px-3 py-1.5 bg-white border border-[#111111] text-[#111111] text-xs font-semibold hover:bg-[#F3F2EE] disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Rouvrir
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setEdit(edit?.id === c.id ? null : { kind: 'condition', id: c.id, dueDate: c.dueDate, closedAt: c.resolvedAt ?? '' })}
                         className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4 hover:text-[#111111]"
                       >
                         <Pencil className="w-3.5 h-3.5" /> Corriger les dates
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => deleteItem('condition', c.id)}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#DC2626] underline underline-offset-4 hover:text-[#991B1B] disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Supprimer
                       </button>
                     </div>
                     {edit?.id === c.id && (
@@ -382,12 +433,30 @@ export function SaleTrackingPanel({ session, cases }: SaleTrackingPanelProps) {
                           </button>
                         </>
                       )}
+                      {m.doneAt && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => reopenMilestone(m.id)}
+                          className="flex items-center gap-1 px-3 py-1.5 bg-white border border-[#111111] text-[#111111] text-xs font-semibold hover:bg-[#F3F2EE] disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> Rouvrir
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setEdit(edit?.id === m.id ? null : { kind: 'milestone', id: m.id, dueDate: m.dueDate, closedAt: m.doneAt ?? '' })}
                         className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#4A4945] underline underline-offset-4 hover:text-[#111111]"
                       >
                         <Pencil className="w-3.5 h-3.5" /> Corriger les dates
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => deleteItem('milestone', m.id)}
+                        className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#DC2626] underline underline-offset-4 hover:text-[#991B1B] disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Supprimer
                       </button>
                     </div>
                     {edit?.id === m.id && (
