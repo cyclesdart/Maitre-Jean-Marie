@@ -1247,6 +1247,8 @@ export interface StorageConfig {
   s3Region?: string;
   s3Endpoint?: string;
   s3ForcePathStyle?: boolean;
+  /** En-tête SSE-S3 envoyé au dépôt. « none » : aucun en-tête (SeaweedFS, certains stockages S3). Défaut : AES256. */
+  s3ServerSideEncryption?: 'AES256' | 'none';
   s3AccessKeyId?: string;
   s3SecretAccessKey?: string;
   localEncryptedDir: string;
@@ -1261,6 +1263,12 @@ export function getStorageConfig(): StorageConfig {
   const region = sanitizeOptionalEnvInDev(process.env.S3_REGION, { strict, env }) || 'eu-west-3';
   const accessKeyId = sanitizeOptionalEnvInDev(process.env.S3_ACCESS_KEY_ID, { strict, env });
   const secretAccessKey = sanitizeOptionalEnvInDev(process.env.S3_SECRET_ACCESS_KEY, { strict, env });
+
+  const sseRaw = (process.env.S3_SERVER_SIDE_ENCRYPTION ?? '').trim();
+  if (sseRaw !== '' && sseRaw !== 'AES256' && sseRaw !== 'none') {
+    throw new Error('S3_SERVER_SIDE_ENCRYPTION invalide : "AES256" (défaut) ou "none" attendu.');
+  }
+  const serverSideEncryption: 'AES256' | 'none' = sseRaw === 'none' ? 'none' : 'AES256';
 
   if (strict) {
     if (requested !== 's3') {
@@ -1280,6 +1288,7 @@ export function getStorageConfig(): StorageConfig {
       s3Region: region,
       s3Endpoint: sanitizeOptionalEnvInDev(process.env.S3_ENDPOINT, { strict, env }),
       s3ForcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true',
+      s3ServerSideEncryption: serverSideEncryption,
       s3AccessKeyId: accessKeyId,
       s3SecretAccessKey: secretAccessKey,
       localEncryptedDir: path.resolve(process.cwd(), 'uploads', 'encrypted'),

@@ -135,3 +135,17 @@ Vérifier l'alerte réelle : `./deploy.sh --stop`, attendre au plus 5 minutes (m
 3. **Gemini.** Garder `GEMINI_API_KEY` vide, sur le VPS et sur Netlify, tant que la pseudonymisation n'existe pas : avec une clé, les pièces complètes partent chez Google.
 4. **Délai de relance** (168 h par défaut) : valeur provisoire, à fixer avec le juriste.
 5. **Textes légaux** (hébergeurs, sous-traitants) : à valider avec le juriste.
+
+## 9. Stockage S3 des documents (SeaweedFS + Caddy, pile séparée)
+
+Pile `deploy/ovh/docker-compose.seaweedfs.yml`, indépendante du worker. Netlify l'appelle en HTTPS (`https://s3.m432hz.com`). Seul Caddy publie des ports (80, 443) ; SeaweedFS reste sur le réseau Docker interne.
+
+```bash
+cd ~/lrp/deploy/ovh
+cp .env.storage.example .env.storage && nano .env.storage           # ACME_EMAIL, S3_BUCKET
+cp seaweedfs/s3.json.example secrets/s3.json && chmod 600 secrets/s3.json
+nano secrets/s3.json            # clés générées (openssl rand), nom du bucket partout
+./deploy-storage.sh && ./deploy-storage.sh --create-bucket
+```
+
+Le volume `seaweedfs-data` survit aux redémarrages, mais **n'est pas une sauvegarde** (perdu par `docker compose down -v`). Netlify : `STORAGE_BACKEND=s3`, `S3_ENDPOINT=https://s3.m432hz.com`, `S3_REGION=us-east-1`, `S3_FORCE_PATH_STYLE=true`, `S3_SERVER_SIDE_ENCRYPTION=none`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
