@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -259,6 +260,38 @@ test('configuration : sans canal d’alerte code 2 avec message clair ; option i
     fs.writeFileSync(path.join(s.dir, 'hermes.env'), `ALERT_WEBHOOK_URL='${WEBHOOK}'\nHERMES_HOST_LABEL='depuis-fichier'\n`, { mode: 0o600 });
     assert.equal(s.run([], { ALERT_WEBHOOK_URL: '', HERMES_HOST_LABEL: '', HERMES_MONITOR_CONFIG: path.join(s.dir, 'hermes.env') }, 'exited false 0').status, 1);
     assert.match(s.payloads()[0].content, /Hôte : depuis-fichier/);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test('Timon : corps JSON signé HMAC-SHA256, secret jamais en argument ni en sortie, secret obligatoire', () => {
+  const s = sandbox();
+  try {
+    const SECRET = 'timon-test-secret-abc';
+    const URL_T = 'http://127.0.0.1:3100/api/triggers/hooks/alerte-test';
+    const env = { ALERT_WEBHOOK_URL: '', TIMON_WEBHOOK_URL: URL_T, TIMON_WEBHOOK_SECRET: SECRET };
+    const r = s.run([], env, 'exited false 0');
+    assert.equal(r.status, 1);
+    const call = s.calls()[0];
+    const body = call[call.indexOf('--data-binary') + 1];
+    const header = call[call.indexOf('-H', call.indexOf('Content-Type: application/json')) + 1];
+    const expected = createHmac('sha256', SECRET).update(body).digest('hex');
+    assert.equal(header, `X-Timon-Signature: ${expected}`);
+    assert.equal(call.includes(URL_T), true);
+    assert.equal(JSON.parse(body).host, 'vps-test');
+    assert.equal(call.join(' ').includes(SECRET), false, 'secret absent des arguments de curl');
+    assert.equal((r.stdout + r.stderr).includes(SECRET), false);
+
+    const custom = s.run(['--test'], { ...env, TIMON_SIGNATURE_HEADER: 'X-Sig', TIMON_SIGNATURE_PREFIX: 'sha256=' });
+    assert.equal(custom.status, 0);
+    const c2 = s.calls()[1];
+    const b2 = c2[c2.indexOf('--data-binary') + 1];
+    assert.ok(c2.includes(`X-Sig: sha256=${createHmac('sha256', SECRET).update(b2).digest('hex')}`));
+
+    const noSecret = s.run([], { ...env, TIMON_WEBHOOK_SECRET: '' }, 'exited false 0');
+    assert.equal(noSecret.status, 2);
+    assert.match(noSecret.stderr, /TIMON_WEBHOOK_SECRET/);
   } finally {
     s.cleanup();
   }

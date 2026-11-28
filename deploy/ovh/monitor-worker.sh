@@ -34,6 +34,10 @@ REMINDER_MIN="${HERMES_REMINDER_MIN:-60}"             # rappel tant que le probl
 HOST_LABEL="${HERMES_HOST_LABEL:-$(hostname 2>/dev/null || echo vps)}"
 WEBHOOK="${ALERT_WEBHOOK_URL:-}"
 EMAIL="${ALERT_EMAIL:-}"
+TIMON_URL="${TIMON_WEBHOOK_URL:-}"
+TIMON_SECRET="${TIMON_WEBHOOK_SECRET:-}"
+TIMON_HEADER="${TIMON_SIGNATURE_HEADER:-X-Timon-Signature}"
+TIMON_PREFIX="${TIMON_SIGNATURE_PREFIX:-}"   # ex. « sha256= » si Timon attend ce préfixe
 HEARTBEAT_URL="${HEARTBEAT_URL:-}"
 
 MODE="check"
@@ -45,8 +49,12 @@ case "${1:-}" in
   *) echo "Option inconnue : $1" >&2; exit 2 ;;
 esac
 
-if [ "$MODE" != "status" ] && [ "$MODE" != "dry" ] && [ -z "$WEBHOOK" ] && [ -z "$EMAIL" ]; then
-  echo "ERREUR : aucun canal d'alerte (ALERT_WEBHOOK_URL ou ALERT_EMAIL) dans $CONFIG." >&2
+if [ "$MODE" != "status" ] && [ "$MODE" != "dry" ] && [ -z "$WEBHOOK" ] && [ -z "$EMAIL" ] && [ -z "$TIMON_URL" ]; then
+  echo "ERREUR : aucun canal d'alerte (ALERT_WEBHOOK_URL, TIMON_WEBHOOK_URL ou ALERT_EMAIL) dans $CONFIG." >&2
+  exit 2
+fi
+if [ -n "$TIMON_URL" ] && [ -z "$TIMON_SECRET" ]; then
+  echo "ERREUR : TIMON_WEBHOOK_URL est défini sans TIMON_WEBHOOK_SECRET dans $CONFIG." >&2
   exit 2
 fi
 
@@ -121,6 +129,15 @@ send() {   # $1 = titre, $2 = corps
     local payload
     payload="{\"content\":\"$(json_escape "$text")\",\"text\":\"$(json_escape "$text")\"}"   # Discord lit « content », Slack « text »
     "$CURL" -fsS -m 10 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK" >/dev/null 2>&1 && ok=0
+  fi
+  if [ -n "$TIMON_URL" ]; then
+    # Corps JSON signé : HMAC-SHA256 hexadécimal du corps exact envoyé. Le secret passe par l'environnement (jamais par argv).
+    local tpayload sig
+    tpayload="{\"title\":\"$(json_escape "$title")\",\"body\":\"$(json_escape "$body")\",\"text\":\"$(json_escape "$text")\",\"host\":\"$(json_escape "$HOST_LABEL")\"}"
+    sig="$(printf '%s' "$tpayload" | TIMON_KEY="$TIMON_SECRET" perl -MDigest::SHA=hmac_sha256_hex -e 'local $/; print hmac_sha256_hex(<STDIN>, $ENV{TIMON_KEY})' 2>/dev/null)"
+    if [ -n "$sig" ]; then
+      "$CURL" -fsS -m 10 -H 'Content-Type: application/json' -H "$TIMON_HEADER: $TIMON_PREFIX$sig" --data-binary "$tpayload" "$TIMON_URL" >/dev/null 2>&1 && ok=0
+    fi
   fi
   if [ -n "$EMAIL" ] && command -v "$MAIL" >/dev/null 2>&1; then
     printf '%s\n' "$body" | "$MAIL" -s "$title" "$EMAIL" >/dev/null 2>&1 && ok=0
