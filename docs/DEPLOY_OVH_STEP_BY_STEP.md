@@ -149,3 +149,22 @@ nano secrets/s3.json            # clés générées (openssl rand), nom du bucke
 ```
 
 Le volume `seaweedfs-data` survit aux redémarrages, mais **n'est pas une sauvegarde** (perdu par `docker compose down -v`). Netlify : `STORAGE_BACKEND=s3`, `S3_ENDPOINT=https://s3.m432hz.com`, `S3_REGION=us-east-1`, `S3_FORCE_PATH_STYLE=true`, `S3_SERVER_SIDE_ENCRYPTION=none`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
+
+## 10. Antivirus ClamAV (pile séparée, TLS + certificat client)
+
+Pile `deploy/ovh/docker-compose.clamav.yml` : `clamd` (réseau Docker interne) et un proxy nginx `stream` qui publie **3311** en TLS, avec certificat client obligatoire (mTLS). Caddy ne convient pas : l'API parle le protocole binaire de clamd, pas HTTP. Le conteneur ClamAV est plafonné en mémoire (`CLAMAV_MEM_LIMIT`, 2g par défaut) pour protéger Hermes et SeaweedFS.
+
+**Sur ton poste** (jamais sur le VPS, jamais dans le dépôt) :
+```bash
+deploy/ovh/clamav/make-tls.sh            # écrit dans ~/clamav-tls : ca.key reste là
+scp ~/clamav-tls/{ca.crt,server.crt,server.key} ubuntu@<vps>:~/lrp/deploy/ovh/secrets/clamav-tls/
+```
+**Sur le VPS** :
+```bash
+cd ~/lrp/deploy/ovh && chmod 600 secrets/clamav-tls/server.key
+sudo ufw allow 3311/tcp
+./deploy-clamav.sh            # puis ./deploy-clamav.sh --status
+```
+**Netlify** : `CLAMAV_HOST=clamav.m432hz.com`, `CLAMAV_PORT=3311`, `CLAMAV_TLS=true`, `CLAMAV_TLS_REJECT_UNAUTHORIZED=true`, `CLAMAV_TLS_SERVERNAME=clamav.m432hz.com`, `CLAMAV_TLS_CA` (contenu de `ca.crt`), `CLAMAV_TLS_CERT` (contenu de `client.crt`), `CLAMAV_TLS_KEY` (contenu de `client.key`, secret).
+
+Le serveur utilise la CA privée (pas Let's Encrypt) : une seule racine de confiance, pas de partage de certificat avec Caddy. Les certificats valent 365 jours : renouveler avant l'échéance en relançant `make-tls.sh` (la CA est réutilisée), puis recopier et redéployer.
