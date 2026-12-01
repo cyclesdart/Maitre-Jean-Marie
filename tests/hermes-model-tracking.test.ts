@@ -21,7 +21,7 @@ import { checkProvider, FREELLM_UPSTREAM_WARNING } from '../scripts/check-llm-pr
 
 async function toolCallRows(caseId: string) {
   const rows = await getDb().queryAll<{ details_json: string }>(
-    `SELECT details_json FROM audit_logs WHERE action = 'HERMES_TOOL_CALL' AND resource_id = ? ORDER BY created_at ASC, id ASC`,
+    `SELECT details_json FROM audit_logs WHERE action = 'HERMES_TOOL_CALL' AND resource_id = ? ORDER BY created_at ASC, rowid ASC`,
     [caseId]
   );
   return rows.map((r) => JSON.parse(r.details_json) as { tool: string; kind: string; model?: string });
