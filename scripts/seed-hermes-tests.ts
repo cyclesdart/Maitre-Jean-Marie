@@ -175,14 +175,28 @@ export function enabledOptIns(argv: readonly string[] = process.argv): ReadonlyS
   return groups;
 }
 
-/** Scénarios sélectionnés par --only et les groupes opt-in activés (un scénario opt-in exige son flag). */
+/**
+ * Scénarios sélectionnés par --only et les groupes opt-in activés (un scénario opt-in exige son flag).
+ * --only accepte une liste séparée par des virgules, et le préfixe « case-hermes-test- » est facultatif
+ * (--only=ready,rejected,immo-overdue).
+ */
 export function selectScenarios(only: string | undefined, enabled: ReadonlySet<OptInGroup>): ScenarioDef[] {
   if (only) {
-    assertTestCaseId(only);
-    const def = SCENARIOS.find((s) => s.id === only);
-    if (!def) throw new Error(`--only=${only} : scénario inconnu. Disponibles : ${SCENARIOS.map((s) => s.id).join(', ')}`);
-    if (def.optIn && !enabled.has(def.optIn)) throw new Error(`${only} est opt-in : ajoutez --with-${def.optIn}.`);
-    return [def];
+    const ids = only
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((x) => (x.startsWith('case-hermes-test-') ? x : `case-hermes-test-${x}`));
+    if (ids.length === 0) throw new Error('--only : liste vide.');
+    const selected: ScenarioDef[] = [];
+    for (const id of ids) {
+      assertTestCaseId(id);
+      const def = SCENARIOS.find((s) => s.id === id);
+      if (!def) throw new Error(`--only=${id} : scénario inconnu. Disponibles : ${SCENARIOS.map((s) => s.id).join(', ')}`);
+      if (def.optIn && !enabled.has(def.optIn)) throw new Error(`${id} est opt-in : ajoutez --with-${def.optIn}.`);
+      if (!selected.includes(def)) selected.push(def);
+    }
+    return selected;
   }
   return SCENARIOS.filter((s) => !s.optIn || enabled.has(s.optIn));
 }

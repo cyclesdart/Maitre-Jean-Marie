@@ -140,6 +140,8 @@ npm run hermes:eval -- --providers=deepseek,mistral --runs=3 --with-immobilier
 ```
 Un fournisseur sans clé ou URL dans l'environnement est refusé avec un message clair. Les modèles ne sont pas déterministes : utiliser au moins `--runs=3`, et ne pas conclure sur un écart isolé.
 
+**Protocole détaillé Mistral contre DeepSeek** (scénarios `ready`, `rejected`, `immo-overdue`, rapport, critères d'acceptation) : voir `docs/HERMES_EVAL_MISTRAL.md`.
+
 **En production**, chaque appel d'outil (`HERMES_TOOL_CALL`) et chaque refus (`HERMES_TOOL_REFUSAL`) portent le champ `model` (fournisseur réellement utilisé). Taux de refus par fournisseur et par outil :
 ```sql
 SELECT c.m AS fournisseur, c.tool AS outil, c.appels, COALESCE(r.refus, 0) AS refus,
