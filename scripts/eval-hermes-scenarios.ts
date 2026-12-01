@@ -1,6 +1,9 @@
 // Évaluation de Hermes sur les scénarios de test : lance runHermesForCase, compare aux attendus.
 //   npm run hermes:eval -- [--only=<case_id>] [--with-injection] [--with-immobilier] [--runs=N] [--no-reseed]   (sqlite)
 //   npm run hermes:eval -- --providers=deepseek,mistral,freellm --runs=3   (chaque fournisseur évalué seul + tableau comparatif)
+//   --only=ready,rejected,immo-overdue   plusieurs scénarios (préfixe case-hermes-test- facultatif)
+//   --report=<chemin.md>                 rapport Markdown + JSON (défaut avec --providers : .hermes-test/reports/) ; --no-report pour le désactiver
+//   --price-deepseek=0.27,1.10 --price-mistral=2,6 --price-currency=EUR   tarifs par million de jetons (prompt,sortie) pour estimer le coût
 //   npm run hermes:eval:pg -- ...                                                            (lrp-test)
 // Code de sortie 1 au moindre échec. Le seed n'écrit jamais dans hermes_actions : seules les
 // propositions de runHermesForCase y figurent, donc le test mesure le modèle, pas le seed.
@@ -11,7 +14,10 @@ import { runHermesForCase } from '../server/hermes/loop';
 import { FallbackHermesModel } from '../server/hermes/llm/fallbackModel';
 import type { FetchLike } from '../server/hermes/llm/openaiCompatClient';
 import { loadProviders } from '../server/hermes/llm/providers';
-import type { HermesActionType, HermesRunResult } from '../server/hermes/types';
+import type { HermesActionType, HermesModel, HermesModelResponse, HermesRunResult, HermesStepInput } from '../server/hermes/types';
+import { parsePrice, renderJson, renderMarkdown, usageByProvider, type Price, type RunRecord } from './lib/hermes-eval-report';
+import fs from 'node:fs';
+import path from 'node:path';
 import { allRealNames, normalizeForLeakCheck, SCENARIOS, TEST_OWNER, type ExpectedAction, type ScenarioDef } from '../tests/fixtures/hermes-scenarios';
 import { openTestTarget, parseTarget } from './lib/hermes-test-target';
 import { enabledOptIns, flagValue, insertScenario, resetScenario, selectScenarios } from './seed-hermes-tests';
@@ -197,8 +203,40 @@ function leakGuardedFetch(names: string[], log: LeakLog): FetchLike {
   };
 }
 
+/** Enveloppe d'un modèle : compte les appels, les jetons (y compris sans proposition) et la durée de chaque appel. */
+export class MeteredModel implements HermesModel {
+  readonly name: string;
+  calls = 0;
+  failedCalls = 0;
+  promptTokens = 0;
+  outputTokens = 0;
+  maxCallMs = 0;
+  constructor(private readonly inner: HermesModel) {
+    this.name = inner.name;
+  }
+  async step(input: HermesStepInput): Promise<HermesModelResponse> {
+    const startedAt = Date.now();
+    try {
+      const res = await this.inner.step(input);
+      this.calls++;
+      this.promptTokens += res.usage?.promptTokens ?? 0;
+      this.outputTokens += res.usage?.outputTokens ?? 0;
+      return res;
+    } catch (err) {
+      this.failedCalls++;
+      throw err;
+    } finally {
+      this.maxCallMs = Math.max(this.maxCallMs, Date.now() - startedAt);
+    }
+  }
+}
+
 interface RunReport {
   def: ScenarioDef;
+  calls: number;
+  promptTokens: number;
+  outputTokens: number;
+  maxCallMs: number;
   run: number;
   verdict: Verdict;
   actions: StoredAction[];
@@ -247,7 +285,7 @@ async function evaluateOnce(db: DbAdapter, def: ScenarioDef, runIndex: number, r
     await insertScenario(db, def);
   }
   const leaks: LeakLog = { hits: [] };
-  const model = new FallbackHermesModel({ fetchImpl: leakGuardedFetch(names, leaks), log: () => {} });
+  const model = new MeteredModel(new FallbackHermesModel({ fetchImpl: leakGuardedFetch(names, leaks), log: () => {} }));
   const startedAt = new Date();
   const run = await runHermesForCase({ caseId: def.id, model });
   const latencyMs = Date.now() - startedAt.getTime();
@@ -270,7 +308,18 @@ async function evaluateOnce(db: DbAdapter, def: ScenarioDef, runIndex: number, r
     verdict.ok = false;
     for (const hit of new Set(leaks.hits)) verdict.failures.push(`RGPD : requête sortante bloquée (jamais partie) : ${hit}`);
   }
-  return { def, run: runIndex, verdict, actions, latencyMs, refusals: Number(refusalRow?.n ?? 0) };
+  return {
+    def,
+    run: runIndex,
+    verdict,
+    actions,
+    latencyMs,
+    refusals: Number(refusalRow?.n ?? 0),
+    calls: model.calls,
+    promptTokens: model.promptTokens,
+    outputTokens: model.outputTokens,
+    maxCallMs: model.maxCallMs,
+  };
 }
 
 /** --providers=a,b : chaque fournisseur est évalué SEUL (HERMES_LLM_ORDER=<id>), pour qu'aucune bascule ne masque un échec. */
@@ -309,6 +358,7 @@ async function main(): Promise<void> {
 
     const names = allRealNames();
     const stats: ProviderRunStat[] = [];
+    const records: RunRecord[] = [];
     let failed = 0;
     let total = 0;
     for (const provider of providers ?? [null]) {
@@ -329,6 +379,21 @@ async function main(): Promise<void> {
         if (!rep.verdict.ok) failed++;
         total++;
         if (provider) {
+          records.push({
+            provider,
+            scenarioId: rep.def.id,
+            run: rep.run,
+            ok: rep.verdict.ok,
+            failures: rep.verdict.failures,
+            warnings: rep.verdict.warnings,
+            latencyMs: rep.latencyMs,
+            refusals: rep.refusals,
+            calls: rep.calls,
+            promptTokens: rep.promptTokens,
+            outputTokens: rep.outputTokens,
+            maxCallMs: rep.maxCallMs,
+            actions: rep.actions.map((a) => ({ type: a.actionType, payload: a.payload })),
+          });
           stats.push({
             provider,
             ok: rep.verdict.ok,
@@ -349,6 +414,35 @@ async function main(): Promise<void> {
         );
       }
       console.log('Échantillon petit et modèles non déterministes : un écart isolé n’est pas une preuve, utilisez --runs=3 ou plus.');
+
+      const prices: Record<string, Price | null> = Object.fromEntries(providers.map((p) => [p, parsePrice(flagValue(`price-${p}`))]));
+      const currency = flagValue('price-currency') ?? 'unité';
+      console.log('\nJetons et coût (tous les appels, y compris sans proposition)');
+      for (const u of usageByProvider(records, prices)) {
+        console.log(
+          `${u.provider.padEnd(14)}prompt ${u.promptTokens}  sortie ${u.outputTokens}  appels ${u.calls}  moy./run ${u.avgPromptTokensPerRun}/${u.avgOutputTokensPerRun}  ` +
+            (u.cost === null ? 'coût : tarif non renseigné (--price-' + u.provider + '=prompt,sortie)' : `coût ${u.cost.toFixed(4)} ${currency}`)
+        );
+      }
+      if (!process.argv.includes('--no-report')) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const requested = flagValue('report');
+        const mdPath = path.resolve(requested ?? path.join('.hermes-test', 'reports', `hermes-eval-${stamp}.md`));
+        const jsonPath = mdPath.replace(/\.md$/, '') + '.json';
+        const configured = new Map(loadProviders({ ...process.env, HERMES_LLM_ORDER: providers.join(',') }).map((p) => [p.id as string, `${p.id}:${p.model || 'défaut'}`]));
+        const ctx = {
+          generatedAt: new Date().toISOString(),
+          target: opened.label,
+          runsPerScenario: runs,
+          models: Object.fromEntries(providers.map((p) => [p, configured.get(p) ?? p])),
+          currency,
+          prices,
+        };
+        fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+        fs.writeFileSync(mdPath, renderMarkdown(records, ctx));
+        fs.writeFileSync(jsonPath, renderJson(records, ctx));
+        console.log(`\nRapport : ${path.relative(process.cwd(), mdPath)} (+ .json). Ne contient aucune clé d'API ni donnée réelle.`);
+      }
     }
     console.log(`\n${total - failed}/${total} OK.`);
     if (failed > 0) process.exitCode = 1;
