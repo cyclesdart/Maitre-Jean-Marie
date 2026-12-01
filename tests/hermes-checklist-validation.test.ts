@@ -176,7 +176,7 @@ test('boucle : UNKNOWN_TOOL et CASE_SCOPE_VIOLATION restent fatals (aucun retour
 
 async function refusalRows(caseId: string) {
   const rows = await getDb().queryAll<{ actor_role: string; resource_type: string; details_json: string }>(
-    `SELECT actor_role, resource_type, details_json FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL' AND resource_id = ? ORDER BY created_at ASC, id ASC`,
+    `SELECT actor_role, resource_type, details_json FROM audit_logs WHERE action = 'HERMES_TOOL_REFUSAL' AND resource_id = ? ORDER BY created_at ASC, rowid ASC`,
     [caseId]
   );
   return rows.map((r) => ({ ...r, details: JSON.parse(r.details_json) as { tool: string; model: string; message: string; attempt: number; limitReached: boolean } }));
