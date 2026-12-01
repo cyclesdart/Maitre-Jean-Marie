@@ -1252,6 +1252,15 @@ test('23. Destructive test isolation guards block staging/prod envs, same Supaba
     () =>
       assertSafeTestDatabaseTarget({
         nodeEnv: 'test',
+        testDatabaseUrl: pooler6543,
+        productionMigrationDatabaseUrl: pooler5432,
+      }),
+    /PRODUCTION_MIGRATION_DATABASE_URL/
+  );
+  assert.throws(
+    () =>
+      assertSafeTestDatabaseTarget({
+        nodeEnv: 'test',
         testDatabaseUrl: directCo,
         migrationDatabaseUrl: pooler5432,
       }),

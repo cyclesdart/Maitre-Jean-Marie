@@ -172,8 +172,17 @@ export interface DatabaseTargetConfig {
 }
 
 export const AUTHORIZED_TEST_SUPABASE_REF = 'afugxnknltuphtmhpdwn';
-export const KNOWN_STAGING_SUPABASE_REF = 'viubgqcafpvmbkxprcxv';
-export const BUILTIN_PROTECTED_SUPABASE_REFS = [KNOWN_STAGING_SUPABASE_REF] as const;
+/**
+ * Projet Supabase `lrp-production` : la PRODUCTION (décision du 2026-12-01). Il n'y a plus de projet staging.
+ * Ce projet est protégé en dur contre tout test destructif, et toute migration qui le vise exige APP_ENV=production.
+ */
+export const KNOWN_PRODUCTION_SUPABASE_REF = 'viubgqcafpvmbkxprcxv';
+/**
+ * @deprecated Ancien nom (ce projet s'appelait « staging » avant d'être désigné production). Même valeur que
+ * KNOWN_PRODUCTION_SUPABASE_REF, conservé pour ne pas casser les imports existants. Ne pas l'utiliser dans du code neuf.
+ */
+export const KNOWN_STAGING_SUPABASE_REF = KNOWN_PRODUCTION_SUPABASE_REF;
+export const BUILTIN_PROTECTED_SUPABASE_REFS = [KNOWN_PRODUCTION_SUPABASE_REF] as const;
 
 // ---------------------------------------------------------------------------
 // PostgreSQL target URL parsing
@@ -360,6 +369,7 @@ export interface TestDatabaseGuardContext {
   readonly stagingDatabaseUrl?: string;
   readonly migrationDatabaseUrl?: string;
   readonly stagingMigrationDatabaseUrl?: string;
+  readonly productionMigrationDatabaseUrl?: string;
   readonly protectedSupabaseRefs: string;
   readonly productionSupabaseRef?: string;
   readonly stagingSupabaseRef?: string;
@@ -399,6 +409,7 @@ export function loadTestDatabaseGuardContext(
     stagingDatabaseUrl: read('STAGING_DATABASE_URL'),
     migrationDatabaseUrl: read('MIGRATION_DATABASE_URL'),
     stagingMigrationDatabaseUrl: read('STAGING_MIGRATION_DATABASE_URL'),
+    productionMigrationDatabaseUrl: read('PRODUCTION_MIGRATION_DATABASE_URL'),
     protectedSupabaseRefs: read('PROTECTED_SUPABASE_REFS') ?? '',
     productionSupabaseRef: read('PRODUCTION_SUPABASE_REF')?.toLowerCase(),
     stagingSupabaseRef: read('STAGING_SUPABASE_REF')?.toLowerCase(),
@@ -511,6 +522,7 @@ export interface SafeTestDatabaseTargetParams {
   stagingDatabaseUrl?: string;
   migrationDatabaseUrl?: string;
   stagingMigrationDatabaseUrl?: string;
+  productionMigrationDatabaseUrl?: string;
   protectedSupabaseRefs?: string;
   productionSupabaseRef?: string;
   stagingSupabaseRef?: string;
@@ -555,6 +567,7 @@ export function assertSafeTestDatabaseTarget(params: SafeTestDatabaseTargetParam
       { label: 'STAGING_DATABASE_URL', url: params.stagingDatabaseUrl },
       { label: 'MIGRATION_DATABASE_URL', url: params.migrationDatabaseUrl },
       { label: 'STAGING_MIGRATION_DATABASE_URL', url: params.stagingMigrationDatabaseUrl },
+      { label: 'PRODUCTION_MIGRATION_DATABASE_URL', url: params.productionMigrationDatabaseUrl },
     ];
 
     for (const target of protectedTargets) {
@@ -620,9 +633,9 @@ export function assertSafeTestDatabaseTarget(params: SafeTestDatabaseTargetParam
     }
 
     if (params.requireStrictDestructiveGuards && !ephemeral) {
-      if (explicitProtectedRefs.size === 0 || !explicitProtectedRefs.has(KNOWN_STAGING_SUPABASE_REF)) {
+      if (explicitProtectedRefs.size === 0 || !explicitProtectedRefs.has(KNOWN_PRODUCTION_SUPABASE_REF)) {
         throw new Error(
-          `ISOLATION TESTS VIOLÉE : PROTECTED_SUPABASE_REFS est obligatoire et doit contenir la référence staging protégée (${KNOWN_STAGING_SUPABASE_REF}).`
+          `ISOLATION TESTS VIOLÉE : PROTECTED_SUPABASE_REFS est obligatoire et doit contenir la référence de production protégée (${KNOWN_PRODUCTION_SUPABASE_REF}).`
         );
       }
     }
@@ -707,6 +720,7 @@ export function assertDestructiveTestEnvironmentSafe(
     stagingDatabaseUrl: context.stagingDatabaseUrl,
     migrationDatabaseUrl: context.migrationDatabaseUrl,
     stagingMigrationDatabaseUrl: context.stagingMigrationDatabaseUrl,
+    productionMigrationDatabaseUrl: context.productionMigrationDatabaseUrl,
     protectedSupabaseRefs: context.protectedSupabaseRefs,
     productionSupabaseRef: context.productionSupabaseRef,
     stagingSupabaseRef: context.stagingSupabaseRef,
@@ -757,24 +771,41 @@ export function assertSafeMigrationTarget(params: {
       throw new Error('GARDE-FOU MIGRATION : impossible d’identifier le projet Supabase cible en staging/production.');
     }
 
+    // La base builtin est la PRODUCTION : seule APP_ENV=production peut la viser. Cela couvre aussi
+    // development (un .env local qui pointe par erreur sur la vraie base) et staging.
+    if (identity.supabaseProjectRef === KNOWN_PRODUCTION_SUPABASE_REF && appEnv !== 'production') {
+      throw new Error(
+        `GARDE-FOU MIGRATION : le projet ${KNOWN_PRODUCTION_SUPABASE_REF} est la PRODUCTION ; APP_ENV=production est obligatoire (reçu : ${appEnv || 'vide'}).`
+      );
+    }
+
+    // Il n'existe plus de projet staging. L'environnement staging reste possible seulement avec un projet
+    // distinct, désigné explicitement par STAGING_SUPABASE_REF, jamais la production ni le projet de test.
     if (appEnv === 'staging') {
-      const stagingRef = (process.env.STAGING_SUPABASE_REF || KNOWN_STAGING_SUPABASE_REF).trim().toLowerCase();
-      if (stagingRef !== KNOWN_STAGING_SUPABASE_REF || identity.supabaseProjectRef !== stagingRef) {
+      const stagingRef = (process.env.STAGING_SUPABASE_REF || '').trim().toLowerCase();
+      const prodForStaging = (process.env.PRODUCTION_SUPABASE_REF || '').trim().toLowerCase();
+      if (
+        !stagingRef ||
+        stagingRef === KNOWN_PRODUCTION_SUPABASE_REF ||
+        stagingRef === prodForStaging ||
+        stagingRef === AUTHORIZED_TEST_SUPABASE_REF ||
+        identity.supabaseProjectRef !== stagingRef
+      ) {
         throw new Error(
-          `GARDE-FOU MIGRATION : cible staging refusée (référence attendue ${KNOWN_STAGING_SUPABASE_REF}, reçue ${identity.supabaseProjectRef || 'inconnue'}).`
+          `GARDE-FOU MIGRATION : cible staging refusée (aucun projet staging n’est configuré : STAGING_SUPABASE_REF doit désigner un projet distinct de la production ${KNOWN_PRODUCTION_SUPABASE_REF} ; reçue ${identity.supabaseProjectRef || 'inconnue'}).`
         );
       }
     }
 
     // A production rollback is forbidden independently of whether the production
     // project ref has been configured; fail closed with the destructive-action reason.
-    if (params.action === 'down' && appEnv === 'production') {
+    if (params.action === 'down' && (appEnv === 'production' || identity.supabaseProjectRef === KNOWN_PRODUCTION_SUPABASE_REF)) {
       throw new Error('GARDE-FOU MIGRATION : migrate:down est strictement interdit sur la base de production.');
     }
 
     if (appEnv === 'production') {
       const prodRef = (process.env.PRODUCTION_SUPABASE_REF || '').trim().toLowerCase();
-      if (!prodRef || prodRef === KNOWN_STAGING_SUPABASE_REF || prodRef === AUTHORIZED_TEST_SUPABASE_REF) {
+      if (!prodRef || prodRef === AUTHORIZED_TEST_SUPABASE_REF) {
         throw new Error('GARDE-FOU MIGRATION : PRODUCTION_SUPABASE_REF doit être configurée avec la référence de production réelle.');
       }
       if (identity.supabaseProjectRef !== prodRef) {
@@ -790,10 +821,7 @@ export function assertSafeMigrationTarget(params: {
         throw new Error('GARDE-FOU MIGRATION : migrate:down est strictement interdit sur la base de production.');
       }
       const allowStagingRollback = params.allowStagingRollback ?? process.env.ALLOW_STAGING_ROLLBACK === 'true';
-      if (
-        (appEnv === 'staging' || identity.supabaseProjectRef === KNOWN_STAGING_SUPABASE_REF) &&
-        !allowStagingRollback
-      ) {
+      if (appEnv === 'staging' && !allowStagingRollback) {
         throw new Error(
           'GARDE-FOU MIGRATION : migrate:down bloqué sur staging (exige une validation explicite ALLOW_STAGING_ROLLBACK=true hors CI).'
         );

@@ -9,7 +9,7 @@ uploads/
 *.log
 .env*
 !.env.example
-!.env.staging.example
+!.env.production.example
 !.env.test
 
 # Fichiers locaux à ne jamais publier

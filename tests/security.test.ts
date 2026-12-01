@@ -31,7 +31,9 @@ import {
   initializeSupabaseTestEnvironmentGuard,
   isDemoOrSeedBlockedEnv,
   isStrictSecurityEnv,
+  KNOWN_PRODUCTION_SUPABASE_REF,
   KNOWN_STAGING_SUPABASE_REF,
+  BUILTIN_PROTECTED_SUPABASE_REFS,
   loadTestDatabaseGuardContext,
   provisionEphemeralTestDatabaseMarker,
   type TestDatabaseGuardContext,
@@ -433,17 +435,21 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
     /strictement interdits/
   );
 
-  assert.throws(
-    () =>
-      assertSafeMigrationTarget({
-        action: 'down',
-        connectionString: stagingPoolerUrl,
-        nodeEnv: 'production',
-        appEnv: 'staging',
-        allowStagingRollback: false,
-      }),
-    /migrate:down bloqué sur staging/
-  );
+  // La base builtin est la production : aucun rollback, même avec l'ancienne autorisation de rollback staging.
+  for (const appEnv of ['staging', 'development', 'production']) {
+    assert.throws(
+      () =>
+        assertSafeMigrationTarget({
+          action: 'down',
+          connectionString: stagingPoolerUrl,
+          nodeEnv: appEnv === 'development' ? 'development' : 'production',
+          appEnv,
+          allowStagingRollback: true,
+        }),
+      /PRODUCTION|strictement interdit sur la base de production/,
+      `down sur la production en APP_ENV=${appEnv}`
+    );
+  }
   assert.throws(
     () =>
       assertSafeMigrationTarget({
@@ -468,7 +474,7 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
   const previousStagingRef = process.env.STAGING_SUPABASE_REF;
   const previousProductionRef = process.env.PRODUCTION_SUPABASE_REF;
   try {
-    process.env.STAGING_SUPABASE_REF = KNOWN_STAGING_SUPABASE_REF;
+    process.env.STAGING_SUPABASE_REF = 'stagingprojectref12345';
     process.env.PRODUCTION_SUPABASE_REF = 'productionprojectref123';
 
     assert.throws(
@@ -493,8 +499,29 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
       () => assertSafeMigrationTarget({ action: 'up', nodeEnv: 'production', appEnv: 'staging' }),
       /URL PostgreSQL explicite est obligatoire/
     );
+    // Plus de staging sur la base builtin (production) : seul un projet staging distinct, désigné par STAGING_SUPABASE_REF, passe.
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'staging' }),
+      /PRODUCTION/
+    );
     assert.doesNotThrow(() =>
-      assertSafeMigrationTarget({ action: 'up', connectionString: stagingPoolerUrl, nodeEnv: 'production', appEnv: 'staging' })
+      assertSafeMigrationTarget({
+        action: 'up',
+        connectionString: 'postgresql://postgres.stagingprojectref12345:PassStg123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+        nodeEnv: 'production',
+        appEnv: 'staging',
+      })
+    );
+    assert.throws(
+      () =>
+        assertSafeMigrationTarget({
+          action: 'down',
+          connectionString: 'postgresql://postgres.stagingprojectref12345:PassStg123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+          nodeEnv: 'production',
+          appEnv: 'staging',
+          allowStagingRollback: false,
+        }),
+      /migrate:down bloqué sur staging/
     );
     assert.doesNotThrow(() =>
       assertSafeMigrationTarget({
@@ -536,6 +563,73 @@ test('SEC-S1.1 & S1.2: Destructive DB guards reject staging, production, missing
     () => verifyPgServerTestTargetIdentity(suspiciousServer.db, supabaseCtx),
     /métadonnées serveur PostgreSQL suspectes/
   );
+});
+
+test('SEC-S1.3: la base builtin est la PRODUCTION (lrp-production) : seule APP_ENV=production la vise, aucun rollback, aucun staging sur cette base', () => {
+  const prodUrl = `postgresql://postgres.${KNOWN_PRODUCTION_SUPABASE_REF}:PassProd123@aws-0-eu-west-3.pooler.supabase.com:5432/postgres`;
+  assert.equal(KNOWN_STAGING_SUPABASE_REF, KNOWN_PRODUCTION_SUPABASE_REF, 'alias déprécié : même valeur');
+  assert.ok((BUILTIN_PROTECTED_SUPABASE_REFS as readonly string[]).includes(KNOWN_PRODUCTION_SUPABASE_REF));
+
+  const previousStagingRef = process.env.STAGING_SUPABASE_REF;
+  const previousProductionRef = process.env.PRODUCTION_SUPABASE_REF;
+  try {
+    delete process.env.STAGING_SUPABASE_REF;
+    process.env.PRODUCTION_SUPABASE_REF = KNOWN_PRODUCTION_SUPABASE_REF;
+
+    // Production réelle : autorisée en up et en status.
+    for (const action of ['up', 'status'] as const) {
+      assert.doesNotThrow(() => assertSafeMigrationTarget({ action, connectionString: prodUrl, nodeEnv: 'production', appEnv: 'production' }));
+    }
+    // Tout autre environnement est refusé, y compris un .env local (development) et staging.
+    for (const [nodeEnv, appEnv] of [['development', 'development'], ['production', 'staging'], ['development', undefined]] as const) {
+      assert.throws(
+        () => assertSafeMigrationTarget({ action: 'up', connectionString: prodUrl, nodeEnv, appEnv }),
+        /PRODUCTION ; APP_ENV=production est obligatoire/,
+        `up sur la production en ${nodeEnv}/${appEnv}`
+      );
+    }
+    // Aucun rollback, quelle que soit la configuration.
+    for (const appEnv of ['production', 'development']) {
+      assert.throws(
+        () => assertSafeMigrationTarget({ action: 'down', connectionString: prodUrl, nodeEnv: 'production', appEnv, allowStagingRollback: true }),
+        /PRODUCTION|strictement interdit/
+      );
+    }
+    // STAGING_SUPABASE_REF ne peut pas désigner la production (ni être absent).
+    process.env.STAGING_SUPABASE_REF = KNOWN_PRODUCTION_SUPABASE_REF;
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: prodUrl, nodeEnv: 'production', appEnv: 'staging' }),
+      /PRODUCTION/
+    );
+    delete process.env.STAGING_SUPABASE_REF;
+    assert.throws(
+      () =>
+        assertSafeMigrationTarget({
+          action: 'up',
+          connectionString: 'postgresql://postgres.otherstagingref1234:Pass@aws-0-eu-west-3.pooler.supabase.com:5432/postgres',
+          nodeEnv: 'production',
+          appEnv: 'staging',
+        }),
+      /aucun projet staging n’est configuré/
+    );
+    // Production sans référence configurée : refus (fail-closed, aucune valeur par défaut).
+    delete process.env.PRODUCTION_SUPABASE_REF;
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: prodUrl, nodeEnv: 'production', appEnv: 'production' }),
+      /PRODUCTION_SUPABASE_REF doit être configurée/
+    );
+    // Le projet de test n'est jamais une référence de production valide.
+    process.env.PRODUCTION_SUPABASE_REF = AUTHORIZED_TEST_SUPABASE_REF;
+    assert.throws(
+      () => assertSafeMigrationTarget({ action: 'up', connectionString: prodUrl, nodeEnv: 'production', appEnv: 'production' }),
+      /PRODUCTION_SUPABASE_REF doit être configurée/
+    );
+  } finally {
+    if (previousStagingRef === undefined) delete process.env.STAGING_SUPABASE_REF;
+    else process.env.STAGING_SUPABASE_REF = previousStagingRef;
+    if (previousProductionRef === undefined) delete process.env.PRODUCTION_SUPABASE_REF;
+    else process.env.PRODUCTION_SUPABASE_REF = previousProductionRef;
+  }
 });
 
 test('SEC-S1.U: strict PostgreSQL URL parsing — allowed parameters only, no fragment, unambiguous path and host, no password leak', () => {
