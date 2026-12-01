@@ -5,8 +5,8 @@
 | Environnement | Project Ref Supabase | Statut protection | Opérations destructives autorisées |
 |---|---|---|---|
 | **Test isolé (`lrp-test`)** | `afugxnknltuphtmhpdwn` | Cible de test autorisée uniquement | Oui, uniquement avec `NODE_ENV=test` et validation multicouche |
-| **Staging (`lrp-staging`)** | `viubgqcafpvmbkxprcxv` | **PROTÉGÉ (registre intégré + env)** | **INTERDIT** |
-| **Production** | `PRODUCTION_SUPABASE_REF` + `PROTECTED_SUPABASE_REFS` | **PROTÉGÉ** | **INTERDIT** |
+| **Production (`lrp-production`, ancien « staging »)** | `viubgqcafpvmbkxprcxv` | **PROTÉGÉ (registre intégré + env)** | **INTERDIT** |
+| **Autre projet de production déclaré** | `PRODUCTION_SUPABASE_REF` + `PROTECTED_SUPABASE_REFS` | **PROTÉGÉ** | **INTERDIT** |
 
 ---
 
@@ -28,7 +28,7 @@ Ce mode exige impérativement :
 1. `NODE_ENV=test` (refus immédiat si `development`, `production`, `APP_ENV=staging|production`, ou `STAGING_STRICT=true`).
 2. `TEST_DATABASE_URL` pointant exclusivement vers `afugxnknltuphtmhpdwn` (direct `db.afugxnknltuphtmhpdwn.supabase.co` ou pooler `postgres.afugxnknltuphtmhpdwn@...pooler.supabase.com`).
 3. `EXPECTED_TEST_SUPABASE_REF="afugxnknltuphtmhpdwn"` (obligatoire et non vide ; toute autre valeur ou omission est bloquée).
-4. `PROTECTED_SUPABASE_REFS="viubgqcafpvmbkxprcxv"` (obligatoire, non vide, et doit inclure au minimum la référence staging protégée ainsi que toute référence de production déclarée).
+4. `PROTECTED_SUPABASE_REFS="viubgqcafpvmbkxprcxv"` (obligatoire, non vide, et doit inclure au minimum la référence de production protégée ainsi que toute référence de production déclarée).
 5. Le marqueur `public.lrp_environment_guard` de `lrp-test` : exactement une ligne `('test', 'supabase', 'afugxnknltuphtmhpdwn')`. Il est créé une seule fois par `npm run test:pg:supabase:init-guard`, selon la procédure de `docs/security/LRP_TEST_GUARD_INITIALIZATION.md`, et vérifié en lecture seule en CI (`-- --check`).
 
 ---
@@ -69,6 +69,7 @@ Ce mode exige impérativement :
 
 ## 4. Garde-fous CLI Migrations (`scripts/migrate.ts`)
 
-- `migrate:down` est **strictement interdit** en `production` (`APP_ENV=production` ou `PRODUCTION_SUPABASE_REF`).
-- `migrate:down` est **bloqué par défaut** sur `staging` (`APP_ENV=staging` ou ref `viubgqcafpvmbkxprcxv`) sauf confirmation manuelle explicite `ALLOW_STAGING_ROLLBACK=true` hors CI.
+- `migrate:down` est **strictement interdit** sur la production : `APP_ENV=production`, `PRODUCTION_SUPABASE_REF`, ou la référence intégrée `viubgqcafpvmbkxprcxv`, quel que soit `APP_ENV`.
+- Toute migration (`up`, `status`) visant `viubgqcafpvmbkxprcxv` exige `APP_ENV=production` : un `.env` local ou un `APP_ENV=staging` qui pointe par erreur sur cette base est refusé avant l'ouverture du pool.
+- `APP_ENV=staging` n'est plus possible sur la base de production : il exige un projet distinct désigné par `STAGING_SUPABASE_REF` (aucun n'existe). `migrate:down` y reste bloqué sauf `ALLOW_STAGING_ROLLBACK=true` hors CI.
 - L'exécution avec `NODE_ENV=test` contre une `MIGRATION_DATABASE_URL` pointant vers un projet protégé est bloquée avant ouverture du pool.

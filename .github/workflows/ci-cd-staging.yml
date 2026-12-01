@@ -15,8 +15,8 @@ on:
       - staging
   workflow_dispatch:
     inputs:
-      run_staging_deploy:
-        description: 'Autoriser les migrations Supabase staging et le déploiement Netlify'
+      run_production_deploy:
+        description: 'Autoriser les migrations Supabase PRODUCTION (lrp-production) et le déploiement Netlify'
         required: false
         type: boolean
         default: false
@@ -196,15 +196,16 @@ jobs:
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
         run: npm run test:pg:supabase
 
-  migrate-and-deploy-staging:
-    name: Migrate Supabase Staging & Deploy
+  migrate-and-deploy-production:
+    name: Migrate Supabase Production & Deploy
     # Déploiement MANUEL uniquement : jamais sur un simple push. Lancer le workflow à la main
-    # (workflow_dispatch) sur main ou staging avec run_staging_deploy=true. Ce job migre la base de
-    # staging puis déploie sur Netlify avec NETLIFY_AUTH_TOKEN, indépendamment des réglages Netlify.
-    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') && github.event_name == 'workflow_dispatch' && inputs.run_staging_deploy == true
+    # (workflow_dispatch) sur main avec run_production_deploy=true. Ce job migre la base de PRODUCTION
+    # (projet Supabase lrp-production) puis déploie sur Netlify avec NETLIFY_AUTH_TOKEN.
+    # L'environnement GitHub `production` doit exiger une approbation manuelle (Settings, Environments).
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.run_production_deploy == true
     needs: [verify-and-build, pg-ephemeral-tests, pg-integration-tests]
     runs-on: ubuntu-latest
-    environment: staging
+    environment: production
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -226,39 +227,38 @@ jobs:
       - name: Run PostgreSQL migrations BEFORE deploy (Session Pooler :5432)
         env:
           NODE_ENV: production
-          APP_ENV: staging
-          STAGING_SUPABASE_REF: viubgqcafpvmbkxprcxv
-          PRODUCTION_SUPABASE_REF: ${{ vars.PRODUCTION_SUPABASE_REF }}
-          PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv,${{ vars.PRODUCTION_SUPABASE_REF }}
-          MIGRATION_DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DATABASE_URL }}
+          APP_ENV: production
+          PRODUCTION_SUPABASE_REF: viubgqcafpvmbkxprcxv
+          PROTECTED_SUPABASE_REFS: viubgqcafpvmbkxprcxv
+          MIGRATION_DATABASE_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
           DATABASE_SSL: 'true'
           DATABASE_SSL_REJECT_UNAUTHORIZED: 'true'
           DATABASE_SSL_CA: ${{ secrets.SUPABASE_ROOT_CA }}
         run: |
           if [ -z "$MIGRATION_DATABASE_URL" ]; then
-            echo "::error::STAGING_MIGRATION_DATABASE_URL secret is required before staging deploy."
+            echo "::error::PRODUCTION_MIGRATION_DATABASE_URL secret is required before production deploy."
             exit 1
           fi
           npm run migrate:up:prod
           npm run migrate:status:prod
 
-      - name: Deploy prebuilt dist & Netlify Functions to Staging
+      - name: Deploy prebuilt dist & Netlify Functions to Production
         env:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_STAGING_SITE_ID }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_PRODUCTION_SITE_ID }}
         run: |
           if [ -z "$NETLIFY_AUTH_TOKEN" ] || [ -z "$NETLIFY_SITE_ID" ]; then
-            echo "::error::NETLIFY_AUTH_TOKEN and NETLIFY_STAGING_SITE_ID secrets are required."
+            echo "::error::NETLIFY_AUTH_TOKEN and NETLIFY_PRODUCTION_SITE_ID secrets are required."
             exit 1
           fi
           npx netlify-cli deploy --prod --dir=dist --functions=netlify/functions
 
       - name: Smoke check /api/v1/health after deploy
         env:
-          STAGING_APP_URL: ${{ vars.STAGING_APP_URL }}
+          PRODUCTION_APP_URL: ${{ vars.PRODUCTION_APP_URL }}
         run: |
-          if [ -n "$STAGING_APP_URL" ]; then
-            curl -fsSL "$STAGING_APP_URL/api/v1/health"
+          if [ -n "$PRODUCTION_APP_URL" ]; then
+            curl -fsSL "$PRODUCTION_APP_URL/api/v1/health"
           else
-            echo "STAGING_APP_URL variable not set; skipping remote HTTP smoke check."
+            echo "PRODUCTION_APP_URL variable not set; skipping remote HTTP smoke check."
           fi

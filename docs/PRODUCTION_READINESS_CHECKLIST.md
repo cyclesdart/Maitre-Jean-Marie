@@ -23,8 +23,8 @@
 |---|---|---|
 | Démarrage refusé si la configuration est faible | **Prêt** | `SESSION_SECRET` d'au moins 32 caractères et à entropie vérifiée ; `DATABASE_URL` PostgreSQL obligatoire (SQLite interdit) ; `STORAGE_BACKEND=s3` obligatoire ; authentification de démonstration et données de démonstration bloquées (`server/config.ts`, `server/db.ts`) |
 | Cible d'exécution | **Décision** | Le dépôt contient un `Dockerfile` (Cloud Run) **et** `netlify.toml` avec `netlify/functions/api.ts`. Il faut choisir et documenter la cible de production unique |
-| Projet Supabase de production | **À faire** | Référence à définir dans `vars.PRODUCTION_SUPABASE_REF` et dans `PROTECTED_SUPABASE_REFS` (garde-fous des tests et du CLI de migration) |
-| Job de déploiement de production | **À faire** | Le workflow actuel ne déploie que le staging (`main` / `staging`) |
+| Projet Supabase de production | **Prêt** | `viubgqcafpvmbkxprcxv` (`lrp-production`) est la production depuis le 2026-12-01 ; il n'y a plus de staging. Référence en dur dans `KNOWN_PRODUCTION_SUPABASE_REF` (protégée contre les tests destructifs) ; `APP_ENV=production` et `PRODUCTION_SUPABASE_REF=viubgqcafpvmbkxprcxv` à définir sur Netlify et dans le worker. Voir `docs/ENVIRONNEMENTS.md` |
+| Job de déploiement de production | **Prêt, jamais exécuté** | `migrate-and-deploy-production` : manuel (`workflow_dispatch`, `run_production_deploy=true`), `main` uniquement, environnement GitHub `production`. Secrets et variables à créer : voir `docs/ENVIRONNEMENTS.md` |
 
 ## 2. Secrets et variables d'environnement
 
@@ -40,10 +40,10 @@
 | Point | Statut | Détail |
 |---|---|---|
 | Migrations 001 à 011 | **Prêt** | Montée, descente et remontée validées sur PostgreSQL 18 éphémère et sur `lrp-test` (PostgreSQL 17.12) ; RLS et REVOKE sur toutes les tables |
-| Garde-fou de migration | **Prêt** | `migrate:down` interdit en production, bloqué en staging sauf `ALLOW_STAGING_ROLLBACK` ; référence de projet exigée |
+| Garde-fou de migration | **Prêt** | `migrate:down` interdit sur la base de production (quel que soit `APP_ENV`) ; la base de production n'accepte une migration qu'avec `APP_ENV=production` ; staging exige un projet distinct (`STAGING_SUPABASE_REF`), aucun n'existe ; référence de projet exigée |
 | TLS vérifié | **Prêt** | `DATABASE_SSL=true`, `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, CA Supabase |
 | Rôle applicatif de production | **À faire** | Vérifier les privilèges effectifs (propriétaire des tables, `BYPASSRLS`). Non vérifiable sans accès à la production |
-| Répétition sur staging | **À faire** | Exécuter `migrate:up:prod` sur le staging via le workflow, après fusion autorisée |
+| Répétition avant production | **À décider** | Il n'y a plus de staging : une répétition de migration se fait sur `lrp-test` (`npm run test:pg:supabase`) ou sur une base éphémère, jamais sur la production |
 
 ## 4. Sauvegardes et restauration
 

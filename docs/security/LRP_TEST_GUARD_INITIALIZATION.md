@@ -35,7 +35,7 @@ La table reçoit un `REVOKE ALL` pour `PUBLIC`, `anon` et `authenticated`, et RL
 3. `TEST_DATABASE_URL` cible `lrp-test` :
    - référence de projet extraite de l'URL égale à `afugxnknltuphtmhpdwn` ;
    - URL stricte (port et utilisateur explicites, paramètres en liste blanche) ;
-   - aucune collision avec `DATABASE_URL`, `STAGING_DATABASE_URL`, `MIGRATION_DATABASE_URL` ou `STAGING_MIGRATION_DATABASE_URL`.
+   - aucune collision avec `DATABASE_URL`, `STAGING_DATABASE_URL`, `MIGRATION_DATABASE_URL`, `STAGING_MIGRATION_DATABASE_URL` ou `PRODUCTION_MIGRATION_DATABASE_URL`.
 4. `EXPECTED_TEST_SUPABASE_REF=afugxnknltuphtmhpdwn`, et `PROTECTED_SUPABASE_REFS` contient `viubgqcafpvmbkxprcxv` ainsi que la référence de production.
 5. `LRP_TEST_GUARD_INIT_CONFIRM=afugxnknltuphtmhpdwn`, une confirmation tapée par l'opérateur (écriture uniquement).
 6. Métadonnées serveur sans `staging` ni `prod`.
